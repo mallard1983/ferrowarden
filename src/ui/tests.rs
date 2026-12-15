@@ -393,6 +393,7 @@ async fn harness(opts: Opts) -> Harness {
         sessions: Default::default(),
         approval: Default::default(),
         reminders: Default::default(),
+        audit: Default::default(),
         crypto: Default::default(),
         ssh: Default::default(),
     };

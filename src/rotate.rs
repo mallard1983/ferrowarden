@@ -58,7 +58,9 @@ use std::sync::Arc;
 use crate::approvals::{self, RotateDetail};
 use crate::create::{fresh, GeneratePayload};
 use crate::error::{FerroError, FerroResult};
+use crate::events::SecurityEvent;
 use crate::generate::{self, Charset};
+use crate::journal::Effect;
 use crate::middleware::request_context::RequestContext;
 use crate::policy::some_not_null;
 use crate::proxy::placeholder::{Placeholder, Selector};
@@ -284,6 +286,9 @@ pub struct Progress {
     /// call (a prerequisite included) found it locked: the request says so
     /// (503) and does not lock the vault again.
     pub vault_changed: bool,
+    /// The journal's record of the write, once its intent was written: the
+    /// caller writes its outcome ([`crate::journal::Journal::finish`]).
+    pub op: Option<crate::journal::Op>,
 }
 
 fn placeholder(name: &str, selector: Selector) -> String {
@@ -403,6 +408,19 @@ async fn refresh_if_unknown(state: &AppState, e: &FerroError) {
     }
 }
 
+/// `intent` (the event as the request knows it) with what the flow has
+/// learned: the collection, the item and who approved.
+fn intent_with(intent: &SecurityEvent, progress: &Progress) -> SecurityEvent {
+    let mut event = intent.clone();
+    if let Some(id) = &progress.collection_id {
+        event = event.detail("collection_id", id.as_str());
+    }
+    if let Some(id) = &progress.item_id {
+        event = event.detail("item_id", id.as_str());
+    }
+    approvals::name_approvals(event, progress.approved_by.as_slice())
+}
+
 /// Start a rotation for `agent`, up to and including the write of the pending
 /// value. See the module documentation for the order. `Err` leaves nothing
 /// written, except when the write itself failed (the vault decides what it
@@ -413,9 +431,10 @@ pub async fn start(
     ctx: &RequestContext,
     name: &str,
     req: &RotateRequest,
+    intent: &SecurityEvent,
     progress: &mut Progress,
 ) -> FerroResult<Started> {
-    let result = start_inner(state, agent, ctx, name, req, progress).await;
+    let result = start_inner(state, agent, ctx, name, req, intent, progress).await;
     if !progress.vault_changed {
         note_locked(state, &result).await;
     }
@@ -428,6 +447,7 @@ async fn start_inner(
     ctx: &RequestContext,
     name: &str,
     req: &RotateRequest,
+    intent: &SecurityEvent,
     progress: &mut Progress,
 ) -> FerroResult<Started> {
     // 2. The key's own permission.
@@ -507,6 +527,13 @@ async fn start_inner(
         return Err(FerroError::RotationInProgress(name.to_string()));
     }
 
+    // The intent, before anything is written: the new password is access.
+    let intent = intent_with(intent, progress);
+    progress.op = Some(state.journal.intent(Effect::Widens, &intent).await?);
+    // The key once more: it may have been revoked or narrowed while the
+    // intent was written.
+    recheck_agent(state, agent, name).await?;
+
     let value = generate::generate(req.charset, req.length)?;
     // The value moves into the vault call and is wiped when it is dropped.
     let rotation_id = match state.vault.rotate_start(&entry.id, name, value).await {
@@ -535,9 +562,10 @@ pub async fn finish(
     name: &str,
     how: Finish,
     rotation_id: &str,
+    intent: &SecurityEvent,
     progress: &mut Progress,
 ) -> FerroResult<Finished> {
-    let result = finish_inner(state, who, name, how, rotation_id, progress).await;
+    let result = finish_inner(state, who, name, how, rotation_id, intent, progress).await;
     note_locked(state, &result).await;
     result
 }
@@ -548,6 +576,7 @@ async fn finish_inner(
     name: &str,
     how: Finish,
     rotation_id: &str,
+    intent: &SecurityEvent,
     progress: &mut Progress,
 ) -> FerroResult<Finished> {
     if let Who::Agent(agent) = who {
@@ -564,6 +593,20 @@ async fn finish_inner(
     let entry = item(state, name, &collection, progress).await?;
     if !entry.has_next {
         return Err(FerroError::NoRotationPending(name.to_string()));
+    }
+
+    // The intent, before anything is written. A commit makes the new password
+    // the password (widens); an abort throws it away (only reduces).
+    let effect = match how {
+        Finish::Commit => Effect::Widens,
+        Finish::Abort => Effect::Reduces,
+    };
+    let intent = intent_with(intent, progress);
+    progress.op = Some(state.journal.intent(effect, &intent).await?);
+    // The key once more: it may have been revoked or narrowed while the
+    // intent was written.
+    if let Who::Agent(agent) = who {
+        recheck_agent(state, agent, name).await?;
     }
 
     let written = match how {

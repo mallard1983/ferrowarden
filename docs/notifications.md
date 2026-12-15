@@ -31,7 +31,7 @@ handler -> EventLog::emit -> ring buffer, event writer -> stdout / file / syslog
 | `auth_failure` | **Repeated** failed `agent_auth`, `admin_auth` or admin UI sign-ins from one source IP: at least `auth_failure_threshold` (default 5) within `auth_failure_window_secs` (default 300). Also immediately when the admin UI locks sign-ins out (`login_locked_out`) | high |
 | `vault` | The vault locked; an unlock or a sync failed; and a recovery notice when the vault unlocks again after a lock was notified | high, recovery normal |
 | `admin` | A key was created, revoked or had its policy changed; a successful admin UI sign-in; an agent **created a credential**, or a rotation was **committed or aborted** ([managed-credentials.md](managed-credentials.md): the name and the key, never a password) | normal |
-| `system` | Security events were dropped (`events_dropped`); notifications were dropped; notifications paused by the hourly cap | high |
+| `system` | Security events were dropped (`events_dropped`); the audit journal could not be written (`journal_failed`); after a restart a change's outcome is unknown (`journal_outcome_unknown`); notifications were dropped; notifications paused by the hourly cap | high |
 | `approval` | A request is waiting for a person to approve or deny it: **one** prompt per new approval ([approvals.md](approvals.md)); the prompt's link opens a page that needs an approver's one-time code to approve, and says so. Decisions and expiry are events, not prompts | high |
 | `rotation` | The daily rotation check found a credential that is due, overdue or stuck mid-rotation: **one digest** per check, only when there is something to report ([The rotation digest](#the-rotation-digest)) | high when anything is overdue, otherwise normal |
 

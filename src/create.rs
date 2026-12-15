@@ -31,7 +31,9 @@ use std::sync::Arc;
 
 use crate::approvals::{self, CreateDetail};
 use crate::error::{FerroError, FerroResult};
+use crate::events::{Action, SecurityEvent};
 use crate::generate::{self, Charset};
+use crate::journal::Effect;
 use crate::middleware::request_context::RequestContext;
 use crate::policy::some_not_null;
 use crate::proxy::placeholder::{self, Placeholder, Selector, Token};
@@ -297,6 +299,9 @@ pub struct Progress {
     /// call (a prerequisite included) found it locked: the request says so
     /// (503) and does not lock the vault again.
     pub vault_changed: bool,
+    /// The journal's record of the write, once its intent was written: the
+    /// caller writes its outcome ([`crate::journal::Journal::finish`]).
+    pub op: Option<crate::journal::Op>,
 }
 
 /// The answer to a create request: names only.
@@ -442,6 +447,17 @@ async fn run_inner(
             matches!(e, FerroError::VaultLocked) && !lock_found.load(Ordering::SeqCst);
     })?;
     progress.approved_by = Some(approved_by);
+
+    // The intent, before the checks below and before anything is written (a
+    // key revoked while it is written is still seen by them): a credential
+    // is access, so with no journal to say so it is not made.
+    let mut intent = SecurityEvent::new(Action::CredentialCreate)
+        .request(ctx)
+        .key(agent)
+        .credentials([name.as_str()])
+        .detail("collection_id", collection.id.as_str());
+    intent = approvals::name_approvals(intent, progress.approved_by.as_slice());
+    progress.op = Some(state.journal.intent(Effect::Widens, &intent).await?);
 
     // 6. Again from a fresh copy, under the lock.
     // The key's permission as it is now: the request may have waited a long

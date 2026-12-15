@@ -281,6 +281,12 @@ pub enum FerroError {
     )]
     ShuttingDown,
 
+    // The audit journal (#35) could not record the intent of a change that
+    // grants or widens access, so the change was refused. Nothing was
+    // changed. Stable code `journal_unavailable`.
+    #[error("The audit journal could not record this change, so it was refused. Nothing was changed. The journal_failed event and the status say why.")]
+    JournalUnavailable,
+
     // SSH execution (`POST /v1/ssh/exec`, issue #17). Stable codes
     // `ssh_placeholder_in_argv`, `ssh_refused` and `ssh_failed`.
     // The rule engine (#19). Stable codes `ssh_command_forbidden`,
@@ -480,6 +486,7 @@ impl FerroError {
             FerroError::SshTargetDisabled => Some("ssh_target_disabled"),
             FerroError::AgentKeyChanged => Some("key_changed"),
             FerroError::ShuttingDown => Some("shutting_down"),
+            FerroError::JournalUnavailable => Some("journal_unavailable"),
             FerroError::SshTargetsBusy => Some("ssh_targets_busy"),
             FerroError::SshCommandForbidden(_) => Some("ssh_command_forbidden"),
             FerroError::SshPathProtected => Some("ssh_path_protected"),
@@ -508,7 +515,8 @@ impl FerroError {
             FerroError::VaultUnavailable
             | FerroError::SshTargetsBusy
             | FerroError::SshWriteUnavailable(_)
-            | FerroError::ShuttingDown => (StatusCode::SERVICE_UNAVAILABLE, self.to_string()),
+            | FerroError::ShuttingDown
+            | FerroError::JournalUnavailable => (StatusCode::SERVICE_UNAVAILABLE, self.to_string()),
             FerroError::AmbiguousCredential(_) => (StatusCode::CONFLICT, self.to_string()),
             FerroError::CredentialHostNotAllowed { .. } => {
                 (StatusCode::FORBIDDEN, self.to_string())

@@ -1908,15 +1908,15 @@ async fn an_id_that_cannot_be_one_is_not_pending_to_approve_deny_or_revoke() {
     let ctx = crate::middleware::request_context::RequestContext::new([127, 0, 0, 1].into());
     for bad in ["", "has space", "../x", &"a".repeat(65)] {
         assert!(matches!(
-            svc::approve_create(&s.state, api_caller(&ctx), bad, None, "tester"),
+            svc::approve_create(&s.state, api_caller(&ctx), bad, None, "tester").await,
             Err(crate::error::FerroError::ApprovalNotPending)
         ));
         assert!(matches!(
-            svc::deny(&s.state, api_caller(&ctx), bad, "tester"),
+            svc::deny(&s.state, api_caller(&ctx), bad, "tester").await,
             Err(crate::error::FerroError::ApprovalNotPending)
         ));
         assert!(matches!(
-            svc::revoke_grant(&s.state, api_caller(&ctx), bad, "tester"),
+            svc::revoke_grant(&s.state, api_caller(&ctx), bad, "tester").await,
             Err(crate::error::FerroError::GrantNotFound)
         ));
     }
@@ -1935,7 +1935,7 @@ async fn a_well_formed_id_that_is_not_pending_is_a_recorded_refusal_to_approve()
     // failure is recorded as an approval_granted event naming the approver.
     let by = "tester";
     let id = "a".repeat(22);
-    let r = svc::approve(&s.state, api_caller(&ctx), &id, 5, None, by);
+    let r = svc::approve(&s.state, api_caller(&ctx), &id, 5, None, by).await;
     assert!(matches!(
         r,
         Err(crate::error::FerroError::ApprovalNotPending)

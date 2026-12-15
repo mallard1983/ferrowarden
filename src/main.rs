@@ -12,6 +12,7 @@ mod error;
 mod events;
 mod generate;
 mod healthcheck;
+mod journal;
 mod keys;
 mod metrics;
 mod middleware;
@@ -390,19 +391,80 @@ async fn main() -> anyhow::Result<()> {
     // with no end (#136). `started` is true from `startup` until a `shutdown`
     // was written.
     let started = Arc::new(AtomicBool::new(false));
-    let result = run(config, events.clone(), started.clone()).await;
+    // The audit journal, once `run` has opened it: the failed start or run
+    // below still ends its segment.
+    let journal: Arc<OnceLock<Arc<journal::Journal>>> = Arc::new(OnceLock::new());
+    let result = run(config, events.clone(), started.clone(), journal.clone()).await;
     if result.is_err() {
-        if started.load(Ordering::Acquire) {
-            events.emit(
-                SecurityEvent::new(Action::Shutdown)
-                    .outcome(Outcome::Failure)
-                    .detail("signal", "none")
-                    .detail("cause", "error"),
-            );
+        let stopped = started.load(Ordering::Acquire).then(|| {
+            SecurityEvent::new(Action::Shutdown)
+                .outcome(Outcome::Failure)
+                .detail("signal", "none")
+                .detail("cause", "error")
+        });
+        if let Some(journal) = journal.get() {
+            end_journal(journal, stopped.as_ref()).await;
+        }
+        if let Some(stopped) = stopped {
+            events.emit(stopped);
         }
         events.flush().await;
     }
     result
+}
+
+/// End the journal's segment: the `shutdown` event (when one is written) and
+/// the seal. A failure is logged; the stop goes on.
+async fn end_journal(journal: &journal::Journal, shutdown: Option<&SecurityEvent>) {
+    if let Some(event) = shutdown {
+        if let Err(e) = journal.record(event).await {
+            tracing::error!(error = %e, "the shutdown event could not be written to the audit journal");
+        }
+    }
+    if let Err(e) = journal.seal().await {
+        tracing::error!(error = %e, "the audit journal could not be sealed");
+    }
+}
+
+/// Open the audit journal in `dir`, report the changes the last run left with
+/// no outcome, and have it record the `events_dropped` events. A directory
+/// that cannot be used stops the start: every change that widens access would
+/// be refused.
+fn open_journal(
+    dir: &std::path::Path,
+    warn_bytes: u64,
+    events: &Arc<EventLog>,
+) -> anyhow::Result<(Arc<journal::Journal>, journal::Recovery)> {
+    let (journal, recovery) = journal::Journal::open(dir, warn_bytes, events.clone())
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "the audit journal directory {} cannot be used: {e} (set audit.journal_dir, or make the directory writable)",
+                dir.display()
+            )
+        })?;
+    let journal = Arc::new(journal);
+    journal.record_events_dropped();
+    for (op, intent) in &recovery.unknown {
+        let mut event = SecurityEvent::new(Action::JournalOutcomeUnknown)
+            .outcome(Outcome::Unknown)
+            .detail("op", op.as_str())
+            .detail(
+                "for_action",
+                intent["event"]["action"].as_str().unwrap_or("unknown"),
+            );
+        if let Some(name) = intent["ferrowarden"]["key"]["name"].as_str() {
+            event = event.detail_str("key_name", name);
+        }
+        if let Some(target) = intent["ferrowarden"]["details"]["target"].as_str() {
+            event = event.detail_str("target", target);
+        }
+        tracing::warn!(
+            for_action = intent["event"]["action"].as_str().unwrap_or("unknown"),
+            "a change the last run began has no recorded outcome: it may or may not have been made"
+        );
+        events.emit(event);
+    }
+    Ok((journal, recovery))
 }
 
 /// The start after the event log, and the run until the stop. `started` is
@@ -411,6 +473,7 @@ async fn run(
     config: Config,
     events: Arc<EventLog>,
     started: Arc<AtomicBool>,
+    journal_slot: Arc<OnceLock<Arc<journal::Journal>>>,
 ) -> anyhow::Result<()> {
     // Push notifications: another consumer of the event stream, with its own
     // queue and workers. Nothing starts unless a sender URL is configured.
@@ -459,11 +522,9 @@ async fn run(
             return Err(anyhow::anyhow!("{e}"));
         }
     };
-    let state = Arc::new(
-        AppState::try_new(config.clone(), events.clone())?
-            .with_notify(notify)
-            .with_install_key(install_key),
-    );
+    let state = AppState::try_new(config.clone(), events.clone())?
+        .with_notify(notify)
+        .with_install_key(install_key);
 
     // The approver store must be readable (or not there yet): an approval is
     // only ever as good as the codes it is checked against.
@@ -496,6 +557,32 @@ async fn run(
             "ssh written paths: {e} (docs/operations.md)"
         ));
     }
+
+    // The audit journal: opened before the `startup` event and before any
+    // change can be made. One that cannot be written stops the start. What the
+    // last run left with no outcome is reported now.
+    let mut journal_recovery = None;
+    let state = match config.audit.dir(config.keys_file.as_deref()) {
+        Some(dir) => {
+            let (journal, recovery) =
+                match open_journal(&dir, config.audit.journal_warn_bytes, &events) {
+                    Ok(opened) => opened,
+                    Err(e) => {
+                        events.flush().await;
+                        return Err(e);
+                    }
+                };
+            let _ = journal_slot.set(journal.clone());
+            journal_recovery = Some(recovery);
+            Arc::new(state.with_journal(journal))
+        }
+        None => {
+            tracing::warn!(
+                "no audit journal: set audit.journal_dir or keys_file. Audit-critical changes are not recorded ahead of the event stream"
+            );
+            Arc::new(state)
+        }
+    };
 
     // The configuration file's targets, with their policy and version, into
     // the audit stream: they have no change events of their own.
@@ -538,10 +625,33 @@ async fn run(
     // One startup event with the security-relevant settings (never secrets;
     // the API prefix is reported only as set / not set).
     let kv_flavour = state.vault.server_flavour().await;
-    events.emit(with_kv_flavour(
+    let mut startup = with_kv_flavour(
         startup_event(&config, state.agent_keys.read().await.len()),
         kv_flavour,
-    ));
+    );
+    startup = startup.detail("journal", if state.journal.is_on() { "on" } else { "off" });
+    if let Some(recovery) = &journal_recovery {
+        startup = startup.detail("journal_previous_end", recovery.previous_end.as_str());
+        if let Some(at) = recovery.broken_at {
+            startup = startup.detail("journal_broken_at", at);
+        }
+        if recovery.previous_end != journal::PreviousEnd::Sealed
+            && recovery.previous_end != journal::PreviousEnd::None
+        {
+            tracing::warn!(
+                previous_end = recovery.previous_end.as_str(),
+                "the last run did not end the audit journal cleanly"
+            );
+        }
+    }
+    // The journal has it first: a start that cannot be recorded stops.
+    if let Err(e) = state.journal.record(&startup).await {
+        events.flush().await;
+        return Err(anyhow::anyhow!(
+            "the startup event could not be written to the audit journal: {e}"
+        ));
+    }
+    events.emit(startup);
     started.store(true, Ordering::Release);
 
     // File mode: read and use the password before accepting any requests.
@@ -806,6 +916,8 @@ async fn run(
     if requests_cut > 0 {
         stopped = stopped.detail("requests_cut", requests_cut);
     }
+    // The journal's last records: the stop and the seal.
+    end_journal(&state.journal, Some(&stopped)).await;
     events.emit(stopped);
     // Written: the caller does not write another one for the error.
     started.store(false, Ordering::Release);

@@ -28,6 +28,7 @@ use crate::api::strict_json::OptionalStrictJson;
 use crate::approvals::{self, GrantView, PendingView};
 use crate::error::{FerroError, FerroResult};
 use crate::events::{emit_rejected, Action, SecurityEvent};
+use crate::journal::{Effect, Op};
 use crate::middleware::request_context::RequestContext;
 use crate::state::AppState;
 
@@ -91,13 +92,59 @@ fn approve_error(e: approvals::ApproveError) -> FerroError {
 
 // ── The decisions ─────────────────────────────────────────────────────────────
 
+/// The pending approval `id`, as it is before the decision (none: it is not
+/// open, and the decision is refused without a journal record).
+fn pending_before(state: &AppState, id: &str) -> Option<PendingView> {
+    if approvals::valid_id(id) {
+        state.approvals.get(id, Utc::now())
+    } else {
+        None
+    }
+}
+
+/// Write the intent of a decision, when there is an event for one (none: the
+/// decision is refused before it starts, and nothing is written). `Err`: the
+/// decision widens access and the journal cannot be written.
+async fn open_op(
+    state: &AppState,
+    effect: Effect,
+    intent: Option<SecurityEvent>,
+) -> FerroResult<Option<Op>> {
+    match intent {
+        Some(event) => state.journal.intent(effect, &event).await.map(Some),
+        None => Ok(None),
+    }
+}
+
+/// The intent of an approval of `pending`, as far as it is known before the
+/// decision.
+fn approve_intent(
+    caller: Caller<'_>,
+    pending: &PendingView,
+    approver: &str,
+    minutes: Option<u32>,
+) -> SecurityEvent {
+    let mut event = caller
+        .event(Action::ApprovalGranted)
+        .key_named(&pending.key_id, &pending.key_name)
+        .credentials(pending.item_names())
+        .detail("kind", pending.kind.as_str())
+        .detail("approval_id", pending.id.as_str())
+        .detail("host", pending.host.as_str())
+        .detail_str("approver", approver);
+    if let Some(m) = minutes {
+        event = event.detail("minutes", m);
+    }
+    event
+}
+
 /// Approve the pending approval `id` for `minutes` (already checked with
 /// [`check_minutes`]), from `not_before` when one was chosen (already checked
 /// with [`check_not_before`]: the grant's minutes count from it). Creates the
 /// grant, wakes the held requests and emits `approval_granted`. A second
 /// decision on the same approval is [`FerroError::ApprovalNotPending`] and
 /// changes nothing.
-pub fn approve(
+pub async fn approve(
     state: &AppState,
     caller: Caller<'_>,
     id: &str,
@@ -105,7 +152,16 @@ pub fn approve(
     not_before: Option<DateTime<Utc>>,
     approver: &str,
 ) -> FerroResult<(PendingView, GrantView)> {
-    let result = approve_inner(state, id, minutes, not_before, &decider(caller, approver));
+    // The intent, before the grant exists: approving is access.
+    let intent =
+        pending_before(state, id).map(|p| approve_intent(caller, &p, approver, Some(minutes)));
+    let (op, result) = match open_op(state, Effect::Widens, intent).await {
+        Ok(op) => (
+            op,
+            approve_inner(state, id, minutes, not_before, &decider(caller, approver)),
+        ),
+        Err(e) => (None, Err(e)),
+    };
     match &result {
         Ok((pending, grant)) => {
             let mut event = caller
@@ -131,15 +187,18 @@ pub fn approve(
             if let Some(nb) = grant.not_before {
                 event = event.detail("not_before", rfc3339(nb));
             }
+            state.journal.finish(op, &event).await;
             state.events.emit(event);
         }
-        Err(e) => state.events.emit(
-            caller
+        Err(e) => {
+            let event = caller
                 .event(Action::ApprovalGranted)
                 .failed_with(e)
                 .status(e.status_code().as_u16())
-                .detail_str("approver", approver),
-        ),
+                .detail_str("approver", approver);
+            state.journal.finish(op, &event).await;
+            state.events.emit(event);
+        }
     }
     result
 }
@@ -179,7 +238,7 @@ fn approve_inner(
 /// Wakes the held requests and emits `approval_granted` with `kind` `create`,
 /// `rotate`, `card_use` or `forward` (with `one_shot` true and `max_minutes`
 /// 0).
-pub fn approve_create(
+pub async fn approve_create(
     state: &AppState,
     caller: Caller<'_>,
     id: &str,
@@ -187,13 +246,27 @@ pub fn approve_create(
     approver: &str,
 ) -> FerroResult<PendingView> {
     let ttl = Duration::from_secs(state.config.approval.pending_ttl_secs);
-    let result = if approvals::valid_id(id) {
-        state
-            .approvals
-            .approve_create_not_before(id, ttl, not_before, &decider(caller, approver), Utc::now())
-            .map_err(|_| FerroError::ApprovalNotPending)
-    } else {
-        Err(FerroError::ApprovalNotPending)
+    // The intent, before the approval is given: approving is access.
+    let intent = pending_before(state, id).map(|p| approve_intent(caller, &p, approver, None));
+    let (op, result) = match open_op(state, Effect::Widens, intent).await {
+        Ok(op) => (
+            op,
+            if approvals::valid_id(id) {
+                state
+                    .approvals
+                    .approve_create_not_before(
+                        id,
+                        ttl,
+                        not_before,
+                        &decider(caller, approver),
+                        Utc::now(),
+                    )
+                    .map_err(|_| FerroError::ApprovalNotPending)
+            } else {
+                Err(FerroError::ApprovalNotPending)
+            },
+        ),
+        Err(e) => (None, Err(e)),
     };
     match &result {
         Ok(pending) => {
@@ -220,15 +293,18 @@ pub fn approve_create(
             if pending.ssh.is_some() {
                 event = event.detail("host", pending.host.as_str());
             }
+            state.journal.finish(op, &event).await;
             state.events.emit(event);
         }
-        Err(e) => state.events.emit(
-            caller
+        Err(e) => {
+            let event = caller
                 .event(Action::ApprovalGranted)
                 .failed_with(e)
                 .status(e.status_code().as_u16())
-                .detail_str("approver", approver),
-        ),
+                .detail_str("approver", approver);
+            state.journal.finish(op, &event).await;
+            state.events.emit(event);
+        }
     }
     result
 }
@@ -236,13 +312,26 @@ pub fn approve_create(
 /// Deny the pending approval `id`: its credentials are refused for the key
 /// and origin for `approval.pending_ttl_secs` (a create: that one operation).
 /// Emits `approval_denied`.
-pub fn deny(
+pub async fn deny(
     state: &AppState,
     caller: Caller<'_>,
     id: &str,
     approver: &str,
 ) -> FerroResult<PendingView> {
     let ttl = Duration::from_secs(state.config.approval.pending_ttl_secs);
+    // The intent. A denial only takes access away: it is made whatever the
+    // journal does.
+    let intent = pending_before(state, id).map(|p| {
+        caller
+            .event(Action::ApprovalDenied)
+            .key_named(&p.key_id, &p.key_name)
+            .credentials(p.item_names())
+            .detail("kind", p.kind.as_str())
+            .detail("approval_id", p.id.as_str())
+            .detail("host", p.host.as_str())
+            .detail_str("approver", approver)
+    });
+    let op = open_op(state, Effect::Reduces, intent).await.ok().flatten();
     let result = if approvals::valid_id(id) {
         state
             .approvals
@@ -251,37 +340,44 @@ pub fn deny(
     } else {
         Err(FerroError::ApprovalNotPending)
     };
-    match &result {
-        Ok(pending) => state.events.emit(
-            caller
-                .event(Action::ApprovalDenied)
-                .status(200)
-                .key_named(&pending.key_id, &pending.key_name)
-                .credentials(pending.item_names())
-                .detail("kind", pending.kind.as_str())
-                .detail("approval_id", pending.id.as_str())
-                .detail("host", pending.host.as_str())
-                .detail_str("approver", approver),
-        ),
-        Err(e) => state.events.emit(
-            caller
-                .event(Action::ApprovalDenied)
-                .failed_with(e)
-                .status(e.status_code().as_u16())
-                .detail_str("approver", approver),
-        ),
-    }
+    let event = match &result {
+        Ok(pending) => caller
+            .event(Action::ApprovalDenied)
+            .status(200)
+            .key_named(&pending.key_id, &pending.key_name)
+            .credentials(pending.item_names())
+            .detail("kind", pending.kind.as_str())
+            .detail("approval_id", pending.id.as_str())
+            .detail("host", pending.host.as_str())
+            .detail_str("approver", approver),
+        Err(e) => caller
+            .event(Action::ApprovalDenied)
+            .failed_with(e)
+            .status(e.status_code().as_u16())
+            .detail_str("approver", approver),
+    };
+    state.journal.finish(op, &event).await;
+    state.events.emit(event);
     result
 }
 
 /// End a live grant early. Emits `grant_revoked`. The next request that needs
 /// the credential asks again.
-pub fn revoke_grant(
+pub async fn revoke_grant(
     state: &AppState,
     caller: Caller<'_>,
     id: &str,
     approver: &str,
 ) -> FerroResult<GrantView> {
+    // The intent. Ending a grant only takes access away: it is made whatever
+    // the journal does.
+    let intent = approvals::valid_id(id).then(|| {
+        caller
+            .event(Action::GrantRevoked)
+            .detail("grant_id", id)
+            .detail_str("approver", approver)
+    });
+    let op = open_op(state, Effect::Reduces, intent).await.ok().flatten();
     let result = if approvals::valid_id(id) {
         state
             .approvals
@@ -290,26 +386,24 @@ pub fn revoke_grant(
     } else {
         Err(FerroError::GrantNotFound)
     };
-    match &result {
-        Ok(grant) => state.events.emit(
-            caller
-                .event(Action::GrantRevoked)
-                .status(200)
-                .key_named(&grant.key_id, &grant.key_name)
-                .credentials(&grant.items)
-                .detail("grant_id", grant.id.as_str())
-                .detail("approval_id", grant.approval_id.as_str())
-                .detail("host", grant.host.as_str())
-                .detail_str("approver", approver),
-        ),
-        Err(e) => state.events.emit(
-            caller
-                .event(Action::GrantRevoked)
-                .failed_with(e)
-                .status(e.status_code().as_u16())
-                .detail_str("approver", approver),
-        ),
-    }
+    let event = match &result {
+        Ok(grant) => caller
+            .event(Action::GrantRevoked)
+            .status(200)
+            .key_named(&grant.key_id, &grant.key_name)
+            .credentials(&grant.items)
+            .detail("grant_id", grant.id.as_str())
+            .detail("approval_id", grant.approval_id.as_str())
+            .detail("host", grant.host.as_str())
+            .detail_str("approver", approver),
+        Err(e) => caller
+            .event(Action::GrantRevoked)
+            .failed_with(e)
+            .status(e.status_code().as_u16())
+            .detail_str("approver", approver),
+    };
+    state.journal.finish(op, &event).await;
+    state.events.emit(event);
     result
 }
 
@@ -436,17 +530,19 @@ pub async fn verify_approver_code(
         // The one event that says an approver now refuses every code until a
         // person resets it or enrols it again.
         tracing::warn!("an approver was locked after repeated wrong codes");
-        state.events.emit(
-            caller
-                .event(Action::ApproverLocked)
-                .status(403)
-                .detail_str("approver", crate::approvers::name_for_event(name))
-                .detail("failed_codes", crate::approvers::MAX_FAILED_CODES)
-                .detail(
-                    "window_days",
-                    crate::approvers::FAILURE_WINDOW_SECS / 86_400,
-                ),
-        );
+        let event = caller
+            .event(Action::ApproverLocked)
+            .status(403)
+            .detail_str("approver", crate::approvers::name_for_event(name))
+            .detail("failed_codes", crate::approvers::MAX_FAILED_CODES)
+            .detail(
+                "window_days",
+                crate::approvers::FAILURE_WINDOW_SECS / 86_400,
+            );
+        // The lock is saved: a record of it, best effort (a failure is
+        // counted and alarmed by the journal itself).
+        state.journal.record_reduced(&event).await;
+        state.events.emit(event);
     }
     if let Err(e) = &result {
         let mut event = caller
@@ -687,7 +783,7 @@ pub async fn approve_approval(
     };
     match plan {
         Plan::Once(kind) => {
-            let pending = approve_create(&state, caller, &id, not_before, approver)?;
+            let pending = approve_create(&state, caller, &id, not_before, approver).await?;
             // From the stored decision: a start that passed while the code
             // was verified is no wait, and is not reported as one.
             let when = pending.not_before.map(rfc3339);
@@ -715,7 +811,8 @@ pub async fn approve_approval(
             )))
         }
         Plan::Grant { minutes } => {
-            let (pending, grant) = approve(&state, caller, &id, minutes, not_before, approver)?;
+            let (pending, grant) =
+                approve(&state, caller, &id, minutes, not_before, approver).await?;
             let when = grant.not_before.map(rfc3339);
             Ok(Json(with_when(
                 json!({
@@ -759,7 +856,7 @@ pub async fn deny_approval(
         ctx: &ctx,
         via: Via::Api,
     };
-    deny(&state, caller, &id, API_APPROVER)?;
+    deny(&state, caller, &id, API_APPROVER).await?;
     Ok(Json(json!({ "status": "denied", "id": id })))
 }
 
@@ -777,7 +874,7 @@ pub async fn revoke_grant_route(
         ctx: &ctx,
         via: Via::Api,
     };
-    revoke_grant(&state, caller, &id, API_APPROVER)?;
+    revoke_grant(&state, caller, &id, API_APPROVER).await?;
     Ok(Json(json!({ "status": "revoked", "id": id })))
 }
 

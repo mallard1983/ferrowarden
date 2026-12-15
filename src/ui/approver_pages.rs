@@ -33,7 +33,8 @@ use axum::{
 use zeroize::Zeroizing;
 
 use crate::approvers::{self, EnrolError};
-use crate::events::{Action, SecurityEvent};
+use crate::events::{Action, Outcome, SecurityEvent};
+use crate::journal::Effect;
 use crate::middleware::request_context::RequestContext;
 use crate::ui::admin_pages::{begin_post, fmt_time, nav};
 use crate::ui::handlers::{page, Reply};
@@ -177,22 +178,43 @@ pub async fn approvers_post(
         .map(|n| Zeroizing::new(n.trim().to_string()))
         .unwrap_or_default();
     let wanted = name.to_string();
+    let by = account(&ui, &view).await;
+    let event = |who: &str| {
+        SecurityEvent::new(Action::ApproverEnrol)
+            .request(&ctx)
+            .detail("via", "ui")
+            .detail_str("approver", who)
+            .detail_str("by", &by)
+    };
+    // The intent, before the approver exists: an approver is access. A name
+    // that cannot be one is refused below, before anything starts.
+    let op = if approvers::valid_name(&wanted) {
+        match ui.app.journal.intent(Effect::Widens, &event(&wanted)).await {
+            Ok(op) => Some(op),
+            Err(_) => return journal_refused(&ui, &view, "Could not enrol").await,
+        }
+    } else {
+        None
+    };
+    let attempt = wanted.clone();
     let enrolled = crate::approvers::blocking(&ui.app.approvers, move |s| {
-        s.enrol(&wanted, chrono::Utc::now())
+        s.enrol(&attempt, chrono::Utc::now())
     })
     .await
     .unwrap_or(Err(EnrolError::Unavailable));
+    // An enrolment that did not happen, after its intent: the journal says so.
+    let op = if enrolled.is_err() {
+        let failed = event(&wanted).outcome(Outcome::Failure);
+        ui.app.journal.finish(op, &failed).await;
+        None
+    } else {
+        op
+    };
     match enrolled {
         Ok(enrolled) => {
-            ui.app.events.emit(
-                enrolled.durability.on_event(
-                    SecurityEvent::new(Action::ApproverEnrol)
-                        .request(&ctx)
-                        .detail("via", "ui")
-                        .detail_str("approver", &enrolled.name)
-                        .detail_str("by", &account(&ui, &view).await),
-                ),
-            );
+            let done = enrolled.durability.on_event(event(&enrolled.name));
+            ui.app.journal.finish(op, &done).await;
+            ui.app.events.emit(done);
             render(&ui, &view, StatusCode::OK, None, None, Some(&enrolled)).await
         }
         Err(e @ (EnrolError::InvalidName | EnrolError::Exists | EnrolError::Full)) => {
@@ -253,24 +275,39 @@ pub async fn approver_remove_post(
         return not_found(&ui, &view).await;
     }
     let wanted = name.clone();
+    let by = account(&ui, &view).await;
+    let event = || {
+        SecurityEvent::new(Action::ApproverRemove)
+            .request(&ctx)
+            .detail("via", "ui")
+            .detail_str("approver", &name)
+            .detail_str("by", &by)
+    };
+    // The intent. Removing an approver only takes access away: it is made
+    // whatever the journal does.
+    let op = ui.app.journal.intent(Effect::Reduces, &event()).await.ok();
     let removed = crate::approvers::blocking(&ui.app.approvers, move |s| s.remove_saved(&wanted))
         .await
         .unwrap_or_else(|| Err(std::io::Error::other("task lost")));
     match removed {
         Ok((true, durability)) => {
-            ui.app.events.emit(
-                durability.on_event(
-                    SecurityEvent::new(Action::ApproverRemove)
-                        .request(&ctx)
-                        .detail("via", "ui")
-                        .detail_str("approver", &name)
-                        .detail_str("by", &account(&ui, &view).await),
-                ),
-            );
+            let done = durability.on_event(event());
+            ui.app.journal.finish(op, &done).await;
+            ui.app.events.emit(done);
             Reply::redirect("/ui/approvers?m=removed")
         }
-        Ok((false, _)) => not_found(&ui, &view).await,
+        Ok((false, _)) => {
+            ui.app
+                .journal
+                .finish(op, &event().outcome(Outcome::Failure))
+                .await;
+            not_found(&ui, &view).await
+        }
         Err(_) => {
+            ui.app
+                .journal
+                .finish(op, &event().outcome(Outcome::Failure))
+                .await;
             ui.message_in(
                 &view,
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -313,25 +350,42 @@ pub async fn approver_unlock_post(
         return not_found(&ui, &view).await;
     }
     let wanted = name.clone();
+    let by = account(&ui, &view).await;
+    let event = || {
+        SecurityEvent::new(Action::ApproverUnlocked)
+            .request(&ctx)
+            .detail("via", "ui")
+            .detail_str("approver", &name)
+            .detail_str("by", &by)
+    };
+    // The intent, before the lock is cleared: an unlocked approver accepts
+    // codes again.
+    let op = match ui.app.journal.intent(Effect::Widens, &event()).await {
+        Ok(op) => op,
+        Err(_) => return journal_refused(&ui, &view, "Could not unlock").await,
+    };
     let unlocked = crate::approvers::blocking(&ui.app.approvers, move |s| s.unlock_saved(&wanted))
         .await
         .unwrap_or_else(|| Err(std::io::Error::other("task lost")));
     match unlocked {
         Ok((Some(was_locked), durability)) => {
-            ui.app.events.emit(
-                durability.on_event(
-                    SecurityEvent::new(Action::ApproverUnlocked)
-                        .request(&ctx)
-                        .detail("via", "ui")
-                        .detail_str("approver", &name)
-                        .detail("was_locked", was_locked)
-                        .detail_str("by", &account(&ui, &view).await),
-                ),
-            );
+            let done = durability.on_event(event().detail("was_locked", was_locked));
+            ui.app.journal.finish(Some(op), &done).await;
+            ui.app.events.emit(done);
             Reply::redirect("/ui/approvers?m=unlocked")
         }
-        Ok((None, _)) => not_found(&ui, &view).await,
+        Ok((None, _)) => {
+            ui.app
+                .journal
+                .outcome(op, &event().outcome(Outcome::Failure))
+                .await;
+            not_found(&ui, &view).await
+        }
         Err(_) => {
+            ui.app
+                .journal
+                .outcome(op, &event().outcome(Outcome::Failure))
+                .await;
             ui.message_in(
                 &view,
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -342,6 +396,19 @@ pub async fn approver_unlock_post(
             .await
         }
     }
+}
+
+/// The answer to a change the journal could not take the intent of: nothing
+/// was changed.
+async fn journal_refused(ui: &UiState, view: &SessionView, title: &str) -> Reply {
+    ui.message_in(
+        view,
+        StatusCode::SERVICE_UNAVAILABLE,
+        title,
+        "Ferrowarden could not write the audit journal, so it changed nothing. See the logs.",
+        BACK,
+    )
+    .await
 }
 
 async fn not_found(ui: &UiState, view: &SessionView) -> Reply {

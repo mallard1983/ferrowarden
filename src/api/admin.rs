@@ -381,6 +381,11 @@ pub async fn get_status(
         // directory could not be synced: a power failure may bring the
         // previous version back. Empty when all is confirmed.
         "stores_unconfirmed": crate::durability::unconfirmed(),
+        // The audit journal: whether it is on, whether the last write failed
+        // (changes that widen access are refused while it does), how many
+        // writes failed since the start, its size, and whether that is past
+        // `audit.journal_warn_bytes`.
+        "journal": state.journal.status(),
         // The SSH targets this version refuses to use, because a rule or a
         // profile of theirs is now one that a fixed list forbids (see
         // docs/operations.md). Empty when there are none; `null` when the

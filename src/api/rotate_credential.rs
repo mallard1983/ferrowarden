@@ -50,10 +50,10 @@ fn check_name(name: &str) -> FerroResult<()> {
 }
 
 /// One event for the end of a rotation request.
-fn emit_outcome<T>(
+async fn emit_outcome<T>(
     state: &AppState,
     event: SecurityEvent,
-    progress: &Progress,
+    progress: &mut Progress,
     result: &FerroResult<T>,
 ) {
     let mut event = event;
@@ -70,12 +70,11 @@ fn emit_outcome<T>(
             if let Some(refreshed) = progress.cache_refreshed {
                 event = event.detail("cache_refreshed", refreshed);
             }
-            state.events.emit(event)
         }
-        Err(e) => state
-            .events
-            .emit(event.failed_with(e).status(e.status_code().as_u16())),
+        Err(e) => event = event.failed_with(e).status(e.status_code().as_u16()),
     }
+    state.journal.finish(progress.op.take(), &event).await;
+    state.events.emit(event);
 }
 
 fn agent_event(
@@ -122,16 +121,21 @@ pub async fn rotate_start(
     };
 
     let mut progress = Progress::default();
-    let result = rotate::start(&state, &agent, &ctx, &name, &req, &mut progress).await;
-    let event = agent_event(Action::CredentialRotateStart, &ctx, &agent, &name)
-        .detail("charset", req.charset.as_str())
-        .detail("length", req.length);
+    // The event twice: as the request knows it before the write (the
+    // journal's intent), and with the duration after it.
+    let event = || {
+        agent_event(Action::CredentialRotateStart, &ctx, &agent, &name)
+            .detail("charset", req.charset.as_str())
+            .detail("length", req.length)
+    };
+    let result = rotate::start(&state, &agent, &ctx, &name, &req, &event(), &mut progress).await;
     emit_outcome(
         &state,
-        event.status(StatusCode::ACCEPTED.as_u16()),
-        &progress,
+        event().status(StatusCode::ACCEPTED.as_u16()),
+        &mut progress,
         &result,
-    );
+    )
+    .await;
     result.map(|started| (StatusCode::ACCEPTED, Json(started)))
 }
 
@@ -166,17 +170,18 @@ async fn agent_finish(
     };
 
     let mut progress = Progress::default();
+    let event = || agent_event(action, &ctx, &agent, &name).status(200);
     let result = rotate::finish(
         &state,
         Who::Agent(&agent),
         &name,
         how,
         &rotation_id,
+        &event(),
         &mut progress,
     )
     .await;
-    let event = agent_event(action, &ctx, &agent, &name).status(200);
-    emit_outcome(&state, event, &progress, &result);
+    emit_outcome(&state, event(), &mut progress, &result).await;
     result.map(Json)
 }
 
@@ -226,6 +231,15 @@ pub async fn admin_abort(
     approver: &str,
 ) -> FerroResult<Finished> {
     let mut progress = Progress::default();
+    let event = || {
+        caller
+            .event(Action::CredentialRotateAbort)
+            .credentials([name])
+            .detail("by", BY_ADMIN)
+            .detail_str("approver", approver)
+            .duration(caller.ctx.started.elapsed())
+            .status(200)
+    };
     let result = match check_name(name) {
         Ok(()) => {
             rotate::finish(
@@ -234,20 +248,14 @@ pub async fn admin_abort(
                 name,
                 Finish::Abort,
                 rotation_id,
+                &event(),
                 &mut progress,
             )
             .await
         }
         Err(e) => Err(e),
     };
-    let event = caller
-        .event(Action::CredentialRotateAbort)
-        .credentials([name])
-        .detail("by", BY_ADMIN)
-        .detail_str("approver", approver)
-        .duration(caller.ctx.started.elapsed())
-        .status(200);
-    emit_outcome(state, event, &progress, &result);
+    emit_outcome(state, event(), &mut progress, &result).await;
     result
 }
 

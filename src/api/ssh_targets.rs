@@ -34,6 +34,7 @@ use crate::approvals;
 use crate::durability::Durability;
 use crate::error::{FerroError, FerroResult};
 use crate::events::{emit_rejected, Action, SecurityEvent};
+use crate::journal::Effect;
 use crate::middleware::request_context::RequestContext;
 use crate::ssh::profiles::ProfileSpec;
 use crate::ssh::rules::RuleSpec;
@@ -355,17 +356,36 @@ pub async fn list(state: &Arc<AppState>) -> FerroResult<Vec<Value>> {
 /// the version the change retired are removed ([`target_changed`]), so that
 /// the removal cannot be skipped by a client that went away, and is done
 /// before the task lets go of the change.
+///
+/// The journal (`crate::journal`) takes the change's intent first (`effect`:
+/// a change that widens is refused, with nothing changed, when it cannot be
+/// written) and its outcome, the same event, in the task that made the
+/// change, before the event is emitted: a request that went away cannot skip
+/// it either.
 pub(super) async fn change_and_record<T: Send + 'static>(
     state: &Arc<AppState>,
     event: SecurityEvent,
+    effect: Effect,
     name: &str,
     op: impl FnOnce(&TargetStore) -> Result<(T, Durability), StoreError> + Send + 'static,
     success: impl FnOnce(SecurityEvent, &T, Profile) -> SecurityEvent + Send + 'static,
     settled: impl FnOnce(&AppState, &T) + Send + 'static,
 ) -> FerroResult<(T, Durability)> {
+    // The intent, before anything changes.
+    let journal_op = match state.journal.intent(effect, &event).await {
+        Ok(op) => op,
+        Err(e) => {
+            state.events.emit(failure(event, &e, name));
+            return Err(e);
+        }
+    };
     let recorded = Arc::new(AtomicBool::new(false));
+    // The intent's op: the task writes its outcome, or this function does
+    // when the task never ran.
+    let journal_op = Arc::new(std::sync::Mutex::new(Some(journal_op)));
     let result = {
         let (events, recorded, event) = (state.events.clone(), recorded.clone(), event.clone());
+        let task_op = journal_op.clone();
         let name = name.to_string();
         let state = state.clone();
         targets::blocking_admin(&state.ssh_targets.clone(), move |s| {
@@ -379,30 +399,39 @@ pub(super) async fn change_and_record<T: Send + 'static>(
             // settlement, or here when the change failed.
             let _changing = state.approvals.ssh_target_in_transition(&name);
             let result = op(s);
-            match &result {
+            let done = match &result {
                 Ok((value, durability)) => {
-                    events.emit(durability.on_event(success(event, value, s.class_profile())));
-                    settled(&state, value);
+                    durability.on_event(success(event, value, s.class_profile()))
                 }
                 Err(e) => {
                     log_unavailable(e);
-                    events.emit(failure(event, &to_ferro(e.clone()), &name));
+                    failure(event, &to_ferro(e.clone()), &name)
                 }
+            };
+            if let Some(op) = task_op.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                state.journal.outcome_blocking(op, &done);
+            }
+            events.emit(done);
+            if let Ok((value, _)) = &result {
+                settled(&state, value);
             }
             recorded.store(true, Ordering::SeqCst);
             result
         })
         .await
     };
-    result.map_err(|e| {
-        if recorded.load(Ordering::SeqCst) {
-            to_ferro(e)
-        } else {
+    match result {
+        Ok(ok) => Ok(ok),
+        Err(e) if recorded.load(Ordering::SeqCst) => Err(to_ferro(e)),
+        Err(e) => {
             let e = api_error(e);
-            state.events.emit(failure(event, &e, name));
-            e
+            let done = failure(event, &e, name);
+            let op = journal_op.lock().unwrap_or_else(|e| e.into_inner()).take();
+            state.journal.finish(op, &done).await;
+            state.events.emit(done);
+            Err(e)
         }
-    })
+    }
 }
 
 fn failure(event: SecurityEvent, e: &FerroError, name: &str) -> SecurityEvent {
@@ -425,6 +454,7 @@ pub async fn create(
     let (made, durability) = change_and_record(
         state,
         event,
+        Effect::Widens,
         &name,
         move |s| s.create_saved(&spec, Utc::now()),
         |event, t: &Target, class| {
@@ -469,6 +499,7 @@ pub async fn change(
     let ((_, after), durability) = change_and_record(
         state,
         event,
+        Effect::Widens,
         name,
         move |s| s.update_if(&target, &patch, base.as_deref()),
         |event, (before, after): &(Target, Target), class| {
@@ -518,6 +549,7 @@ pub async fn delete(
     let (gone, durability) = change_and_record(
         state,
         event,
+        Effect::Reduces,
         name,
         move |s| s.delete_if(&target, base.as_deref()),
         |event, t: &Target, _| {

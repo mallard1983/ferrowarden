@@ -1,0 +1,417 @@
+use super::*;
+use crate::digest::{hex, sha384};
+use crate::events::{Action, EventLog, SecurityEvent};
+
+fn events() -> Arc<EventLog> {
+    Arc::new(EventLog::buffer_only(100))
+}
+
+fn event(action: Action) -> SecurityEvent {
+    SecurityEvent::new(action).detail("n", 1)
+}
+
+fn open(dir: &Path, log: &Arc<EventLog>) -> (Journal, Recovery) {
+    Journal::open(dir, 1 << 30, log.clone()).unwrap()
+}
+
+/// The segment files of `dir`, oldest first.
+fn segment_paths(dir: &Path) -> Vec<PathBuf> {
+    list_segments(dir)
+        .unwrap()
+        .into_iter()
+        .map(|(_, p)| p)
+        .collect()
+}
+
+/// Every record of every segment, in order.
+fn records(dir: &Path) -> Vec<Value> {
+    let mut out = Vec::new();
+    for path in segment_paths(dir) {
+        let data = std::fs::read(path).unwrap();
+        for line in complete_lines(&data).0 {
+            out.push(serde_json::from_slice(line).unwrap());
+        }
+    }
+    out
+}
+
+fn kinds(dir: &Path) -> Vec<String> {
+    records(dir)
+        .iter()
+        .map(|r| r["kind"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// Check the whole chain the way an auditor would: the first record's `prev`
+/// is 48 zero bytes, every other is the SHA-384 of the line before it (across
+/// segments), and `seq` counts up with no gap. `Err(seq)`: where it breaks.
+fn verify_chain(dir: &Path) -> Result<(), u64> {
+    let mut prev = hex(&[0u8; 48]);
+    let mut seq = 0u64;
+    for path in segment_paths(dir) {
+        let data = std::fs::read(path).unwrap();
+        for line in complete_lines(&data).0 {
+            let record: Value = serde_json::from_slice(line).map_err(|_| seq)?;
+            if record["prev"].as_str() != Some(prev.as_str()) || record["seq"].as_u64() != Some(seq)
+            {
+                return Err(seq);
+            }
+            prev = hex(&sha384(line));
+            seq += 1;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_new_journal_has_no_previous_end_and_an_open_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let (journal, recovery) = open(dir.path(), &events());
+    assert_eq!(recovery.previous_end, PreviousEnd::None);
+    assert_eq!(recovery.broken_at, None);
+    assert!(recovery.unknown.is_empty());
+    assert!(journal.is_on());
+    assert_eq!(kinds(dir.path()), ["open"]);
+    assert!(journal.bytes() > 0);
+    assert_eq!(verify_chain(dir.path()), Ok(()));
+}
+
+#[tokio::test]
+async fn an_off_journal_writes_nothing_and_never_refuses() {
+    let journal = Journal::off(events());
+    assert!(!journal.is_on());
+    let op = journal
+        .intent(Effect::Widens, &event(Action::KeyCreate))
+        .await
+        .unwrap();
+    assert!(op.id().is_none());
+    journal.outcome(op, &event(Action::KeyCreate)).await;
+    assert!(journal.record(&event(Action::Startup)).await.is_ok());
+    assert!(journal.seal().await.is_ok());
+    assert_eq!(journal.failures(), 0);
+}
+
+#[tokio::test]
+async fn an_intent_and_its_outcome_share_an_op_and_a_sealed_stop_is_seen() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = events();
+    {
+        let (journal, _) = open(dir.path(), &log);
+        let op = journal
+            .intent(Effect::Widens, &event(Action::KeyCreate))
+            .await
+            .unwrap();
+        let id = op.id().unwrap().to_string();
+        journal.outcome(op, &event(Action::KeyCreate)).await;
+        journal.seal().await.unwrap();
+        let all = records(dir.path());
+        assert_eq!(kinds(dir.path()), ["open", "intent", "outcome", "seal"]);
+        assert!(all[1]["op"] == id.as_str());
+        assert!(all[2]["op"] == id.as_str());
+        assert_eq!(all[1]["event"]["event"]["action"], "key_create");
+    }
+    let (_, recovery) = open(dir.path(), &log);
+    assert_eq!(recovery.previous_end, PreviousEnd::Sealed);
+    assert!(recovery.unknown.is_empty());
+    assert_eq!(verify_chain(dir.path()), Ok(()));
+    assert_eq!(segment_paths(dir.path()).len(), 2);
+}
+
+#[tokio::test]
+async fn a_stop_with_no_seal_is_unsealed() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = events();
+    {
+        let (journal, _) = open(dir.path(), &log);
+        journal.record(&event(Action::Startup)).await.unwrap();
+    }
+    let (_, recovery) = open(dir.path(), &log);
+    assert_eq!(recovery.previous_end, PreviousEnd::Unsealed);
+    assert!(recovery.unknown.is_empty());
+    assert_eq!(verify_chain(dir.path()), Ok(()));
+}
+
+#[tokio::test]
+async fn an_intent_with_no_outcome_is_reported_once_as_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = events();
+    let id = {
+        let (journal, _) = open(dir.path(), &log);
+        let op = journal
+            .intent(Effect::Widens, &event(Action::CredentialCreate))
+            .await
+            .unwrap();
+        let id = op.id().unwrap().to_string();
+        // The process stops here: no outcome, no seal.
+        std::mem::forget(op);
+        id
+    };
+    let (journal, recovery) = open(dir.path(), &log);
+    assert_eq!(recovery.unknown.len(), 1);
+    assert!(recovery.unknown[0].0 == id);
+    assert_eq!(
+        recovery.unknown[0].1["event"]["action"],
+        "credential_create"
+    );
+    assert!(kinds(dir.path()).contains(&"unknown".to_string()));
+    assert_eq!(verify_chain(dir.path()), Ok(()));
+    drop(journal);
+    // It is closed now: the next start does not report it again.
+    let (_, again) = open(dir.path(), &log);
+    assert!(again.unknown.is_empty());
+}
+
+#[tokio::test]
+async fn a_torn_last_line_is_found_and_the_chain_goes_on_from_the_last_whole_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = events();
+    {
+        let (journal, _) = open(dir.path(), &log);
+        journal.record(&event(Action::Startup)).await.unwrap();
+    }
+    let newest = segment_paths(dir.path()).pop().unwrap();
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(newest)
+            .unwrap();
+        f.write_all(b"{\"v\":1,\"seq\":9,\"pr").unwrap();
+    }
+    let (journal, recovery) = open(dir.path(), &log);
+    assert_eq!(recovery.previous_end, PreviousEnd::Torn);
+    journal.record(&event(Action::Shutdown)).await.unwrap();
+    assert_eq!(verify_chain(dir.path()), Ok(()));
+}
+
+#[tokio::test]
+async fn a_changed_line_is_found_at_its_seq() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = events();
+    {
+        let (journal, _) = open(dir.path(), &log);
+        for _ in 0..3 {
+            journal.record(&event(Action::Startup)).await.unwrap();
+        }
+    }
+    let newest = segment_paths(dir.path()).pop().unwrap();
+    let text = std::fs::read_to_string(&newest).unwrap();
+    // The `prev` of the record with seq 1 (the second line).
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let second = &lines[1];
+    let at = second.find("\"prev\":\"").unwrap() + "\"prev\":\"".len();
+    let mut bytes = second.clone().into_bytes();
+    bytes[at] = if bytes[at] == b'0' { b'1' } else { b'0' };
+    lines[1] = String::from_utf8(bytes).unwrap();
+    std::fs::write(&newest, lines.join("\n") + "\n").unwrap();
+    assert_eq!(verify_chain(dir.path()), Err(1));
+    let (_, recovery) = open(dir.path(), &log);
+    assert_eq!(recovery.previous_end, PreviousEnd::Broken);
+    assert_eq!(recovery.broken_at, Some(1));
+}
+
+#[tokio::test]
+async fn an_empty_newest_segment_is_removed_and_its_name_reused() {
+    let dir = tempfile::tempdir().unwrap();
+    let empty = dir.path().join("segment-00000000000000000000.jsonl");
+    std::fs::write(&empty, b"").unwrap();
+    let (_, recovery) = open(dir.path(), &events());
+    assert_eq!(recovery.previous_end, PreviousEnd::None);
+    assert_eq!(segment_paths(dir.path()), std::slice::from_ref(&empty));
+    assert!(std::fs::metadata(&empty).unwrap().len() > 0);
+    assert_eq!(verify_chain(dir.path()), Ok(()));
+}
+
+#[tokio::test]
+async fn a_write_after_the_seal_opens_a_new_segment_that_carries_the_open_intents() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = events();
+    {
+        let (journal, _) = open(dir.path(), &log);
+        let op = journal
+            .intent(Effect::Widens, &event(Action::KeyCreate))
+            .await
+            .unwrap();
+        let id = op.id().unwrap().to_string();
+        journal.seal().await.unwrap();
+        journal.outcome(op, &event(Action::KeyCreate)).await;
+        let segments = segment_paths(dir.path());
+        assert_eq!(segments.len(), 2);
+        let all = records(dir.path());
+        let second_open = all.iter().rfind(|r| r["kind"] == "open").unwrap();
+        assert_eq!(second_open["note"]["previous_end"], "sealed");
+        assert!(second_open["note"]["pending"][0]["op"] == id.as_str());
+        assert_eq!(verify_chain(dir.path()), Ok(()));
+    }
+    let (_, recovery) = open(dir.path(), &log);
+    assert!(recovery.unknown.is_empty());
+    assert_eq!(verify_chain(dir.path()), Ok(()));
+}
+
+#[tokio::test]
+async fn a_failing_journal_refuses_what_widens_and_lets_what_reduces_through() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = events();
+    let (journal, _) = open(dir.path(), &log);
+    journal.fail_writes(true);
+
+    let refused = journal
+        .intent(Effect::Widens, &event(Action::KeyCreate))
+        .await;
+    assert!(matches!(refused, Err(FerroError::JournalUnavailable)));
+    let reduce = journal
+        .intent(Effect::Reduces, &event(Action::KeyRevoke))
+        .await
+        .unwrap();
+    // It keeps its op: the outcome names it, and an intent that lands late
+    // is closed by it.
+    assert!(reduce.id().is_some());
+    journal.outcome(reduce, &event(Action::KeyRevoke)).await;
+    assert!(journal.record(&event(Action::Shutdown)).await.is_err());
+    assert_eq!(journal.failures(), 4);
+    assert!(journal.is_failing());
+    assert!(journal.status().failing);
+
+    // One `journal_failed` event for all of them: at most one a minute.
+    let failed = log
+        .recent(100)
+        .iter()
+        .filter(|e| e.event.action == Action::JournalFailed)
+        .count();
+    assert_eq!(failed, 1);
+
+    // The disk comes back: writes work, and the status clears.
+    journal.fail_writes(false);
+    let op = journal
+        .intent(Effect::Widens, &event(Action::KeyCreate))
+        .await
+        .unwrap();
+    assert!(op.id().is_some());
+    journal.outcome(op, &event(Action::KeyCreate)).await;
+    assert!(!journal.is_failing());
+    assert_eq!(journal.failures(), 4);
+    assert_eq!(verify_chain(dir.path()), Ok(()));
+}
+
+#[tokio::test]
+async fn the_size_limit_shows_in_the_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let (journal, _) = Journal::open(dir.path(), 1, events()).unwrap();
+    assert!(journal.over_limit());
+    assert!(journal.status().over_limit);
+    let (big, _) = Journal::open(&dir.path().join("other"), 1 << 30, events()).unwrap();
+    assert!(!big.over_limit());
+}
+
+#[tokio::test]
+async fn a_second_process_on_the_same_directory_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = events();
+    let (first, _) = open(dir.path(), &log);
+    let second = Journal::open(dir.path(), 1 << 30, log.clone());
+    assert!(second.is_err());
+    // Nothing of the first one's was touched.
+    assert_eq!(segment_paths(dir.path()).len(), 1);
+    drop(first);
+    let (_, recovery) = open(dir.path(), &log);
+    assert_eq!(recovery.previous_end, PreviousEnd::Unsealed);
+}
+
+#[tokio::test]
+async fn a_torn_open_record_falls_back_to_the_segment_before_and_loses_no_intent() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = events();
+    let id = {
+        let (journal, _) = open(dir.path(), &log);
+        let op = journal
+            .intent(Effect::Widens, &event(Action::KeyCreate))
+            .await
+            .unwrap();
+        let id = op.id().unwrap().to_string();
+        std::mem::forget(op);
+        id
+    };
+    // The next segment's `open` was cut short by a crash.
+    let next_seq = records(dir.path()).len();
+    let torn = dir.path().join(format!("segment-{next_seq:020}.jsonl"));
+    std::fs::write(&torn, b"{\"v\":1,\"seq\":2,\"kind\":\"op").unwrap();
+    let (journal, recovery) = open(dir.path(), &log);
+    assert_eq!(recovery.previous_end, PreviousEnd::Torn);
+    assert_eq!(recovery.unknown.len(), 1);
+    assert!(recovery.unknown[0].0 == id);
+    journal.record(&event(Action::Shutdown)).await.unwrap();
+    assert_eq!(verify_chain(dir.path()), Ok(()));
+}
+
+#[tokio::test]
+async fn a_write_that_failed_part_way_is_cut_back_and_the_chain_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = events();
+    let (journal, _) = open(dir.path(), &log);
+    journal.record(&event(Action::Startup)).await.unwrap();
+    {
+        // A whole line reached the file but its sync failed: the writer
+        // marked the segment broken and did not count the line.
+        let mut writer = lock(journal.writer.as_ref().unwrap());
+        writer
+            .file
+            .write_all(b"{\"v\":1,\"seq\":2,\"kind\":\"event\"}\n")
+            .unwrap();
+        writer.broken = true;
+    }
+    journal.record(&event(Action::Shutdown)).await.unwrap();
+    assert_eq!(segment_paths(dir.path()).len(), 2);
+    assert_eq!(verify_chain(dir.path()), Ok(()));
+    let first = &segment_paths(dir.path())[0];
+    let text = std::fs::read_to_string(first).unwrap();
+    assert_eq!(text.lines().count(), 2);
+    drop(journal);
+    let (_, recovery) = open(dir.path(), &log);
+    assert_eq!(recovery.previous_end, PreviousEnd::Unsealed);
+}
+
+#[tokio::test]
+async fn a_seal_after_a_failed_write_is_written_in_a_new_segment_and_a_failed_seal_is_counted() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = events();
+    let (journal, _) = open(dir.path(), &log);
+    journal.fail_writes(true);
+    assert!(journal.record(&event(Action::Startup)).await.is_err());
+    assert!(journal.seal().await.is_err());
+    assert_eq!(journal.failures(), 2);
+    assert!(journal.is_failing());
+    journal.fail_writes(false);
+    journal.seal().await.unwrap();
+    assert!(!journal.is_failing());
+    assert_eq!(kinds(dir.path()).last().map(String::as_str), Some("seal"));
+    assert_eq!(verify_chain(dir.path()), Ok(()));
+    drop(journal);
+    let (_, recovery) = open(dir.path(), &log);
+    assert_eq!(recovery.previous_end, PreviousEnd::Sealed);
+}
+
+#[tokio::test]
+async fn the_size_is_measured_again_at_a_new_segment() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = events();
+    {
+        let (journal, _) = open(dir.path(), &log);
+        journal.seal().await.unwrap();
+    }
+    let (journal, _) = Journal::open(dir.path(), 400, log.clone()).unwrap();
+    for _ in 0..3 {
+        journal.record(&event(Action::Startup)).await.unwrap();
+    }
+    assert!(journal.over_limit());
+    // An operator moves the older segment away; the next segment counts
+    // only what is left.
+    let oldest = segment_paths(dir.path()).remove(0);
+    std::fs::rename(&oldest, dir.path().join("archived")).unwrap();
+    journal.seal().await.unwrap();
+    journal.record(&event(Action::Startup)).await.unwrap();
+    let left: u64 = segment_paths(dir.path())
+        .iter()
+        .map(|p| std::fs::metadata(p).unwrap().len())
+        .sum();
+    assert_eq!(journal.bytes(), left);
+}

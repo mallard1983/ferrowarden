@@ -764,7 +764,9 @@ pub async fn approve_post(
             &id,
             not_before,
             &approver(&ui, &view).await,
-        ) {
+        )
+        .await
+        {
             Ok(_) if kind == approvals::ApprovalKind::Rotate => {
                 Reply::redirect("/ui/approvals?m=approved_rotate")
             }
@@ -829,7 +831,9 @@ pub async fn approve_post(
         minutes,
         not_before,
         &approver(&ui, &view).await,
-    ) {
+    )
+    .await
+    {
         Ok((pending, _)) if pending.kind == approvals::ApprovalKind::SshExec => {
             Reply::redirect("/ui/approvals?m=approved_ssh")
         }
@@ -864,7 +868,7 @@ pub async fn deny_post(
     if let Err(redirect) = ui.require_sudo(&view, &format!("/ui/approvals/{id}")) {
         return redirect;
     }
-    match approval_service::deny(&ui.app, caller(&ctx), &id, &approver(&ui, &view).await) {
+    match approval_service::deny(&ui.app, caller(&ctx), &id, &approver(&ui, &view).await).await {
         Ok(_) => Reply::redirect("/ui/approvals?m=denied"),
         Err(e) => failed(&ui, &view, &e).await,
     }
@@ -896,7 +900,9 @@ pub async fn grant_revoke_post(
     if let Err(redirect) = ui.require_sudo(&view, "/ui/approvals") {
         return redirect;
     }
-    match approval_service::revoke_grant(&ui.app, caller(&ctx), &id, &approver(&ui, &view).await) {
+    match approval_service::revoke_grant(&ui.app, caller(&ctx), &id, &approver(&ui, &view).await)
+        .await
+    {
         Ok(_) => Reply::redirect("/ui/approvals?m=revoked"),
         Err(e) => failed(&ui, &view, &e).await,
     }

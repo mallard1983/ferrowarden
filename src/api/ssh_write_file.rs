@@ -73,6 +73,7 @@ use crate::error::{FerroError, FerroResult};
 use crate::events::schema::MAX_FIELD_CHARS;
 use crate::events::sinks::{EVENT_RESERVE, MAX_UDP_DATAGRAM};
 use crate::events::{emit_rejected, truncate, Action, SecurityEvent};
+use crate::journal::Effect;
 use crate::middleware::request_context::RequestContext;
 use crate::proxy::placeholder::{self, Collected, Placeholder};
 use crate::proxy::substitute::{fetch_credentials, ResolvedValues};
@@ -166,6 +167,9 @@ struct Audit {
     shape: Option<&'static str>,
     /// The installer's reason for a refusal.
     reason: Option<String>,
+    /// The journal's record of the write, once its intent was written: the
+    /// request's end writes its outcome.
+    op: Option<crate::journal::Op>,
 }
 
 /// What a write that was confirmed is.
@@ -245,13 +249,13 @@ async fn handle(
     }
     match result {
         Ok(done) => {
-            state.events.emit(
-                event
-                    .detail("size", done.bytes)
-                    .detail("ssh_kex", done.outcome.negotiated.kex)
-                    .detail("ssh_post_quantum", done.outcome.negotiated.post_quantum())
-                    .status(200),
-            );
+            let event = event
+                .detail("size", done.bytes)
+                .detail("ssh_kex", done.outcome.negotiated.kex)
+                .detail("ssh_post_quantum", done.outcome.negotiated.post_quantum())
+                .status(200);
+            state.journal.finish(audit.op.take(), &event).await;
+            state.events.emit(event);
             Ok(Json(WriteResponse {
                 written: true,
                 path,
@@ -259,11 +263,11 @@ async fn handle(
             }))
         }
         Err(refused) => {
-            state.events.emit(
-                event
-                    .failed_with(&refused)
-                    .status(refused.status_code().as_u16()),
-            );
+            let event = event
+                .failed_with(&refused)
+                .status(refused.status_code().as_u16());
+            state.journal.finish(audit.op.take(), &event).await;
+            state.events.emit(event);
             Err(refused)
         }
     }
@@ -413,6 +417,13 @@ async fn admit(
         })?;
     audit.gate.passed = Some(passed.result);
     audit.gate.by = passed.by;
+
+    // The write is attempted from here: the intent, before the checks below,
+    // before the path is recorded and before anything is fetched or sent. A
+    // file on a host is access, so with no journal to say so it is not
+    // written.
+    let intent = event(ctx, agent, audit, &audit.gate.by);
+    audit.op = Some(state.journal.intent(Effect::Widens, &intent).await?);
 
     // What a person approved is what runs: nothing about the request is
     // trusted from before the wait.

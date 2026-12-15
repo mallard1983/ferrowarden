@@ -462,6 +462,8 @@ Admin endpoints require `X-Admin-Key: <key>` where the key matches `FERROWARDEN_
 
 **A save that is not confirmed on disk.** A change to a store (the agent keys, the SSH targets) is written to a temporary file, renamed into place and then its directory is synced, so that the rename survives a power failure. If only that last sync fails (a disk that starts failing while the server runs), the change **is in effect**, in memory and in the file, and the answer is still a success: an error would be untrue, and a retry would act on a state that already changed. The answer then carries `"durability": "uncertain"` as one more field, and only then (it is absent when the save is confirmed). It means: after a power failure the previous version of the file may come back, a revoked key returning among others. Check the disk, and after a restart check that the change is still there. The same fields are on `POST /v1/admin/keys`, `PATCH /v1/admin/keys/{id}`, `DELETE /v1/admin/keys/{id}` and the three changing SSH target endpoints; the change's [event](events.md#a-save-that-is-not-confirmed) has the detail `durability: "uncertain"`, `GET /v1/admin/status` lists the store in `stores_unconfirmed` until a later save of it is confirmed, and `ferrowarden_store_sync_failures_total{store}` counts it ([metrics.md](metrics.md)).
 
+**The audit journal.** A change that grants or widens access (creating a key, a policy change that gives a key more access, an approval, creating or rotating a credential, unlocking the vault, an SSH command, a file write, an SSH target made or changed, an approver enrolled or unlocked) is first written to the [audit journal](events.md#the-audit-journal). When that write fails the change is refused with `503` `journal_unavailable` and **nothing was changed**: retry once the journal can be written again (`GET /v1/admin/status` shows `journal.failing`; the `journal_failed` event says why). Changes that only take access away (revoking, denying, deleting, locking, a policy change that only narrows a key) are made whatever the journal does, and wait at most 5 seconds for it.
+
 ### `POST /v1/unlock`
 
 Unlock the vault by supplying the master password. Only valid when `unlock_mode = manual`.
@@ -830,9 +832,18 @@ Current operational status.
     "items": 3
   },
   "stores_unconfirmed": [],
+  "journal": {
+    "on": true,
+    "failing": false,
+    "failures": 0,
+    "bytes": 18432,
+    "over_limit": false
+  },
   "ssh_targets_disabled": []
 }
 ```
+
+`journal` is the [audit journal](events.md#the-audit-journal): `on` (it has a directory), `failing` (the last write failed: changes that grant or widen access are refused with `503` `journal_unavailable` until one works), `failures` (failed writes since the start), `bytes` (all segments together) and `over_limit` (`bytes` is past `audit.journal_warn_bytes`; Ferrowarden never deletes a segment).
 
 `ssh_targets_disabled` lists the names of the SSH targets that this version loaded [disabled](#ssh-targets): a rule or a profile variable of theirs is one that a fixed list of this version refuses, so every request to them is answered `409` `ssh_target_disabled`. `[]` normally. It is `null` when the targets cannot be read at that moment (the log says why): that is "not known", never "none", and every SSH request is refused meanwhile. See [operations.md](operations.md#ssh-targets-this-version-refuses-to-use). `stores_unconfirmed` lists the stores whose **last** save is [not confirmed on disk](#admin-endpoints): `agent_keys`, `approvers`, `ui_accounts`, `ssh_targets`, `reminders`, `kv_keys` or `ssh_written`. It is `[]` when every store's last save is confirmed, which is the normal state. The next confirmed save of a store takes it off the list. A restart empties it: at start Ferrowarden syncs every store directory, so a change that survived the restart is confirmed on disk from then on (check after the restart that it is still there). The admin UI's status page shows the same as a warning ([operations.md](operations.md#a-save-that-is-not-confirmed-on-disk)).
 

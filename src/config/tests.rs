@@ -37,6 +37,7 @@ fn base_config(mode: UnlockMode) -> Config {
         sessions: Default::default(),
         approval: Default::default(),
         reminders: Default::default(),
+        audit: Default::default(),
         crypto: Default::default(),
         ssh: Default::default(),
     }

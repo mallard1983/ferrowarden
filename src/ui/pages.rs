@@ -105,6 +105,8 @@ pub struct StatusPage<'a> {
     /// The stores whose last save is not confirmed on disk
     /// ([`crate::durability::unconfirmed`]); empty when all is confirmed.
     pub stores_unconfirmed: Vec<&'static str>,
+    /// The audit journal ([`crate::journal::Journal::status`]).
+    pub journal: crate::journal::Status,
     /// The SSH targets this version refuses to use (a rule or a profile of
     /// theirs is one that a fixed list now forbids); empty when there are
     /// none. Names only.

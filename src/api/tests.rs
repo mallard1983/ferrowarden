@@ -34,6 +34,18 @@ fn build_configured(
     keys_file: Option<std::path::PathBuf>,
     tweak: impl FnOnce(&mut Config),
 ) -> (Router, Arc<AppState>) {
+    build_journaled(prefix, admin_burst, keys_file, tweak, None)
+}
+
+/// [`build_configured`] with a real audit journal in `journal_dir` (none: the
+/// journal is off, as in every other test).
+fn build_journaled(
+    prefix: &str,
+    admin_burst: u32,
+    keys_file: Option<std::path::PathBuf>,
+    tweak: impl FnOnce(&mut Config),
+    journal_dir: Option<&std::path::Path>,
+) -> (Router, Arc<AppState>) {
     let mut cfg = Config {
         bind_addr: "127.0.0.1:3000".to_string(),
         bw_serve_url: None,
@@ -75,11 +87,19 @@ fn build_configured(
         sessions: Default::default(),
         approval: Default::default(),
         reminders: Default::default(),
+        audit: Default::default(),
         crypto: Default::default(),
         ssh: Default::default(),
     };
     tweak(&mut cfg);
-    let state = Arc::new(AppState::new(cfg, Arc::new(EventLog::buffer_only(100))));
+    let events = Arc::new(EventLog::buffer_only(100));
+    let mut state = AppState::new(cfg, events.clone());
+    if let Some(dir) = journal_dir {
+        let (journal, _) = crate::journal::Journal::open(dir, 1 << 30, events)
+            .expect("the test's journal directory is usable");
+        state = state.with_journal(Arc::new(journal));
+    }
+    let state = Arc::new(state);
     (router(state.clone()), state)
 }
 
@@ -2929,6 +2949,7 @@ mod create;
 mod durability;
 mod excluded;
 mod forward_gaps;
+mod journal;
 mod redact;
 mod reminders;
 mod rotate;

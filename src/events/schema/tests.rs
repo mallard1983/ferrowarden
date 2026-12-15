@@ -80,6 +80,8 @@ fn all_actions_are_listed() {
             Action::SshExec => 51,
             Action::SshTargetLoaded => 52,
             Action::SshWriteFile => 53,
+            Action::JournalFailed => 54,
+            Action::JournalOutcomeUnknown => 55,
         }
     }
     for (i, a) in Action::ALL.into_iter().enumerate() {

@@ -710,6 +710,10 @@ pub enum Kind {
     KeyPolicyChanged,
     UiSignIn,
     EventsDropped,
+    /// The audit journal could not be written.
+    JournalFailed,
+    /// After a restart, the outcome of a journalled change is unknown.
+    JournalOutcomeUnknown,
     NotificationsDropped,
     Paused {
         limit: u32,
@@ -741,6 +745,8 @@ impl Kind {
             | Kind::VaultUnlockFailed
             | Kind::VaultSyncFailed
             | Kind::EventsDropped
+            | Kind::JournalFailed
+            | Kind::JournalOutcomeUnknown
             | Kind::NotificationsDropped
             | Kind::Paused { .. }
             | Kind::ApprovalRequest
@@ -763,6 +769,8 @@ impl Kind {
         match self {
             Kind::Blocked
             | Kind::EventsDropped
+            | Kind::JournalFailed
+            | Kind::JournalOutcomeUnknown
             | Kind::NotificationsDropped
             | Kind::Paused { .. } => "warning",
             Kind::AuthFailures { .. } | Kind::LockedOut => "lock,warning",
@@ -795,6 +803,8 @@ impl Kind {
             Kind::KeyPolicyChanged => "Ferrowarden: agent key policy changed",
             Kind::UiSignIn => "Ferrowarden: admin UI sign-in",
             Kind::EventsDropped => "Ferrowarden: security events dropped",
+            Kind::JournalFailed => "Ferrowarden: audit journal failing",
+            Kind::JournalOutcomeUnknown => "Ferrowarden: change outcome unknown",
             Kind::NotificationsDropped => "Ferrowarden: notifications dropped",
             Kind::Paused { .. } => "Ferrowarden: notifications paused",
             Kind::Test => "Ferrowarden: test notification",
@@ -1035,6 +1045,8 @@ fn message(kind: &Kind, f: &EventFields) -> String {
             f.count,
             if f.count == 1 { " was" } else { "s were" }
         ),
+        Kind::JournalFailed => "The audit journal could not be written. Changes that grant or widen access are refused until it can be; changes that take access away still go through. Check the disk that holds the journal.".to_string(),
+        Kind::JournalOutcomeUnknown => "Ferrowarden restarted while an audited change was in progress: the change may or may not have been made. The journal_outcome_unknown event names it; check its state.".to_string(),
         Kind::NotificationsDropped => format!(
             "{} notification{} dropped because a queue was full.",
             f.count,

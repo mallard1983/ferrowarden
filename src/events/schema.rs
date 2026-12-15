@@ -99,12 +99,14 @@ pub enum Action {
     SshExec,
     SshTargetLoaded,
     SshWriteFile,
+    JournalFailed,
+    JournalOutcomeUnknown,
 }
 
 impl Action {
     /// Every action, in the order the audit view lists them. Keep in step
     /// with the enum: the `all_actions_are_listed` test counts the variants.
-    pub const ALL: [Action; 54] = [
+    pub const ALL: [Action; 56] = [
         Action::Forward,
         Action::CredentialsList,
         Action::AgentAuth,
@@ -159,6 +161,8 @@ impl Action {
         Action::SshExec,
         Action::SshTargetLoaded,
         Action::SshWriteFile,
+        Action::JournalFailed,
+        Action::JournalOutcomeUnknown,
     ];
 
     /// The action whose wire name (`as_str`) is `name`.
@@ -222,6 +226,8 @@ impl Action {
             Action::SshTargetLoaded => "ssh_target_loaded",
             Action::SshExec => "ssh_exec",
             Action::SshWriteFile => "ssh_write_file",
+            Action::JournalFailed => "journal_failed",
+            Action::JournalOutcomeUnknown => "journal_outcome_unknown",
         }
     }
 
@@ -280,6 +286,8 @@ impl Action {
             | Action::Startup
             | Action::Shutdown
             | Action::EventsDropped
+            | Action::JournalFailed
+            | Action::JournalOutcomeUnknown
             | Action::NotifyTest => "configuration",
         }
     }
@@ -352,6 +360,8 @@ impl Action {
             Action::SshTargetLoaded => "SSH target of the configuration file",
             Action::SshExec => "SSH command",
             Action::SshWriteFile => "SSH file write",
+            Action::JournalFailed => "audit journal",
+            Action::JournalOutcomeUnknown => "audit journal recovery",
         }
     }
 
@@ -412,6 +422,8 @@ impl Action {
             Action::SshTargetLoaded => "SSH target loaded from the configuration file",
             Action::SshExec => "SSH command ran",
             Action::SshWriteFile => "SSH file written",
+            Action::JournalFailed => "the audit journal could not be written",
+            Action::JournalOutcomeUnknown => "a change's outcome is unknown after a restart",
         }
     }
 }
@@ -933,7 +945,9 @@ impl From<&FerroError> for Reason {
             FerroError::OutsideWindow { .. } => Reason::OutsideWindow,
             FerroError::CredentialWindowsInvalid(_) => Reason::CredentialWindowsInvalid,
             FerroError::CredentialRedactInvalid(_) => Reason::CredentialRedactInvalid,
-            FerroError::SshTargetsBusy | FerroError::ShuttingDown => Reason::InternalError,
+            FerroError::SshTargetsBusy
+            | FerroError::ShuttingDown
+            | FerroError::JournalUnavailable => Reason::InternalError,
             FerroError::SshCommandForbidden(_) => Reason::SshCommandForbidden,
             FerroError::SshPathProtected => Reason::SshPathProtected,
             FerroError::SshProtectedContainer => Reason::ProtectedContainer,
@@ -1197,6 +1211,8 @@ impl SecurityEvent {
             Action::VaultLock => vec!["change"],
             Action::VaultSync
             | Action::EventsDropped
+            | Action::JournalFailed
+            | Action::JournalOutcomeUnknown
             | Action::NotifyTest
             | Action::SshTargetLoaded => vec!["info"],
             Action::RotationDue

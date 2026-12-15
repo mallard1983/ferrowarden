@@ -40,6 +40,7 @@ fn policy(allowed: &str) -> Arc<TargetPolicy> {
         sessions: Default::default(),
         approval: Default::default(),
         reminders: Default::default(),
+        audit: Default::default(),
         crypto: Default::default(),
         ssh: Default::default(),
     }))

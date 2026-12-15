@@ -422,10 +422,11 @@ pub async fn link_approve_post(
 
     let result = match minutes {
         None => approval_service::approve_create(&ui.app, caller(&ctx), &id, not_before, &name)
+            .await
             .map(|_| ()),
-        Some(m) => {
-            approval_service::approve(&ui.app, caller(&ctx), &id, m, not_before, &name).map(|_| ())
-        }
+        Some(m) => approval_service::approve(&ui.app, caller(&ctx), &id, m, not_before, &name)
+            .await
+            .map(|_| ()),
     };
     match result {
         Ok(()) => {
@@ -489,7 +490,7 @@ pub async fn link_deny_post(
     {
         return gone(&ui, StatusCode::CONFLICT);
     }
-    match approval_service::deny(&ui.app, caller(&ctx), &id, LINK_DENIER) {
+    match approval_service::deny(&ui.app, caller(&ctx), &id, LINK_DENIER).await {
         Ok(_) => ui.message(
             StatusCode::OK,
             "Denied",
