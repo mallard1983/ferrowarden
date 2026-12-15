@@ -790,9 +790,11 @@ async fn a_client_that_left_wins_over_an_approval_given_in_the_same_instant() {
     // since nobody waits for it; the approval stays for the retry (#136).
     let (_decided, rx) = watch::channel(Decision::Approved);
     let (_stop, shutdown) = watch::channel(false);
-    let waited = crate::middleware::run_to_end::as_request_whose_client_left(
-        wait_for_decision(rx, shutdown, Duration::from_secs(30)),
-    )
+    let waited = crate::middleware::run_to_end::as_request_whose_client_left(wait_for_decision(
+        rx,
+        shutdown,
+        Duration::from_secs(30),
+    ))
     .await;
     assert!(matches!(waited, Waited::ClientGone));
     // Outside a request, the decision is used.

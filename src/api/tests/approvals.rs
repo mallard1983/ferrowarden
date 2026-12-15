@@ -1203,9 +1203,8 @@ async fn a_key_revoked_or_narrowed_while_the_request_waited_sends_nothing() {
                 chrono::Utc::now(),
             )
             .expect("approved");
-        let ctx = crate::middleware::request_context::RequestContext::new(
-            "10.0.0.2".parse().unwrap(),
-        );
+        let ctx =
+            crate::middleware::request_context::RequestContext::new("10.0.0.2".parse().unwrap());
         let caller = crate::api::key_service::Caller {
             ctx: &ctx,
             via: crate::api::key_service::Via::Api,

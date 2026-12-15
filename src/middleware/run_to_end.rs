@@ -24,8 +24,8 @@
 //! ([`InFlight::wait_idle`]). One cut off by that bound is counted in the
 //! `shutdown` event, so a lost event is never a silent one.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::{Request, State};
@@ -137,10 +137,8 @@ pub async fn run_to_end(
         Ok(response) => response,
         // A handler that panicked: the task ended abnormally. The answer is
         // the one an unexpected error gets, with nothing of the panic in it.
-        Err(_) => crate::error::FerroError::Internal(
-            "the request ended abnormally".to_string(),
-        )
-        .into_response(),
+        Err(_) => crate::error::FerroError::Internal("the request ended abnormally".to_string())
+            .into_response(),
     }
 }
 

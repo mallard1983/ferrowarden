@@ -48,12 +48,19 @@ async fn a_request_whose_client_went_away_still_runs_to_its_end() {
     let call = app.oneshot(request("/"));
     let gave_up = tokio::time::timeout(Duration::from_millis(50), call).await;
     assert!(gave_up.is_err(), "the handler was still waiting");
-    assert_eq!(in_flight.running(), 1, "the request goes on without its client");
+    assert_eq!(
+        in_flight.running(),
+        1,
+        "the request goes on without its client"
+    );
 
     // The handler is released and gets to its end.
     release.notify_one();
     assert_eq!(in_flight.wait_idle(Duration::from_secs(5)).await, 0);
-    assert!(done.load(Ordering::SeqCst), "the handler ran after the client left");
+    assert!(
+        done.load(Ordering::SeqCst),
+        "the handler ran after the client left"
+    );
 }
 
 #[tokio::test]
@@ -90,6 +97,9 @@ async fn a_handler_that_panics_is_answered_500_and_leaves_no_count() {
         Arc::new(AtomicBool::new(false)),
     );
     let answer = app.oneshot(request("/panic")).await.unwrap();
-    assert_eq!(answer.status(), axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        answer.status(),
+        axum::http::StatusCode::INTERNAL_SERVER_ERROR
+    );
     assert_eq!(in_flight.running(), 0);
 }

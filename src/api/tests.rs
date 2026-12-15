@@ -3088,7 +3088,10 @@ async fn manual_unlock_whose_first_listing_fails_leaves_the_vault_locked() {
     assert_eq!(e["event"]["outcome"], "failure");
     assert_eq!(e["event"]["reason"], "unlock_failed");
     assert!(state.is_locked().await, "the server says locked");
-    assert!(fake_of(&state).backend_locked(), "and the backend is locked");
+    assert!(
+        fake_of(&state).backend_locked(),
+        "and the backend is locked"
+    );
     // Locked from locked: no vault_lock event claims an unlock that was not.
     assert!(events_of(&state, "vault_lock").is_empty());
 

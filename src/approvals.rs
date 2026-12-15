@@ -3070,9 +3070,10 @@ impl Inner {
     ) -> Use<ApprovedBy> {
         // An expired entry is never used: it is passed over here and left for
         // the sweep, which removes it and records its expiry.
-        let Some(i) = self.approved_creates.iter().position(|a| {
-            a.until > now && a.key_id == key_id && a.fingerprint == fingerprint
-        })
+        let Some(i) = self
+            .approved_creates
+            .iter()
+            .position(|a| a.until > now && a.key_id == key_id && a.fingerprint == fingerprint)
         else {
             return Use::Missing;
         };
