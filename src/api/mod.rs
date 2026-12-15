@@ -24,6 +24,7 @@ use std::sync::Arc;
 use crate::config::split_list;
 use crate::middleware::rate_limit::{rate_limit, LimitState};
 use crate::middleware::request_context::{request_context, TrustedProxies};
+use crate::middleware::run_to_end::run_to_end;
 use crate::net::Cidr;
 use crate::state::AppState;
 
@@ -276,10 +277,16 @@ pub fn router(state: Arc<AppState>) -> Router {
         // Config::load normalizes the prefix to "/seg[/seg...]".
         router.nest(&prefix, api)
     };
+    // Every request runs to its end in a task of its own, so a client that
+    // goes away cannot stop a handler between a change and its event
+    // (middleware::run_to_end). Inside the request context, so the task has
+    // the request id and client IP.
+    let in_flight = state.requests.clone();
     // Outermost layer, added last: every response (including /health, 404s and
     // 429s) gets an X-Request-Id, and the client IP is computed exactly once.
     router
         .with_state(state)
+        .layer(middleware::from_fn_with_state(in_flight, run_to_end))
         .layer(middleware::from_fn_with_state(trusted, request_context))
 }
 

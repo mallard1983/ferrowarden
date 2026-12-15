@@ -3067,6 +3067,45 @@ async fn manual_unlock_that_the_vault_refuses_is_a_recorded_failure() {
     assert_eq!(e["event"]["reason"], "unlock_failed");
 }
 
+#[tokio::test]
+async fn manual_unlock_whose_first_listing_fails_leaves_the_vault_locked() {
+    // The backend takes the password, but the credentials cannot be listed:
+    // the unlock is a failure, and the backend is locked again so that the
+    // event and the server's state agree (#136).
+    let (app, state) = app_with_state("");
+    fake_of(&state).fail_list(true);
+    let password = serde_json::json!({ "password": crate::test_values::random_secret() });
+    let (s, _, _) = call(
+        &app,
+        "POST",
+        "/v1/unlock",
+        &[("x-admin-key", ADMIN_KEY)],
+        Some(&password.to_string()),
+    )
+    .await;
+    assert_ne!(s, StatusCode::OK);
+    let e = &events_of(&state, "vault_unlock")[0];
+    assert_eq!(e["event"]["outcome"], "failure");
+    assert_eq!(e["event"]["reason"], "unlock_failed");
+    assert!(state.is_locked().await, "the server says locked");
+    assert!(fake_of(&state).backend_locked(), "and the backend is locked");
+    // Locked from locked: no vault_lock event claims an unlock that was not.
+    assert!(events_of(&state, "vault_lock").is_empty());
+
+    // The next attempt starts from the beginning and works.
+    fake_of(&state).fail_list(false);
+    let (s, _, _) = call(
+        &app,
+        "POST",
+        "/v1/unlock",
+        &[("x-admin-key", ADMIN_KEY)],
+        Some(&password.to_string()),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(!state.is_locked().await);
+}
+
 #[test]
 #[should_panic(expected = "unsupported method")]
 fn a_route_table_entry_with_an_unknown_method_stops_the_build() {

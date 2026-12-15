@@ -203,7 +203,7 @@ The gate is the last check of `POST /v1/forward`: after the key's policy, the va
    - **Approved** while it waits: the request goes on and the answer is the target's.
    - **Denied**: `403`, `code` `approval_denied`. The agent should stop and tell its human.
    - **Nobody decided** when the wait ends: `403`, `code` `approval_pending`, with an `approval_id`. The message tells the agent to ask its human to approve and then **retry the same request**.
-   - The client **disconnects**: the approval stays open, and the retry will find it.
+   - The client **disconnects**: the request ends there, before anything is fetched or sent, the approval stays open, and the retry will find it. The event of the request is still written: `forward` with `approval` `pending`, `ssh_exec` with `approval_result` `pending`. (A [write-file](api-reference.md#post-v1sshwrite-file) is the exception: once approved it runs, whoever is still listening.)
 
 ```json
 {

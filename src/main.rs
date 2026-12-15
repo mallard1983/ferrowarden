@@ -37,12 +37,13 @@ mod vault;
 mod windows;
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
 use config::{split_list, Config, UnlockMode};
-use events::{Action, EventLog, SecurityEvent};
+use events::{Action, EventLog, Outcome, SecurityEvent};
 use state::AppState;
 use vault::refresh::{spawn_refresher, unlock_from_file};
 use vault::Vault;
@@ -383,6 +384,34 @@ async fn main() -> anyhow::Result<()> {
     // sinks (stdout by default). Application logs stay on tracing.
     let events = EventLog::start(&config.events, config.crypto.syslog())?;
 
+    // From here on, a start or a run that fails still gets its events out: the
+    // ones already queued are flushed, and once `startup` was written a
+    // `shutdown` (outcome failure) ends it, so a stream never shows a start
+    // with no end (#136). `started` is true from `startup` until a `shutdown`
+    // was written.
+    let started = Arc::new(AtomicBool::new(false));
+    let result = run(config, events.clone(), started.clone()).await;
+    if result.is_err() {
+        if started.load(Ordering::Acquire) {
+            events.emit(
+                SecurityEvent::new(Action::Shutdown)
+                    .outcome(Outcome::Failure)
+                    .detail("signal", "none")
+                    .detail("cause", "error"),
+            );
+        }
+        events.flush().await;
+    }
+    result
+}
+
+/// The start after the event log, and the run until the stop. `started` is
+/// true from the `startup` event until a `shutdown` event was written.
+async fn run(
+    config: Config,
+    events: Arc<EventLog>,
+    started: Arc<AtomicBool>,
+) -> anyhow::Result<()> {
     // Push notifications: another consumer of the event stream, with its own
     // queue and workers. Nothing starts unless a sender URL is configured.
     let notify = notify::start(&config.notify, &events, config.crypto.notify())?;
@@ -513,6 +542,7 @@ async fn main() -> anyhow::Result<()> {
         startup_event(&config, state.agent_keys.read().await.len()),
         kv_flavour,
     ));
+    started.store(true, Ordering::Release);
 
     // File mode: read and use the password before accepting any requests.
     // unlock_from_file also syncs the vault and loads the credential cache.
@@ -654,9 +684,11 @@ async fn main() -> anyhow::Result<()> {
     let signal: Arc<OnceLock<&'static str>> = Arc::new(OnceLock::new());
     // One stop signal for every listener.
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let stop_tx = Arc::new(stop_tx);
     tokio::spawn({
         let signal = signal.clone();
         let state = state.clone();
+        let stop_tx = stop_tx.clone();
         async move {
             let _ = signal.set(shutdown_signal().await);
             // Held approval requests answer now instead of delaying the stop.
@@ -729,7 +761,24 @@ async fn main() -> anyhow::Result<()> {
             None => Ok(()),
         }
     };
-    tokio::try_join!(api, ui, metrics_listener)?;
+    let served = tokio::try_join!(api, ui, metrics_listener);
+    if served.is_err() {
+        // A listener failed and the others were dropped with it: stop the rest
+        // as a signal would, and go through the same stop, so the requests
+        // still running get to their events before `shutdown`.
+        state.approvals.shutdown();
+        let _ = stop_tx.send(true);
+    }
+    // A request whose connection was closed (by its client, or cut by the
+    // grace period above) is still running in its own task: let it reach its
+    // answer and its event before `shutdown` is written. One still running
+    // after this is counted in `shutdown`, never left out silently.
+    let requests_cut = state.requests.wait_idle(SHUTDOWN_GRACE).await;
+    if requests_cut > 0 {
+        tracing::warn!(
+            "{requests_cut} request(s) were still running at the stop; their events may be missing"
+        );
+    }
     if let Some(task) = reminders {
         // It is told to stop with the listeners; a check in the middle of a
         // vault call gets the same grace period as an open request.
@@ -742,15 +791,32 @@ async fn main() -> anyhow::Result<()> {
     // its token), now that nothing is using it any more.
     state.vault.shutdown().await;
 
-    // Graceful stop: tell the stream, then flush the sinks before exiting.
-    events.emit(
-        SecurityEvent::new(Action::Shutdown)
-            .detail("signal", signal.get().copied().unwrap_or("none")),
-    );
-    events.flush().await;
-    tracing::info!("Ferrowarden stopped");
+    // One last sweep: what has expired since the sweepers last ran gets its
+    // `session_expire`, `approval_expired` and `grant_expired` now, not never.
+    let now = chrono::Utc::now();
+    sessions::sweep_once(&state, now);
+    approvals::sweep_once(&state, now);
 
-    Ok(())
+    // Graceful stop: tell the stream, then flush the sinks before exiting.
+    let mut stopped = SecurityEvent::new(Action::Shutdown)
+        .detail("signal", signal.get().copied().unwrap_or("none"));
+    if served.is_err() {
+        stopped = stopped.outcome(Outcome::Failure).detail("cause", "error");
+    }
+    if requests_cut > 0 {
+        stopped = stopped.detail("requests_cut", requests_cut);
+    }
+    events.emit(stopped);
+    // Written: the caller does not write another one for the error.
+    started.store(false, Ordering::Release);
+    events.flush().await;
+    match served {
+        Ok(_) => {
+            tracing::info!("Ferrowarden stopped");
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Serve `router` on `addr` (with TLS when a config is given) until the stop

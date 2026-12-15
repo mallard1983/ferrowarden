@@ -61,10 +61,22 @@ pub async fn unlock(
         return Err(e);
     }
 
+    // One unlock at a time (the file mode's re-unlock takes the same lock):
+    // a second unlock whose first sync fails, and locks the backend again,
+    // cannot do so under one that has just succeeded.
+    let _one_at_a_time = state.unlock_lock.lock().await;
     let result = async {
         state.vault.unlock(password).await?;
-        // Sync and refresh the credential cache now that the vault is unlocked
-        refresh_credentials(&state).await
+        // Sync and refresh the credential cache now that the vault is
+        // unlocked. A first sync that did not work is not an unlock: the
+        // backend is locked again, so that what the event says (failed) and
+        // what the server is (locked) agree, and the next attempt starts
+        // from the beginning (#136).
+        if let Err(e) = refresh_credentials(&state).await {
+            state.set_locked("vault_locked").await;
+            return Err(e);
+        }
+        Ok(())
     }
     .await;
 

@@ -50,6 +50,7 @@ use axum::{
 use crate::config::split_list;
 use crate::events::{Action, Outcome, Reason, SecurityEvent};
 use crate::middleware::request_context::{request_context, RequestContext, TrustedProxies};
+use crate::middleware::run_to_end::run_to_end;
 use crate::net::Cidr;
 use crate::state::AppState;
 use crate::vault::Vault;
@@ -431,6 +432,14 @@ pub fn router(ui: Arc<UiState>) -> Router {
         .route("/favicon.ico", get(handlers::favicon))
         .fallback(handlers::fallback)
         .with_state(ui.clone())
-        .layer(middleware::from_fn_with_state(ui, gate))
+        .layer(middleware::from_fn_with_state(ui.clone(), gate))
+        // Every request runs to its end in a task of its own, as on the API
+        // (middleware::run_to_end): an approval, an approver change or a
+        // sign-in is not stopped between its change and its event by a
+        // browser that went away.
+        .layer(middleware::from_fn_with_state(
+            ui.app.requests.clone(),
+            run_to_end,
+        ))
         .layer(middleware::from_fn_with_state(trusted, request_context))
 }

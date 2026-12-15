@@ -56,6 +56,8 @@ pub struct FakeVault {
     /// Every sync fails (the server cannot be reached); the listing still
     /// works, from the copy the fake holds.
     fail_sync: AtomicBool,
+    /// Every listing fails (the backend cannot read its copy).
+    fail_list: AtomicBool,
     create_calls: AtomicUsize,
     /// What the rotation calls were asked to do: `start:<id>`, `commit:<id>`,
     /// `abort:<id>`, in order (refused calls included).
@@ -317,6 +319,16 @@ impl FakeVault {
         self.fail_sync.store(fail, Ordering::SeqCst);
     }
 
+    /// Make listings fail (or work again).
+    pub fn fail_list(&self, fail: bool) {
+        self.fail_list.store(fail, Ordering::SeqCst);
+    }
+
+    /// Whether the backend itself is locked now (what `lock` and `unlock` set).
+    pub fn backend_locked(&self) -> bool {
+        self.locked.load(Ordering::SeqCst)
+    }
+
     /// Make unlocking fail (or work again).
     pub fn fail_unlock(&self, fail: bool) {
         self.fail_unlock.store(fail, Ordering::SeqCst);
@@ -463,6 +475,9 @@ impl Vault for FakeVault {
     async fn list_credentials(&self) -> FerroResult<Listing> {
         if self.locked.load(Ordering::SeqCst) {
             return Err(FerroError::VaultLocked);
+        }
+        if self.fail_list.load(Ordering::SeqCst) {
+            return Err(FerroError::VaultUnavailable);
         }
         Ok(Listing {
             map: self.items.lock().unwrap().clone(),

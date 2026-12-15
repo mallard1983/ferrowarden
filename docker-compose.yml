@@ -234,6 +234,11 @@ services:
     labels:
       ferrowarden.protected: "true"
     restart: unless-stopped
+    # On a stop, Ferrowarden lets running requests finish and writes and
+    # flushes their events before `shutdown` (docs/events.md, "Delivery
+    # guarantees"). Docker kills the process after 10 seconds unless told to
+    # wait longer.
+    stop_grace_period: 60s
     # Hardening (docs/deployment-profiles.md, "Standard"). The image is a
     # static binary on `scratch`: no shell, no curl. Read-only root filesystem,
     # no capabilities (port 3000 is unprivileged), no privilege escalation,

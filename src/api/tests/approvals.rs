@@ -345,6 +345,12 @@ async fn the_client_going_away_leaves_the_approval_open_for_the_retry() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(s.pending().len(), 1, "the approval stays");
     assert_eq!(s.pending()[0].id, open[0].id);
+    // The request ended when its client left, and says so (#136): before,
+    // it was dropped with no event at all.
+    let gone = forward_events(&s);
+    assert_eq!(gone.len(), 1, "{gone:?}");
+    assert_eq!(gone[0]["ferrowarden"]["details"]["approval"], "pending");
+    assert_eq!(s.up.hits(), 0, "nothing was sent");
     // The held request was counted and is not any more: the key can hold again.
     let (st, _) = s.approve(&open[0].id, 5).await;
     assert_eq!(st, StatusCode::OK);
@@ -1178,22 +1184,55 @@ async fn a_key_revoked_or_narrowed_while_the_request_waited_sends_nothing() {
         let held = spawn_forward(&s, &token, s.payload("sensitive"));
         let open = s.wait_for_pending(1).await;
         // Approve first: revoking or changing the policy also clears open
-        // approvals, and the held request must still not be sent.
-        let (st, _) = s.approve(&open[0].id, 5).await;
-        assert_eq!(st, StatusCode::OK);
-        let (st, body) = match change {
-            "revoke" => admin(&s.app, "DELETE", &format!("/v1/admin/keys/{key_id}"), None).await,
+        // approvals, and the held request must still not be sent. Both are
+        // made here, in this task, with no wait in between: the request is
+        // woken by the approval and runs only after the key changed. (Through
+        // the router each call runs in a task of its own, and the woken
+        // request could run first: then it was approved and not yet revoked,
+        // and sending would be right.)
+        s.state
+            .approvals
+            .approve(
+                &open[0].id,
+                "grant-test".to_string(),
+                5,
+                &crate::approvals::Decider {
+                    approver: "tester",
+                    via: "api",
+                },
+                chrono::Utc::now(),
+            )
+            .expect("approved");
+        let ctx = crate::middleware::request_context::RequestContext::new(
+            "10.0.0.2".parse().unwrap(),
+        );
+        let caller = crate::api::key_service::Caller {
+            ctx: &ctx,
+            via: crate::api::key_service::Via::Api,
+        };
+        match change {
+            "revoke" => {
+                let _ = crate::api::key_service::revoke_key(&s.state, caller, &key_id)
+                    .await
+                    .expect("revoked");
+            }
             _ => {
-                admin(
-                    &s.app,
-                    "PATCH",
-                    &format!("/v1/admin/keys/{key_id}"),
-                    Some(r#"{"credentials":["lim_*"]}"#),
+                let narrow = crate::policy::Patch::Value(vec!["lim_*".to_string()]);
+                crate::api::key_service::patch_key(
+                    &s.state,
+                    caller,
+                    &key_id,
+                    narrow,
+                    crate::policy::Patch::Absent,
+                    crate::policy::Patch::Absent,
+                    crate::policy::Patch::Absent,
+                    crate::policy::Patch::Absent,
+                    crate::api::key_service::SaveBase::Unchecked,
                 )
                 .await
+                .expect("narrowed");
             }
-        };
-        assert!(st.is_success(), "{change}: {body}");
+        }
         let (st, r) = held.await.unwrap();
         assert!(st.is_client_error(), "{change}: {st} {r}");
         assert_eq!(s.up.hits(), 0, "{change}: nothing was sent");

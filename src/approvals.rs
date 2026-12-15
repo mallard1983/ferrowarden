@@ -1610,6 +1610,8 @@ pub struct Cleared {
 #[derive(Debug, Default)]
 pub struct Swept {
     pub expired: Vec<PendingView>,
+    /// Approved one-shots that nobody used before they ran out.
+    pub approved: Vec<PendingView>,
     pub grants: Vec<GrantView>,
 }
 
@@ -2867,7 +2869,17 @@ impl ApprovalStore {
             }
         }
         inner.denials.retain(|d| d.until > now);
-        inner.approved_creates.retain(|a| a.until > now);
+        // An approved one-shot that ran out unused is recorded as an expiry
+        // (#136), as it is when it is cleared: every approval can be followed
+        // to its end.
+        let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut inner.approved_creates)
+            .into_iter()
+            .partition(|a| a.until <= now);
+        inner.approved_creates = kept;
+        swept.approved = gone.into_iter().map(|a| a.view).collect();
+        swept
+            .approved
+            .sort_by(|a, b| (a.created, &a.id).cmp(&(b.created, &b.id)));
         inner.prompts.retain(|_, q| {
             while q.front().is_some_and(|t| *t <= now - PROMPT_WINDOW) {
                 q.pop_front();
@@ -3056,12 +3068,11 @@ impl Inner {
         fingerprint: &str,
         now: DateTime<Utc>,
     ) -> Use<ApprovedBy> {
-        // Expired entries are dropped on the way, so none can be used late.
-        self.approved_creates.retain(|a| a.until > now);
-        let Some(i) = self
-            .approved_creates
-            .iter()
-            .position(|a| a.key_id == key_id && a.fingerprint == fingerprint)
+        // An expired entry is never used: it is passed over here and left for
+        // the sweep, which removes it and records its expiry.
+        let Some(i) = self.approved_creates.iter().position(|a| {
+            a.until > now && a.key_id == key_id && a.fingerprint == fingerprint
+        })
         else {
             return Use::Missing;
         };
@@ -3166,6 +3177,8 @@ enum Waited {
     Decision(Decision),
     Timeout,
     Shutdown,
+    /// The client of the held request went away (middleware::run_to_end).
+    ClientGone,
 }
 
 async fn wait_for_decision(
@@ -3174,10 +3187,14 @@ async fn wait_for_decision(
     wait: Duration,
 ) -> Waited {
     tokio::select! {
-        // Polled in the order written: a decision that is ready together with
-        // the timeout (or the shutdown) wins, so that an approval given in
-        // the last instant of the wait is used and not answered `pending`.
+        // Polled in the order written. A client that went away comes first:
+        // a request nobody waits for is not sent, even when its approval came
+        // in the same instant (the approval stays, for the retry). Then a
+        // decision that is ready together with the timeout (or the shutdown)
+        // wins, so that an approval given in the last instant of the wait is
+        // used and not answered `pending`.
         biased;
+        () = crate::middleware::run_to_end::client_gone() => Waited::ClientGone,
         // `Err`: the approval was dropped without a decision.
         r = rx.wait_for(|d| *d != Decision::Pending) => {
             Waited::Decision(r.map_or(Decision::Expired, |d| *d))
@@ -3356,12 +3373,25 @@ async fn gate_grant(
         // lock, no vault call). An approval that is still open keeps its id;
         // otherwise the request is told to retry once Ferrowarden is back.
         Waited::Shutdown => still_open_or_shutting_down(store, view.id),
+        Waited::ClientGone => Err(client_left(view.id)),
     }
 }
 
 /// The answer of a request whose wait ended because the process is stopping:
 /// `approval_pending` with the id while the approval is open, otherwise a
 /// retryable [`FerroError::ShuttingDown`] without an approval id.
+/// A held request whose client went away: it ends here, before anything is
+/// fetched or sent, and its approval stays for the agent's retry (open, or
+/// approved in the same instant: then the retry finds the grant or the
+/// approved one-shot). The answer is `approval_pending`, as for a wait that
+/// ran out; nobody reads it but the event.
+fn client_left(id: String) -> FerroError {
+    FerroError::ApprovalPending {
+        id,
+        runs_after: None,
+    }
+}
+
 fn still_open_or_shutting_down<T>(store: &ApprovalStore, id: String) -> FerroResult<T> {
     if store.get(&id, Utc::now()).is_some() {
         Err(FerroError::ApprovalPending {
@@ -3840,6 +3870,7 @@ where
         }
         // The process is stopping: see `gate_grant`.
         Waited::Shutdown => still_open_or_shutting_down(store, view.id),
+        Waited::ClientGone => Err(client_left(view.id)),
     }
 }
 
@@ -4069,7 +4100,7 @@ pub fn clear_all(state: &AppState, cause: ClearCause) {
 /// `timeout`, `grant_expired`).
 pub fn sweep_once(state: &AppState, now: DateTime<Utc>) {
     let swept = state.approvals.sweep(now);
-    for v in &swept.expired {
+    for v in swept.expired.iter().chain(&swept.approved) {
         state.events.emit(expired_event(v, "timeout"));
     }
     for g in &swept.grants {

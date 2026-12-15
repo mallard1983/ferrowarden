@@ -198,6 +198,10 @@ pub async fn write_file(
     // recorded) with no event. The task runs to its end whatever the client
     // does.
     let (task_state, task_ctx) = (state.clone(), ctx.clone());
+    // A plain spawn on purpose: the task does not see the client going away
+    // (middleware::run_to_end::client_gone), so a write held for its
+    // approval is run once approved, whoever is still listening. Every write
+    // is approved one at a time, for exactly this file (#18).
     let task = tokio::spawn(async move { handle(&task_state, &task_ctx, &agent, payload).await });
     match task.await {
         Ok(result) => result,
