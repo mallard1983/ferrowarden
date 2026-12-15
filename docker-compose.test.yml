@@ -211,6 +211,11 @@ services:
     labels:
       ferrowarden.protected: "true"
     restart: unless-stopped
+    # On a stop, Ferrowarden lets running requests finish and writes and
+    # flushes their events before `shutdown` (docs/events.md, "Delivery
+    # guarantees"). Docker kills the process after 10 seconds unless told to
+    # wait longer.
+    stop_grace_period: 60s
     # Hardened exactly like production (docker-compose.yml): scratch image,
     # read-only root filesystem, no capabilities, no privilege escalation.
     # Writable paths, all on the volume below: /data/agent_keys.json (and its
@@ -353,6 +358,8 @@ services:
     labels:
       ferrowarden.protected: "true"
     restart: unless-stopped
+    # As the main service: time to let requests finish and flush events.
+    stop_grace_period: 60s
     read_only: true
     cap_drop:
       - ALL
@@ -440,6 +447,8 @@ services:
     labels:
       ferrowarden.protected: "true"
     restart: unless-stopped
+    # As the main service: time to let requests finish and flush events.
+    stop_grace_period: 60s
     read_only: true
     cap_drop:
       - ALL
@@ -658,6 +667,8 @@ services:
     labels:
       ferrowarden.protected: "true"
     restart: unless-stopped
+    # As the main service: time to let requests finish and flush events.
+    stop_grace_period: 60s
     read_only: true
     cap_drop:
       - ALL

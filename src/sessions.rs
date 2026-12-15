@@ -706,6 +706,11 @@ pub struct SessionStore {
     /// The last capture revision handed out. Changed only while `map` is
     /// locked.
     revision: std::sync::atomic::AtomicU64,
+    /// Expired sessions that a new capture of the same key and name replaced
+    /// before the sweep found them: the next sweep reports them with the rest,
+    /// so every session that expired gets its `session_expire` (#136).
+    /// Changed only while `map` is locked.
+    expired_replaced: Mutex<Vec<Removed>>,
 }
 
 /// Never prints a value (or a name): counts only.
@@ -764,6 +769,16 @@ impl SessionStore {
             .revision
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             + 1;
+        if let Some(old) = map.get(&slot).filter(|old| old.expires <= now) {
+            self.expired_replaced
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(Removed {
+                    key_id: slot.0.clone(),
+                    key_name: old.key_name.clone(),
+                    name: slot.1.clone(),
+                });
+        }
         map.insert(
             slot,
             Entry {
@@ -945,7 +960,15 @@ impl SessionStore {
 
     /// Remove the sessions that have expired.
     pub fn sweep(&self, now: DateTime<Utc>) -> Vec<Removed> {
-        self.drain(|_, e| e.expires <= now)
+        let mut removed = self.drain(|_, e| e.expires <= now);
+        let _map = self.lock();
+        removed.append(
+            &mut self
+                .expired_replaced
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        removed
     }
 
     fn drain(&self, pick: impl FnMut(&(String, String), &Entry) -> bool) -> Vec<Removed> {

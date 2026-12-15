@@ -33,6 +33,11 @@ services:
     build: ../..
     labels:
       ferrowarden.protected: "true"
+    # On a stop, Ferrowarden lets running requests finish and writes and
+    # flushes their events before `shutdown` (docs/events.md, "Delivery
+    # guarantees"). Docker kills the process after 10 seconds unless told to
+    # wait longer.
+    stop_grace_period: 60s
     restart: unless-stopped
     # Hardening, as in the main docker-compose.yml (docs/deployment-profiles.md,
     # "Standard"). The image is a static binary on `scratch`: no shell, no curl.

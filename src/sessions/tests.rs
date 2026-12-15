@@ -610,6 +610,42 @@ fn a_value_that_holds_a_card_number_is_never_stored_but_is_hidden() {
 }
 
 #[test]
+fn an_expired_session_replaced_by_a_new_capture_is_still_reported_by_the_sweep() {
+    // #136: the capture replaces the entry before the sweep sees it, and
+    // the expiry is reported anyway, once.
+    let store = SessionStore::default();
+    let o = origin("https://a.example.com");
+    let owner = Owner {
+        key_id: "k1",
+        key_name: "agent",
+        origin: &o,
+        generation: 0,
+        sources: &[],
+        bound: &[],
+    };
+    let value = || Zeroizing::new(crate::test_values::random_secret());
+    assert!(store
+        .insert(&owner, "s", value(), now() + secs(10), now(), 4)
+        .is_ok());
+    // A live session replaced is not an expiry.
+    assert!(store
+        .insert(&owner, "s", value(), now() + secs(10), now() + secs(5), 4)
+        .is_ok());
+    assert!(store.sweep(now() + secs(5)).is_empty());
+    // Expired, then captured again before the sweep.
+    assert!(store
+        .insert(&owner, "s", value(), now() + secs(100), now() + secs(20), 4)
+        .is_ok());
+    let swept = store.sweep(now() + secs(20));
+    assert_eq!(swept.len(), 1);
+    assert_eq!(
+        (swept[0].key_id.as_str(), swept[0].name.as_str()),
+        ("k1", "s")
+    );
+    assert!(store.sweep(now() + secs(21)).is_empty(), "reported once");
+}
+
+#[test]
 fn the_key_limit_counts_live_sessions_and_replacing_is_not_new() {
     let store = SessionStore::default();
     let o = origin("https://a.example.com");

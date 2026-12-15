@@ -140,9 +140,10 @@ impl Sink {
             SinkKind::Failing => Err(io::Error::other("the collector is down")),
         };
         if let Err(e) = result {
-            if !matches!(self.kind, SinkKind::File(_)) {
-                self.lost = true;
-            }
+            // The event is lost for this sink. A file's lines already in its
+            // buffer are kept for the next flush, but the line of a failed
+            // write is not among them (#136).
+            self.lost = true;
             self.report(&e);
         }
     }

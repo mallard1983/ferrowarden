@@ -136,6 +136,11 @@ pub struct AppState {
     /// The daily rotation reminder check and the record of its last run
     /// (docs/managed-credentials.md, "Rotation reminders").
     pub reminders: Arc<crate::reminders::Runner>,
+
+    /// The API and admin UI requests still running: each runs to its end in
+    /// a task of its own, and the stop waits for them before `shutdown`
+    /// (`middleware::run_to_end`).
+    pub requests: Arc<crate::middleware::run_to_end::InFlight>,
 }
 
 /// The TLS client configuration of forwarded requests: the public roots plus
@@ -236,6 +241,7 @@ impl AppState {
             approver_lockouts: Arc::new(std::sync::Mutex::new(crate::ui::lockout::Lockouts::new())),
             create_lock: Arc::new(tokio::sync::Mutex::new(())),
             reminders: Arc::new(crate::reminders::Runner::new(config_keys_file.as_deref())),
+            requests: Arc::new(crate::middleware::run_to_end::InFlight::default()),
         }
     }
 

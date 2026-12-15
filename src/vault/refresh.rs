@@ -328,7 +328,13 @@ async fn unlock_from_file_inner(state: &AppState) -> FerroResult<()> {
         .ok_or_else(|| FerroError::Config("unlock_file is not set".to_string()))?;
     let password = read_password_file(path)?;
     state.vault.unlock(password).await?;
-    refresh_credentials(state).await?;
+    // As for the KV sign-in above: a first sync that did not work is not an
+    // unlock, so the backend is locked again and the failure is what the
+    // event and the lock state both say.
+    if let Err(e) = refresh_credentials(state).await {
+        state.set_locked("vault_locked").await;
+        return Err(e);
+    }
     state.set_unlocked().await;
     Ok(())
 }

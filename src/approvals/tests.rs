@@ -784,6 +784,45 @@ fn an_approved_create_that_is_not_used_expires() {
     assert!(s.consume_create("k1", "fp-b", t0() + secs(701)).is_none());
 }
 
+#[tokio::test]
+async fn a_client_that_left_wins_over_an_approval_given_in_the_same_instant() {
+    // Both are ready when the held request's task resumes: it is not sent,
+    // since nobody waits for it; the approval stays for the retry (#136).
+    let (_decided, rx) = watch::channel(Decision::Approved);
+    let (_stop, shutdown) = watch::channel(false);
+    let waited = crate::middleware::run_to_end::as_request_whose_client_left(wait_for_decision(
+        rx,
+        shutdown,
+        Duration::from_secs(30),
+    ))
+    .await;
+    assert!(matches!(waited, Waited::ClientGone));
+    // Outside a request, the decision is used.
+    let (_decided, rx) = watch::channel(Decision::Approved);
+    let (_stop, shutdown) = watch::channel(false);
+    let waited = wait_for_decision(rx, shutdown, Duration::from_secs(30)).await;
+    assert!(matches!(waited, Waited::Decision(Decision::Approved)));
+}
+
+#[test]
+fn an_approved_create_that_runs_out_is_reported_by_the_sweep() {
+    // #136: an approved one-shot nobody used ends with an `approval_expired`
+    // like every other approval, not silently.
+    let s = store();
+    let (a, _, _g) = pending_id(check_create(&s, "k1", "fp-a", &cfg(), t0()));
+    let view = approve_create(&s, &a, t0());
+    // Before it runs out: kept, and nothing to report.
+    let swept = s.sweep(t0() + secs(599));
+    assert!(swept.approved.is_empty());
+    // A use after it ran out is refused and leaves it for the sweep.
+    assert!(s.consume_create("k1", "fp-a", t0() + secs(601)).is_none());
+    let swept = s.sweep(t0() + secs(601));
+    let ids: Vec<&str> = swept.approved.iter().map(|v| v.id.as_str()).collect();
+    assert_eq!(ids, [view.id.as_str()]);
+    // Reported once.
+    assert!(s.sweep(t0() + secs(700)).approved.is_empty());
+}
+
 #[test]
 fn a_denied_create_is_refused_without_a_new_prompt_for_the_cooldown() {
     let s = store();
