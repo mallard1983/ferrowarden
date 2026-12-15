@@ -809,8 +809,14 @@ async fn run(
     events.emit(stopped);
     // Written: the caller does not write another one for the error.
     started.store(false, Ordering::Release);
-    events.flush().await;
+    let flushed = events.flush().await;
     match served {
+        // `shutdown` is already written and cannot say this: the exit status
+        // does, so a stop whose events may not have reached the sinks is not
+        // a clean one (#136).
+        Ok(_) if !flushed.is_complete() => Err(anyhow::anyhow!(
+            "stopped, but the security events may not all have reached the sinks ({flushed:?})"
+        )),
         Ok(_) => {
             tracing::info!("Ferrowarden stopped");
             Ok(())
