@@ -2304,7 +2304,7 @@ impl TestEnv {
             .send()
             .await
             .expect("create key failed");
-        assert_eq!(resp.status(), 201, "creating key {name}");
+        assert_eq!(resp.status(), 201, "creating an agent key");
         let body: Value = resp.json().await.unwrap();
         (
             body["id"].as_str().unwrap().to_string(),
@@ -6170,20 +6170,100 @@ struct ToolRun {
 /// The longest one probe that is not part of the wait for the upload may take.
 const TOOL_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
 
+/// Run `cmd` with `stdin` on its standard input for at most `limit`, the
+/// limit holding for the whole run: the wait for the exit and the collection
+/// of the output both. Past it the process is killed and reaped and the run
+/// says `timed_out` (as it does for a process whose exit is only seen after
+/// the limit). `None` when the process cannot be started.
+fn run_bounded(
+    mut cmd: std::process::Command,
+    stdin: Option<&[u8]>,
+    limit: std::time::Duration,
+) -> Option<ToolRun> {
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+    let start = std::time::Instant::now();
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let mut pipe = child.stdin.take()?;
+    let mut out_pipe = child.stdout.take()?;
+    let mut err_pipe = child.stderr.take()?;
+    let input = stdin.map(<[u8]>::to_vec).unwrap_or_default();
+    // Threads, so that a large input and large outputs cannot block each
+    // other or the wait below. They are never joined: a helper process of
+    // docker may hold a pipe a little after the kill, and the deadline must
+    // hold regardless.
+    std::thread::spawn(move || {
+        let _ = pipe.write_all(&input);
+    });
+    let (tx, rx) = std::sync::mpsc::channel::<(bool, Vec<u8>)>();
+    let tx_err = tx.clone();
+    std::thread::spawn(move || {
+        let mut v = Vec::new();
+        let _ = out_pipe.read_to_end(&mut v);
+        let _ = tx.send((true, v));
+    });
+    std::thread::spawn(move || {
+        let mut v = Vec::new();
+        let _ = err_pipe.read_to_end(&mut v);
+        let _ = tx_err.send((false, v));
+    });
+    let timed_out = |child: &mut std::process::Child| {
+        // Out of time: kill and reap it.
+        let _ = child.kill();
+        let _ = child.wait();
+        Some(ToolRun {
+            ok: false,
+            timed_out: true,
+            stdout: Vec::new(),
+            stderr: String::new(),
+        })
+    };
+    let status = loop {
+        match child.try_wait().ok()? {
+            Some(status) => break status,
+            None if start.elapsed() >= limit => return timed_out(&mut child),
+            None => std::thread::sleep(std::time::Duration::from_millis(50)),
+        }
+    };
+    // An exit seen after the budget is a timeout too.
+    if start.elapsed() >= limit {
+        return timed_out(&mut child);
+    }
+    let (mut stdout, mut stderr) = (None, None);
+    while stdout.is_none() || stderr.is_none() {
+        let left = limit.saturating_sub(start.elapsed());
+        match rx.recv_timeout(left) {
+            Ok((true, v)) => stdout = Some(v),
+            Ok((false, v)) => stderr = Some(v),
+            Err(_) => return timed_out(&mut child),
+        }
+    }
+    if start.elapsed() >= limit {
+        return timed_out(&mut child);
+    }
+    Some(ToolRun {
+        ok: status.success(),
+        timed_out: false,
+        stdout: stdout.unwrap_or_default(),
+        stderr: String::from_utf8_lossy(&stderr.unwrap_or_default()).into_owned(),
+    })
+}
+
 /// Run `docker compose -f docker-compose.test.yml run --rm -T --no-deps
-/// SERVICE ARGS...`, with `stdin` on its standard input, for at most `limit`:
-/// past it the process is killed and reaped and the run says `timed_out`.
-/// `None` when docker itself cannot be run.
+/// SERVICE ARGS...` (see [`run_bounded`]). `None` when docker cannot be run.
 fn compose_run(
     service: &str,
     args: &[&str],
     stdin: Option<&[u8]>,
     limit: std::time::Duration,
 ) -> Option<ToolRun> {
-    use std::io::{Read, Write};
-    use std::process::{Command, Stdio};
-    let mut child = Command::new("docker")
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
+    let mut cmd = std::process::Command::new("docker");
+    cmd.current_dir(env!("CARGO_MANIFEST_DIR"))
         .args([
             "compose",
             "-f",
@@ -6196,60 +6276,8 @@ fn compose_run(
             "--no-deps",
             service,
         ])
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .ok()?;
-    let mut pipe = child.stdin.take()?;
-    let mut out_pipe = child.stdout.take()?;
-    let mut err_pipe = child.stderr.take()?;
-    let input = stdin.map(<[u8]>::to_vec).unwrap_or_default();
-    // Threads, so that a large input and large outputs cannot block each
-    // other or the wait below.
-    let writer = std::thread::spawn(move || {
-        let _ = pipe.write_all(&input);
-    });
-    let out_reader = std::thread::spawn(move || {
-        let mut v = Vec::new();
-        let _ = out_pipe.read_to_end(&mut v);
-        v
-    });
-    let err_reader = std::thread::spawn(move || {
-        let mut v = Vec::new();
-        let _ = err_pipe.read_to_end(&mut v);
-        v
-    });
-    let start = std::time::Instant::now();
-    loop {
-        match child.try_wait().ok()? {
-            Some(status) => {
-                let _ = writer.join();
-                return Some(ToolRun {
-                    ok: status.success(),
-                    timed_out: false,
-                    stdout: out_reader.join().unwrap_or_default(),
-                    stderr: String::from_utf8_lossy(&err_reader.join().unwrap_or_default())
-                        .into_owned(),
-                });
-            }
-            None if start.elapsed() >= limit => {
-                // Out of time: kill and reap it. The reader threads end with
-                // their pipes and are not waited for (a helper process of
-                // docker may hold a pipe a little longer).
-                let _ = child.kill();
-                let _ = child.wait();
-                return Some(ToolRun {
-                    ok: false,
-                    timed_out: true,
-                    stdout: Vec::new(),
-                    stderr: String::new(),
-                });
-            }
-            None => std::thread::sleep(std::time::Duration::from_millis(50)),
-        }
-    }
+        .args(args);
+    run_bounded(cmd, stdin, limit)
 }
 
 /// The AWS CLI as `role` (`reader`, `writer` or `admin`) against the archive's
@@ -6369,6 +6397,68 @@ fn is_op_id(v: &Value) -> bool {
     })
 }
 
+/// An archived object as the test reads it: its key, the bytes as stored
+/// (age) and the journal records it holds.
+struct ArchivedObject {
+    key: String,
+    cipher: Vec<u8>,
+    records: Vec<Value>,
+}
+
+/// The records of one decrypted segment, each checked against what the
+/// journal's format defines: a JSON object with `kind`, `prev` and `seq`;
+/// `seq` counts up without a gap; and every record after the first has a
+/// `prev` that is the lowercase hex SHA-384 of the line before it (the line
+/// without its newline, src/journal.rs).
+fn journal_records(key: &str, plain: &[u8]) -> Vec<Value> {
+    use sha2::Digest as _;
+    let text = std::str::from_utf8(plain).unwrap_or_else(|_| panic!("{key} is not UTF-8"));
+    let mut records = Vec::new();
+    let mut prev_seq: Option<u64> = None;
+    let mut prev_line: Option<&str> = None;
+    for line in text.lines() {
+        let r: Value =
+            serde_json::from_str(line).unwrap_or_else(|_| panic!("a line of {key} is not JSON"));
+        assert!(r["kind"].is_string(), "a record has a kind");
+        let prev = r["prev"].as_str().expect("a record has prev");
+        let seq = r["seq"].as_u64().expect("a record has seq");
+        if let Some(p) = prev_seq {
+            assert_eq!(seq, p + 1, "seq counts up with no gap within a segment");
+        }
+        if let Some(before) = prev_line {
+            let digest = sha2::Sha384::digest(before.as_bytes());
+            let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+            assert_eq!(prev, hex, "prev is the SHA-384 of the line before it");
+        }
+        prev_seq = Some(seq);
+        prev_line = Some(line);
+        records.push(r);
+    }
+    assert!(!records.is_empty(), "{key} holds no records");
+    records
+}
+
+/// The intent of the key creation named `marker` and the outcome of the same
+/// operation, wherever they are among `objects`: the index of the object that
+/// holds the intent, and the two records.
+fn change_records(objects: &[ArchivedObject], marker: &str) -> Option<(usize, Value, Value)> {
+    let all = || {
+        objects
+            .iter()
+            .enumerate()
+            .flat_map(|(i, o)| o.records.iter().map(move |r| (i, r)))
+    };
+    let (at, intent) = all().find(|(_, r)| {
+        r["kind"] == "intent"
+            && r["event"]["event"]["action"] == "key_create"
+            && r.to_string().contains(marker)
+    })?;
+    let outcome = all()
+        .map(|(_, r)| r)
+        .find(|r| r["kind"] == "outcome" && r["op"] == intent["op"])?;
+    Some((at, intent.clone(), outcome.clone()))
+}
+
 /// The archive (docs/audit-archive.md): an audit-critical change made through
 /// the admin API ends up, within a minute, as an object in the archive's
 /// bucket that is
@@ -6388,17 +6478,20 @@ async fn test_audit_archive_uploads_encrypted_locked_segments() {
     if !env.require_native("the audit archive is configured on the native stack's first instance") {
         return;
     }
-    if docker(&[
+    // The store's container, found with a bounded `docker compose ps`.
+    let mut ps = std::process::Command::new("docker");
+    ps.current_dir(env!("CARGO_MANIFEST_DIR")).args([
         "compose",
         "-f",
         "docker-compose.test.yml",
         "ps",
         "-q",
         "seaweedfs",
-    ])
-    .filter(|id| !id.is_empty())
-    .is_none()
-    {
+    ]);
+    let store_up = run_bounded(ps, None, std::time::Duration::from_secs(60))
+        .filter(|r| r.ok && !r.timed_out)
+        .is_some_and(|r| !String::from_utf8_lossy(&r.stdout).trim().is_empty());
+    if !store_up {
         // CI brings the store up (scripts/dev-setup.sh): there a missing
         // store is a failure, not a reason to skip.
         assert!(
@@ -6425,9 +6518,14 @@ async fn test_audit_archive_uploads_encrypted_locked_segments() {
     // is ignored.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
     let left = || deadline.saturating_duration_since(std::time::Instant::now());
-    let mut found: Option<(String, Vec<u8>, Vec<u8>)> = None;
+    // The intent and the outcome of the change may land in different objects
+    // (the journal's segment can end between them): every new object is
+    // checked as a journal segment, and the two records are paired by their
+    // operation id across all the objects found before the deadline.
+    let mut objects: Vec<ArchivedObject> = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    'wait: while found.is_none() {
+    let mut pair: Option<(usize, Value, Value)> = None;
+    'wait: loop {
         let listed = archive_keys_within(left());
         if std::time::Instant::now() >= deadline {
             break;
@@ -6443,21 +6541,26 @@ async fn test_audit_archive_uploads_encrypted_locked_segments() {
             let Some((cipher, plain)) = got else {
                 break 'wait;
             };
-            if String::from_utf8_lossy(&plain).contains(&marker) {
-                found = Some((key, cipher, plain));
-                break;
+            let records = journal_records(&key, &plain);
+            objects.push(ArchivedObject {
+                key,
+                cipher,
+                records,
+            });
+            pair = change_records(&objects, &marker);
+            if pair.is_some() {
+                break 'wait;
             }
         }
-        if found.is_none() {
-            if left().is_zero() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_secs(3).min(left())).await;
+        if left().is_zero() {
+            break;
         }
+        tokio::time::sleep(std::time::Duration::from_secs(3).min(left())).await;
     }
-    let Some((key, cipher, plain)) = found else {
-        panic!("no archived object holds the key creation within 90 seconds");
+    let Some((at, intent, outcome)) = pair else {
+        panic!("no archived objects hold the key creation (intent and outcome) within 90 seconds");
     };
+    let ArchivedObject { key, cipher, .. } = objects.swap_remove(at);
     assert!(
         key.starts_with(ARCHIVE_PREFIX) && key.ends_with(".jsonl.age"),
         "the object key has the documented shape: {key}"
@@ -6472,35 +6575,14 @@ async fn test_audit_archive_uploads_encrypted_locked_segments() {
         "the object holds the journal in the clear"
     );
 
-    // The plaintext: the journal's records, chained, with the change.
-    let text = String::from_utf8(plain).expect("the journal is UTF-8");
-    let records: Vec<Value> = text
-        .lines()
-        .map(|l| serde_json::from_str(l).expect("every journal line is JSON"))
-        .collect();
-    assert!(!records.is_empty());
-    let mut prev_seq: Option<u64> = None;
-    for r in &records {
-        assert!(r["kind"].is_string(), "a record has a kind");
-        assert!(r["prev"].is_string(), "a record has prev");
-        let seq = r["seq"].as_u64().expect("a record has seq");
-        if let Some(p) = prev_seq {
-            assert_eq!(seq, p + 1, "seq counts up with no gap within a segment");
-        }
-        prev_seq = Some(seq);
-    }
-    let of_change = |kind: &str| {
-        records.iter().find(|r| {
-            r["kind"] == kind
-                && r["event"]["event"]["action"] == "key_create"
-                && r.to_string().contains(&marker)
-        })
-    };
-    let intent = of_change("intent").expect("the intent of the key creation is archived");
-    let outcome = of_change("outcome").expect("the outcome of the key creation is archived");
+    // The change itself: its intent and outcome, one operation, succeeded.
     assert!(is_op_id(&intent["op"]), "the intent has an operation id");
     assert!(is_op_id(&outcome["op"]), "the outcome has an operation id");
     assert_eq!(intent["op"], outcome["op"], "one operation");
+    assert_eq!(
+        outcome["event"]["event"]["outcome"], "success",
+        "the key creation succeeded"
+    );
 
     // Locked: COMPLIANCE, for about the configured day.
     let ret = archive_aws(
@@ -8168,7 +8250,7 @@ impl TestEnv {
                 ),
             )
             .await;
-        assert_eq!(resp.status(), 201, "creating key {name}");
+        assert_eq!(resp.status(), 201, "creating an agent key");
         let body: Value = resp.json().await.unwrap();
         let token = body["token"].as_str().unwrap().to_string();
         record_secret_for_gate(&token);
@@ -9316,7 +9398,7 @@ impl TestEnv {
                 })),
             )
             .await;
-        assert_eq!(resp.status(), 201, "creating key {name}");
+        assert_eq!(resp.status(), 201, "creating an agent key");
         let body: Value = resp.json().await.unwrap();
         let token = body["token"].as_str().unwrap().to_string();
         record_secret_for_gate(&token);
@@ -10236,7 +10318,7 @@ impl TestEnv {
                 })),
             )
             .await;
-        assert_eq!(resp.status(), 201, "creating key {name}");
+        assert_eq!(resp.status(), 201, "creating an agent key");
         let body: Value = resp.json().await.unwrap();
         let token = body["token"].as_str().unwrap().to_string();
         record_secret_for_gate(&token);

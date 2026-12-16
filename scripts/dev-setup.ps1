@@ -326,18 +326,34 @@ function New-ArchiveSecrets {
     # the public key on stderr: shown only on a failure.
     $nonEmpty = { param($n) (Test-Path "$secretsDir\$n") -and ((Get-Item "$secretsDir\$n").Length -gt 0) }
     if (-not (& $nonEmpty 'archive_age_identity')) {
-        Remove-Item "$secretsDir\archive_age_identity" -ErrorAction SilentlyContinue
-        $out = docker compose -f docker-compose.test.yml --profile setup run --rm archive-keygen -pq -o /secrets/archive_age_identity 2>&1
-        if ($LASTEXITCODE -ne 0) { $out | Write-Host; throw 'age-keygen could not make the archive age identity' }
+        # Made in a file of its own and moved into place only once age-keygen
+        # has succeeded, so that a failure leaves nothing half-written.
+        Remove-Item "$secretsDir\archive_age_identity.new" -ErrorAction SilentlyContinue
+        $out = docker compose -f docker-compose.test.yml --profile setup run --rm archive-keygen -pq -o /secrets/archive_age_identity.new 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            $out | Write-Host
+            Remove-Item "$secretsDir\archive_age_identity.new" -ErrorAction SilentlyContinue
+            throw 'age-keygen could not make the archive age identity'
+        }
+        # A recipients file of an identity that is gone does not fit the new
+        # one: invalidated before the new identity is installed, derived from
+        # it below.
+        Remove-Item "$secretsDir\archive_age_recipients", "$secretsDir\archive_age_identity" -ErrorAction SilentlyContinue
+        Move-Item -Force "$secretsDir\archive_age_identity.new" "$secretsDir\archive_age_identity"
         Write-Sub 'Generated: archive_age_identity'
-        # A recipients file of an identity that is gone does not fit the new one.
-        Remove-Item "$secretsDir\archive_age_recipients" -ErrorAction SilentlyContinue
     } else {
         Write-Sub 'Skipping: archive_age_identity already exists'
     }
     if (-not (& $nonEmpty 'archive_age_recipients')) {
-        Remove-Item "$secretsDir\archive_age_recipients" -ErrorAction SilentlyContinue
-        Invoke-Compose --profile setup run --rm archive-keygen -y -o /secrets/archive_age_recipients /secrets/archive_age_identity
+        # Derived into a file of its own, then moved into place.
+        Remove-Item "$secretsDir\archive_age_recipients", "$secretsDir\archive_age_recipients.new" -ErrorAction SilentlyContinue
+        try {
+            Invoke-Compose --profile setup run --rm archive-keygen -y -o /secrets/archive_age_recipients.new /secrets/archive_age_identity
+        } catch {
+            Remove-Item "$secretsDir\archive_age_recipients.new" -ErrorAction SilentlyContinue
+            throw
+        }
+        Move-Item -Force "$secretsDir\archive_age_recipients.new" "$secretsDir\archive_age_recipients"
         Write-Sub 'Generated: archive_age_recipients'
     } else {
         Write-Sub 'Skipping: archive_age_recipients already exists'
@@ -350,6 +366,30 @@ function New-ArchiveSecrets {
         Write-Secret "$secretsDir\$n.tmp" $c
         Move-Item -Force "$secretsDir\$n.tmp" "$secretsDir\$n"
     }
+}
+
+# The internal CA of an existing test stack was made with the names the stack
+# had then, and keeps a name it does not permit out of the certificates until
+# the next CA (docs/tls.md): the audit archive's store, `seaweedfs`, would never
+# get a certificate that its clients accept, and its healthcheck would fail
+# without saying why. Say so here, before anything is started. Nothing is
+# deleted.
+function Test-InternalPkiNames {
+    $vol = 'ferrowarden-test_internal-pki'
+    docker volume inspect $vol *> $null
+    if ($LASTEXITCODE -ne 0) { return }
+    $line = Select-String -Path 'docker-compose.test.yml' -Pattern '^\s*image:\s*(chrislusf/seaweedfs\S*)' | Select-Object -First 1
+    if (-not $line) { return }
+    $image = $line.Matches[0].Groups[1].Value
+    $sans = docker run --rm --network none --entrypoint cat -v "${vol}:/pki:ro" $image /pki/vaultwarden.sans 2>$null
+    if ($LASTEXITCODE -ne 0 -or -not $sans -or ($sans -match 'DNS:seaweedfs')) { return }
+    Write-Host "ERROR: this test stack's internal CA (volume $vol) was made before the audit" -ForegroundColor Red
+    Write-Host "archive's store existed and does not permit the name seaweedfs, so the store"
+    Write-Host "cannot get a certificate that its clients accept (the certificate's names are"
+    Write-Host "$sans)."
+    Write-Host 'Reset the test stack and run this script again (this deletes the stack''s volumes):'
+    Write-Host '  docker compose -f docker-compose.test.yml --profile setup down -v'
+    exit 1
 }
 
 # ── The KV stack (FERROWARDEN_TEST_KV=openbao|vault) ─────────────────────────
@@ -538,6 +578,8 @@ if ($env:FERROWARDEN_TEST_KV) {
 }
 
 # ── Generate secrets (if not already present) ────────────────────────────────
+
+Test-InternalPkiNames
 
 Write-Step '[1/7] Generating secrets...'
 

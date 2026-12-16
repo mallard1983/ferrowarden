@@ -367,21 +367,33 @@ PYEOF2
     # Both by stock age-keygen in a container of the age tools image
     # (age-keygen prints the public key on stderr: shown only on a failure).
     if [ ! -s "$SECRETS_DIR/archive_age_identity" ]; then
-        rm -f "$SECRETS_DIR/archive_age_identity"
-        if ! out="$(MSYS_NO_PATHCONV=1 $COMPOSE --profile setup run --rm archive-keygen -pq -o /secrets/archive_age_identity 2>&1)"; then
+        # Made in a file of its own and moved into place only once age-keygen
+        # has succeeded, so that a failure leaves nothing half-written.
+        rm -f "$SECRETS_DIR/archive_age_identity.new"
+        if ! out="$(MSYS_NO_PATHCONV=1 $COMPOSE --profile setup run --rm archive-keygen -pq -o /secrets/archive_age_identity.new 2>&1)"; then
             printf '%s\n' "$out" >&2
+            rm -f "$SECRETS_DIR/archive_age_identity.new"
             echo "  ERROR: age-keygen could not make the archive's age identity" >&2
             exit 1
         fi
+        # A recipients file of an identity that is gone does not fit the new
+        # one: invalidated before the new identity is installed, derived from
+        # it below.
+        rm -f "$SECRETS_DIR/archive_age_recipients" "$SECRETS_DIR/archive_age_identity"
+        mv -f "$SECRETS_DIR/archive_age_identity.new" "$SECRETS_DIR/archive_age_identity"
         echo "  Generated: archive_age_identity"
-        # A recipients file of an identity that is gone does not fit the new one.
-        rm -f "$SECRETS_DIR/archive_age_recipients"
     else
         echo "  Skipping: archive_age_identity already exists"
     fi
     if [ ! -s "$SECRETS_DIR/archive_age_recipients" ]; then
-        rm -f "$SECRETS_DIR/archive_age_recipients"
-        MSYS_NO_PATHCONV=1 $COMPOSE --profile setup run --rm archive-keygen -y -o /secrets/archive_age_recipients /secrets/archive_age_identity
+        # Derived into a file of its own, then moved into place.
+        rm -f "$SECRETS_DIR/archive_age_recipients" "$SECRETS_DIR/archive_age_recipients.new"
+        if ! MSYS_NO_PATHCONV=1 $COMPOSE --profile setup run --rm archive-keygen -y -o /secrets/archive_age_recipients.new /secrets/archive_age_identity; then
+            rm -f "$SECRETS_DIR/archive_age_recipients.new"
+            echo "  ERROR: age-keygen could not derive the archive's age recipients" >&2
+            exit 1
+        fi
+        mv -f "$SECRETS_DIR/archive_age_recipients.new" "$SECRETS_DIR/archive_age_recipients"
         echo "  Generated: archive_age_recipients"
     else
         echo "  Skipping: archive_age_recipients already exists"
@@ -403,6 +415,31 @@ PYEOF2
     # read them as whichever user runs the test.
     chmod 644 "$SECRETS_DIR"/archive_admin_* "$SECRETS_DIR"/archive_reader_* "$SECRETS_DIR/archive_age_identity"
     chmod 600 "$SECRETS_DIR/archive_s3.json"
+}
+
+# The internal CA of an existing test stack was made with the names the stack
+# had then, and keeps a name it does not permit out of the certificates until
+# the next CA (docs/tls.md): the audit archive's store, `seaweedfs`, would never
+# get a certificate that clients accept, and its healthcheck would fail without
+# saying why. Say so here, before anything is started. Nothing is deleted.
+check_pki_names() {
+    local vol="ferrowarden-test_internal-pki" image sans
+    docker volume inspect "$vol" > /dev/null 2>&1 || return 0
+    image="$(sed -n 's/^ *image: *\(chrislusf\/seaweedfs[^ ]*\).*/\1/p' docker-compose.test.yml | head -n 1)"
+    [ -n "$image" ] || return 0
+    sans="$(MSYS_NO_PATHCONV=1 docker run --rm --network none --entrypoint cat -v "$vol:/pki:ro" "$image" /pki/vaultwarden.sans 2> /dev/null)" || return 0
+    case "$sans" in
+        "" | *DNS:seaweedfs*) return 0 ;;
+    esac
+    cat >&2 <<EOF
+ERROR: this test stack's internal CA (volume $vol) was made before the audit
+archive's store existed and does not permit the name seaweedfs, so the store
+cannot get a certificate that its clients accept (the certificate's names are
+${sans}).
+Reset the test stack and run this script again (this deletes the stack's volumes):
+  docker compose -f docker-compose.test.yml --profile setup down -v
+EOF
+    exit 1
 }
 
 setup_kv() {
@@ -613,6 +650,8 @@ if [ -n "${FERROWARDEN_TEST_KV:-}" ]; then
 fi
 
 # ── Generate secrets (if not already present) ────────────────────────────────
+
+check_pki_names
 
 echo "[1/7] Generating secrets..."
 
