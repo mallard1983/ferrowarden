@@ -2021,14 +2021,13 @@ impl Config {
                 ));
             }
         }
-        // The audit journal's lock: a file written over it would let a second
-        // process open the same journal.
+        // The audit journal's directory, which is the journal's alone: any
+        // other file in it (or the directory inside another file's place)
+        // collides. A file at its lock would let a second process open the
+        // same journal, and one at a segment's name could be rotated or
+        // removed under the journal.
         if let Some(dir) = self.audit.dir(self.keys_file.as_deref()) {
-            files.push((
-                None,
-                "the audit journal's lock".to_string(),
-                dir.join(crate::journal::LOCK_FILE),
-            ));
+            files.push((None, "the audit journal directory".to_string(), dir));
         }
         if !self.events.file.is_empty() {
             let file = PathBuf::from(&self.events.file);

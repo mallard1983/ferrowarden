@@ -2786,12 +2786,14 @@ fn redact_in_a_targets_json_is_read_with_its_two_lists_and_no_other_member() {
 }
 
 #[test]
-fn only_a_patch_that_empties_rules_or_write_paths_counts_as_taking_access_away() {
+fn only_a_patch_that_empties_rules_and_write_paths_counts_as_taking_access_away() {
+    // Emptying the rules alone can enable a target a refused rule disabled,
+    // with its write paths.
     let empty_rules = TargetPatch {
         rules: Some(vec![]),
         ..TargetPatch::default()
     };
-    assert!(empty_rules.only_empties_access());
+    assert!(!empty_rules.only_empties_access());
     let both = TargetPatch {
         rules: Some(vec![]),
         write_paths: Some(vec![]),
@@ -2807,6 +2809,7 @@ fn only_a_patch_that_empties_rules_or_write_paths_counts_as_taking_access_away()
     // Anything else changed with it may give access.
     let and_host = TargetPatch {
         rules: Some(vec![]),
+        write_paths: Some(vec![]),
         host: Some("other.example".to_string()),
         ..TargetPatch::default()
     };
