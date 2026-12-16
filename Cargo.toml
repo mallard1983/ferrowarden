@@ -203,6 +203,9 @@ libc = "0.2"
 # in-memory stream (client side is not compiled into the release binary).
 rmcp = { version = "3.11", default-features = false, features = ["server", "client", "transport-io"] }
 tempfile = "3"
+# Paused time in tests: the audit journal's bounded waits end at once
+# instead of after their real seconds.
+tokio = { version = "1", features = ["test-util"] }
 # Router tests drive the axum app in-process with tower's `oneshot`.
 tower = { version = "0.5", features = ["util"] }
 # Integration tests validate real responses against docs/openapi.yaml. No HTTP

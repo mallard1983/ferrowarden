@@ -371,7 +371,9 @@ pub(super) async fn change_and_record<T: Send + 'static>(
     success: impl FnOnce(SecurityEvent, &T, Profile) -> SecurityEvent + Send + 'static,
     settled: impl FnOnce(&AppState, &T) + Send + 'static,
 ) -> FerroResult<(T, Durability)> {
-    // The intent, before anything changes.
+    // The intent, before anything changes; it names the target, so a change
+    // whose outcome is lost is still known by its target.
+    let event = event.detail_str("target", name_for_event(name));
     let journal_op = match state.journal.intent(effect, &event).await {
         Ok(op) => op,
         Err(e) => {
@@ -496,10 +498,17 @@ pub async fn change(
 ) -> FerroResult<Value> {
     let event = caller.event(Action::SshTargetChange).detail_str("by", by);
     let target = name.to_string();
+    // A change that only empties the rules or the write paths takes access
+    // away; anything else may give some.
+    let effect = if patch.only_empties_access() {
+        Effect::Reduces
+    } else {
+        Effect::Widens
+    };
     let ((_, after), durability) = change_and_record(
         state,
         event,
-        Effect::Widens,
+        effect,
         name,
         move |s| s.update_if(&target, &patch, base.as_deref()),
         |event, (before, after): &(Target, Target), class| {

@@ -415,3 +415,77 @@ async fn the_size_is_measured_again_at_a_new_segment() {
         .sum();
     assert_eq!(journal.bytes(), left);
 }
+
+/// A disk that hangs: the writer thread waits on its lock while the test
+/// holds it. Time is paused, so the waits end at once.
+#[tokio::test(start_paused = true)]
+#[allow(clippy::await_holding_lock)] // the held lock is the hung disk
+async fn a_hung_disk_refuses_what_widens_in_time_and_keeps_the_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = events();
+    let (journal, _) = open(dir.path(), &log);
+    let hung = lock(journal.writer.as_ref().unwrap());
+
+    let refused = journal
+        .intent(Effect::Widens, &event(Action::KeyCreate))
+        .await;
+    assert!(matches!(refused, Err(FerroError::JournalUnavailable)));
+    assert!(journal.is_failing());
+    // A revocation is not held up: its intent and outcome share one wait.
+    let op = journal
+        .intent(Effect::Reduces, &event(Action::KeyRevoke))
+        .await
+        .unwrap();
+    let revoked = op.id().unwrap().to_string();
+    journal.outcome(op, &event(Action::KeyRevoke)).await;
+    assert!(journal.failures() >= 2);
+
+    // The disk comes back: what was queued lands, in order.
+    drop(hung);
+    // Real time again: the writes that land now take real disk time.
+    tokio::time::resume();
+    journal.record(&event(Action::Shutdown)).await.unwrap();
+    assert!(!journal.is_failing());
+    assert_eq!(
+        kinds(dir.path()),
+        ["open", "intent", "outcome", "intent", "outcome", "event"]
+    );
+    let all = records(dir.path());
+    assert!(all[3]["op"] == revoked.as_str() && all[4]["op"] == revoked.as_str());
+    assert_eq!(all[2]["event"]["event"]["outcome"], "failure");
+    drop(journal);
+    // Every intent is closed: nothing is unknown at the next start.
+    let (_, recovery) = open(dir.path(), &log);
+    assert!(recovery.unknown.is_empty());
+    assert_eq!(verify_chain(dir.path()), Ok(()));
+}
+
+#[tokio::test]
+async fn a_damaged_seq_never_names_a_segment_before_the_newest() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = events();
+    for _ in 0..2 {
+        let (journal, _) = open(dir.path(), &log);
+        journal.record(&event(Action::Startup)).await.unwrap();
+    }
+    // The newest segment's last record now says seq 0.
+    let newest = segment_paths(dir.path()).pop().unwrap();
+    let text = std::fs::read_to_string(&newest).unwrap();
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let last = lines.pop().unwrap();
+    let mut record: Value = serde_json::from_str(&last).unwrap();
+    record["seq"] = json!(0);
+    lines.push(serde_json::to_string(&record).unwrap());
+    std::fs::write(&newest, lines.join("\n") + "\n").unwrap();
+
+    let (journal, recovery) = open(dir.path(), &log);
+    assert_eq!(recovery.previous_end, PreviousEnd::Broken);
+    journal.record(&event(Action::Shutdown)).await.unwrap();
+    drop(journal);
+    // The new segment sorts after every other, so the next start reads it.
+    let names = segment_paths(dir.path());
+    assert_eq!(names.len(), 3);
+    assert!(names[2] != newest);
+    let (_, again) = open(dir.path(), &log);
+    assert_eq!(again.previous_end, PreviousEnd::Unsealed);
+}

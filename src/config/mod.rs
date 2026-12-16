@@ -2021,6 +2021,15 @@ impl Config {
                 ));
             }
         }
+        // The audit journal's lock: a file written over it would let a second
+        // process open the same journal.
+        if let Some(dir) = self.audit.dir(self.keys_file.as_deref()) {
+            files.push((
+                None,
+                "the audit journal's lock".to_string(),
+                dir.join(crate::journal::LOCK_FILE),
+            ));
+        }
         if !self.events.file.is_empty() {
             let file = PathBuf::from(&self.events.file);
             // A file_keep above the limit stops the server at startup, so no

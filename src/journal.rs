@@ -61,11 +61,13 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use chrono::{SecondsFormat, Utc};
 use serde_json::{json, Value};
+use tokio::sync::oneshot;
 
 use crate::digest::{hex, sha384, Digest};
 use crate::error::{FerroError, FerroResult};
@@ -80,11 +82,20 @@ pub const SEGMENT_MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// A `journal_failed` event and its log line at most this often.
 const ALARM_INTERVAL: Duration = Duration::from_secs(60);
 
-/// How long a change that only takes access away waits for its record.
+/// How long a change that only takes access away waits for its records,
+/// its intent and its outcome together.
 pub const REDUCE_WAIT: Duration = Duration::from_secs(5);
 
+/// How long anything else waits for its record: a change that widens access
+/// is refused past it.
+pub const WRITE_WAIT: Duration = Duration::from_secs(10);
+
+/// How many records may wait for the writer thread; past that the journal
+/// counts as failing.
+const QUEUE_LEN: usize = 1024;
+
 /// The lock file in the journal directory.
-const LOCK_FILE: &str = "journal.lock";
+pub const LOCK_FILE: &str = "journal.lock";
 
 /// The `prev` of the very first record.
 const GENESIS: Digest = [0u8; crate::digest::LEN];
@@ -103,7 +114,8 @@ pub enum Effect {
 #[must_use = "a change's outcome has to be written with Journal::outcome"]
 pub struct Op {
     id: Option<String>,
-    effect: Effect,
+    /// For a change that only takes access away: when its waiting ends.
+    deadline: Option<Instant>,
 }
 
 impl Op {
@@ -152,20 +164,43 @@ pub struct Recovery {
     pub unknown: Vec<(String, Value)>,
 }
 
-/// The journal's health, written by the writer under its lock (so it is in
-/// the order of the writes) and read without one.
+/// The journal's health: written by the writer thread after each job (so in
+/// the order of the writes), and marked failing by a caller whose write did
+/// not finish in time; read without a lock.
 #[derive(Debug, Default)]
 struct Health {
-    /// The last write failed.
+    /// The last write failed, or one is stalled.
     failing: AtomicBool,
     /// The size of every segment, in bytes.
     bytes: AtomicU64,
 }
 
+/// One piece of work for the writer thread.
+enum Job {
+    Append {
+        kind: Kind,
+        op: Option<String>,
+        value: Value,
+        reply: Option<oneshot::Sender<io::Result<()>>>,
+    },
+    Seal {
+        reply: oneshot::Sender<io::Result<()>>,
+    },
+}
+
 /// The journal. Off (every call succeeds and writes nothing) when no
 /// directory is configured: then nothing is promised, and the `startup`
 /// event says so.
+///
+/// Every record goes through one queue to one writer thread, so records are
+/// written in the order they were asked for (an intent is always before its
+/// outcome, even when its caller stopped waiting), and no caller waits
+/// longer than [`WRITE_WAIT`] (or [`REDUCE_WAIT`] for a change that only
+/// takes access away): a disk that hangs cannot hold a lock of the caller's
+/// for longer than that.
 pub struct Journal {
+    queue: Option<SyncSender<Job>>,
+    /// The writer itself, which only the writer thread uses (and tests).
     writer: Option<Arc<Mutex<Writer>>>,
     health: Arc<Health>,
     events: Arc<EventLog>,
@@ -204,6 +239,7 @@ impl Journal {
     /// A journal that writes nothing.
     pub fn off(events: Arc<EventLog>) -> Self {
         Self {
+            queue: None,
             writer: None,
             health: Arc::new(Health::default()),
             events,
@@ -217,9 +253,9 @@ impl Journal {
 
     /// Open the journal in `dir` (made if missing, owner-only), lock it
     /// against a second process, check the segments since the last `open`
-    /// record that can be read, and start a new segment. The intents left
-    /// with no outcome get their `unknown` records here; reporting them is
-    /// the caller's.
+    /// record that can be read, start a new segment and the writer thread.
+    /// The intents left with no outcome get their `unknown` records here;
+    /// reporting them is the caller's.
     ///
     /// An error means the journal cannot be written at all (or another
     /// process has it): the start stops, since every change that widens
@@ -230,10 +266,20 @@ impl Journal {
         events: Arc<EventLog>,
     ) -> io::Result<(Self, Recovery)> {
         let dir_lock = lock_dir(dir)?;
+        let (writer, recovery) = Writer::open(dir)?;
         let health = Arc::new(Health::default());
-        let (writer, recovery) = Writer::open(dir, health.clone())?;
+        health.bytes.store(writer.total_bytes, Ordering::Relaxed);
+        let writer = Arc::new(Mutex::new(writer));
+        let (queue, jobs) = std::sync::mpsc::sync_channel(QUEUE_LEN);
+        {
+            let (writer, health) = (writer.clone(), health.clone());
+            std::thread::Builder::new()
+                .name("audit-journal".to_string())
+                .spawn(move || run_writer(&writer, &health, &jobs))?;
+        }
         let journal = Self {
-            writer: Some(Arc::new(Mutex::new(writer))),
+            queue: Some(queue),
+            writer: Some(writer),
             health,
             events,
             warn_bytes,
@@ -283,7 +329,7 @@ impl Journal {
 
     /// Whether the journal writes anything.
     pub fn is_on(&self) -> bool {
-        self.writer.is_some()
+        self.queue.is_some()
     }
 
     /// How many writes failed (or did not finish in time) since the start.
@@ -291,12 +337,14 @@ impl Journal {
         self.failures.load(Ordering::Relaxed)
     }
 
-    /// Whether the last write failed.
+    /// Whether the last write failed, or one is stalled.
     pub fn is_failing(&self) -> bool {
         self.health.failing.load(Ordering::Relaxed)
     }
 
-    /// The size of every segment, in bytes.
+    /// The size of every segment, in bytes, as of the last write. It is
+    /// measured again from the directory at each new segment (each start,
+    /// each 64 MiB): segments moved away drop out of it then.
     pub fn bytes(&self) -> u64 {
         self.health.bytes.load(Ordering::Relaxed)
     }
@@ -333,36 +381,53 @@ impl Journal {
     }
 
     /// Write the intent of a change, before it is made. `Err` only for an
-    /// [`Effect::Widens`] change whose intent could not be written: refuse it.
+    /// [`Effect::Widens`] change whose intent could not be written within
+    /// [`WRITE_WAIT`]: refuse it (its refusal is queued after the intent, so
+    /// an intent that lands late is closed).
     ///
-    /// For an [`Effect::Reduces`] change the wait is bounded
-    /// ([`REDUCE_WAIT`]): a disk that hangs must not hold up a revocation. It
-    /// gets its op either way; the outcome names it, and an intent that lands
-    /// late is closed by it.
+    /// An [`Effect::Reduces`] change gets its op either way, and its intent
+    /// and outcome share one [`REDUCE_WAIT`]: a disk that hangs must not hold
+    /// up a revocation.
     pub async fn intent(&self, effect: Effect, event: &SecurityEvent) -> FerroResult<Op> {
-        if self.writer.is_none() {
-            return Ok(Op { id: None, effect });
-        }
-        let refused = |e: io::Error| {
-            self.alarm(event.event.action, &e);
-            match effect {
-                Effect::Widens => Err(FerroError::JournalUnavailable),
-                Effect::Reduces => Ok(()),
-            }
+        let deadline = match effect {
+            Effect::Reduces => Some(Instant::now() + REDUCE_WAIT),
+            Effect::Widens => None,
         };
+        if !self.is_on() {
+            return Ok(Op { id: None, deadline });
+        }
         let Some(id) = crate::approvals::new_id() else {
-            refused(io::Error::other("the system's random generator failed"))?;
-            return Ok(Op { id: None, effect });
+            self.alarm(
+                event.event.action,
+                &io::Error::other("the system's random generator failed"),
+            );
+            return match effect {
+                Effect::Widens => Err(FerroError::JournalUnavailable),
+                Effect::Reduces => Ok(Op { id: None, deadline }),
+            };
+        };
+        let wait = match deadline {
+            Some(d) => d.saturating_duration_since(Instant::now()),
+            None => WRITE_WAIT,
         };
         if let Err(e) = self
-            .write(effect, Kind::Intent, Some(id.clone()), event)
+            .submit(Kind::Intent, Some(id.clone()), event, wait)
             .await
         {
-            refused(e)?;
+            self.alarm(event.event.action, &e);
+            if effect == Effect::Widens {
+                // Closed in order behind the intent, whenever that lands.
+                let refused = event
+                    .clone()
+                    .failed_with(&FerroError::JournalUnavailable)
+                    .status(503);
+                self.enqueue(Kind::Outcome, Some(id), &refused);
+                return Err(FerroError::JournalUnavailable);
+            }
         }
         Ok(Op {
             id: Some(id),
-            effect,
+            deadline,
         })
     }
 
@@ -371,9 +436,10 @@ impl Journal {
     /// out without a synced outcome (the change was made; refusing now would
     /// misstate it). The intent then stays without an outcome, and the next
     /// start reports it as unknown. A change whose intent could not be
-    /// written gets its outcome on its own.
+    /// written gets its outcome on its own. A reducing change waits only for
+    /// what is left of its [`REDUCE_WAIT`].
     pub async fn outcome(&self, op: Op, event: &SecurityEvent) {
-        if self.writer.is_none() {
+        if !self.is_on() {
             return;
         }
         let kind = if op.id.is_some() {
@@ -381,28 +447,38 @@ impl Journal {
         } else {
             Kind::Event
         };
-        if let Err(e) = self.write(op.effect, kind, op.id, event).await {
+        let wait = match op.deadline {
+            Some(d) => d.saturating_duration_since(Instant::now()),
+            None => WRITE_WAIT,
+        };
+        if wait.is_zero() {
+            // The budget went on the intent: queued, in order, unwaited.
+            self.enqueue(kind, op.id, event);
+            return;
+        }
+        if let Err(e) = self.submit(kind, op.id, event, wait).await {
             self.alarm(event.event.action, &e);
         }
     }
 
     /// [`outcome`](Self::outcome) from a blocking thread (inside
     /// `spawn_blocking`), for a change made there: the outcome is written by
-    /// the task that made the change, whatever happens to the request.
+    /// the task that made the change, whatever happens to the request. The
+    /// wait is bounded as for `outcome`.
     pub fn outcome_blocking(&self, op: Op, event: &SecurityEvent) {
-        let Some(writer) = &self.writer else {
+        if !self.is_on() {
             return;
-        };
-        let kind = if op.id.is_some() {
-            Kind::Outcome
-        } else {
-            Kind::Event
-        };
-        let result =
-            to_value(event).and_then(|value| lock(writer).append(kind, op.id.as_deref(), value));
-        match result {
-            Ok(()) => self.warn_if_over_limit(),
-            Err(e) => self.alarm(event.event.action, &e),
+        }
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => handle.block_on(self.outcome(op, event)),
+            Err(_) => {
+                let kind = if op.id.is_some() {
+                    Kind::Outcome
+                } else {
+                    Kind::Event
+                };
+                self.enqueue(kind, op.id, event);
+            }
         }
     }
 
@@ -416,13 +492,13 @@ impl Journal {
     }
 
     /// Write one event that has no change of its own to wait for (`startup`,
-    /// `shutdown`, `events_dropped`, `approver_locked`, ...). `Err` when it
-    /// could not be written; it is also alarmed.
+    /// `shutdown`, `events_dropped`, ...), waiting at most [`WRITE_WAIT`].
+    /// `Err` when it could not be written; it is also alarmed.
     pub async fn record(&self, event: &SecurityEvent) -> io::Result<()> {
-        if self.writer.is_none() {
+        if !self.is_on() {
             return Ok(());
         }
-        let result = self.write(Effect::Widens, Kind::Event, None, event).await;
+        let result = self.submit(Kind::Event, None, event, WRITE_WAIT).await;
         if let Err(e) = &result {
             self.alarm(event.event.action, e);
         }
@@ -433,52 +509,56 @@ impl Journal {
     /// (a lock no intent was taken for, an approver locked by the system):
     /// it waits at most [`REDUCE_WAIT`], and a failure is only alarmed.
     pub async fn record_reduced(&self, event: &SecurityEvent) {
-        if self.writer.is_none() {
+        if !self.is_on() {
             return;
         }
-        if let Err(e) = self.write(Effect::Reduces, Kind::Event, None, event).await {
+        if let Err(e) = self.submit(Kind::Event, None, event, REDUCE_WAIT).await {
             self.alarm(event.event.action, &e);
         }
     }
 
-    /// End the current segment with a `seal` record: the clean stop. A
-    /// failure is alarmed like any other write.
+    /// End the current segment with a `seal` record: the clean stop. Waits
+    /// at most [`WRITE_WAIT`]; a failure is alarmed like any other write.
     pub async fn seal(&self) -> io::Result<()> {
-        let Some(writer) = self.writer.clone() else {
+        let Some(queue) = &self.queue else {
             return Ok(());
         };
-        let result = blocking(move || lock(&writer).seal()).await;
+        let (reply, answer) = oneshot::channel();
+        let result = match queue.try_send(Job::Seal { reply }) {
+            Ok(()) => self.wait_for(answer, WRITE_WAIT).await,
+            Err(e) => Err(self.not_queued(&e)),
+        };
         if let Err(e) = &result {
             self.alarm(Action::Shutdown, e);
         }
         result
     }
 
-    /// Append one record, on a blocking thread. An [`Effect::Reduces`]
-    /// change waits at most [`REDUCE_WAIT`] (the write goes on, and lands in
-    /// order, if the disk comes back).
-    async fn write(
+    /// Queue one record and wait at most `wait` for it to be written and
+    /// synced. A write that does not finish in time stays queued, and lands
+    /// in order if the disk comes back; until then the journal shows as
+    /// failing.
+    async fn submit(
         &self,
-        effect: Effect,
         kind: Kind,
         op: Option<String>,
         event: &SecurityEvent,
+        wait: Duration,
     ) -> io::Result<()> {
-        let Some(writer) = self.writer.clone() else {
+        let Some(queue) = &self.queue else {
             return Ok(());
         };
         let value = to_value(event)?;
-        let write = blocking(move || lock(&writer).append(kind, op.as_deref(), value));
-        let result = match effect {
-            Effect::Widens => write.await,
-            Effect::Reduces => tokio::time::timeout(REDUCE_WAIT, write)
-                .await
-                .unwrap_or_else(|_| {
-                    Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "the journal write did not finish in time",
-                    ))
-                }),
+        let (reply, answer) = oneshot::channel();
+        let job = Job::Append {
+            kind,
+            op,
+            value,
+            reply: Some(reply),
+        };
+        let result = match queue.try_send(job) {
+            Ok(()) => self.wait_for(answer, wait).await,
+            Err(e) => Err(self.not_queued(&e)),
         };
         if result.is_ok() {
             self.warn_if_over_limit();
@@ -486,10 +566,60 @@ impl Journal {
         result
     }
 
+    /// Queue one record and do not wait for it.
+    fn enqueue(&self, kind: Kind, op: Option<String>, event: &SecurityEvent) {
+        let Some(queue) = &self.queue else {
+            return;
+        };
+        let Ok(value) = to_value(event) else {
+            return;
+        };
+        let job = Job::Append {
+            kind,
+            op,
+            value,
+            reply: None,
+        };
+        if let Err(e) = queue.try_send(job) {
+            let e = self.not_queued(&e);
+            self.alarm(event.event.action, &e);
+        }
+    }
+
+    async fn wait_for(
+        &self,
+        answer: oneshot::Receiver<io::Result<()>>,
+        wait: Duration,
+    ) -> io::Result<()> {
+        match tokio::time::timeout(wait, answer).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(io::Error::other("the journal writer stopped")),
+            Err(_) => {
+                self.health.failing.store(true, Ordering::Relaxed);
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the journal write did not finish in time",
+                ))
+            }
+        }
+    }
+
+    /// A job the queue did not take: it is full (the disk is far behind) or
+    /// the writer is gone. Either way the journal is failing.
+    fn not_queued<T>(&self, e: &TrySendError<T>) -> io::Error {
+        self.health.failing.store(true, Ordering::Relaxed);
+        match e {
+            TrySendError::Full(_) => {
+                io::Error::new(io::ErrorKind::WouldBlock, "the journal's queue is full")
+            }
+            TrySendError::Disconnected(_) => io::Error::other("the journal writer stopped"),
+        }
+    }
+
     /// A write failed: counted, and (at most once a minute) logged and
-    /// reported as `journal_failed`. The writer itself marks the journal
-    /// failing, in the order of the writes. The error text is the operating
-    /// system's and names no value.
+    /// reported as `journal_failed`. The writer (or the wait) marks the
+    /// journal failing. The error text is the operating system's and names no
+    /// value.
     fn alarm(&self, action: Action, error: &io::Error) {
         self.failures.fetch_add(1, Ordering::Relaxed);
         let mut last = self
@@ -511,6 +641,35 @@ impl Journal {
                 .detail("for_action", action.as_str())
                 .detail("failures", self.failures()),
         );
+    }
+}
+
+/// The writer thread: one job at a time, in the order they were queued, until
+/// the journal is dropped. The health is set after each job, so it follows
+/// the order of the writes.
+fn run_writer(writer: &Mutex<Writer>, health: &Health, jobs: &Receiver<Job>) {
+    while let Ok(job) = jobs.recv() {
+        let mut w = lock(writer);
+        let (result, reply) = match job {
+            Job::Append {
+                kind,
+                op,
+                value,
+                reply,
+            } => (w.append(kind, op.as_deref(), value), reply),
+            Job::Seal { reply } => (w.seal(), Some(reply)),
+        };
+        match &result {
+            Ok(()) => {
+                health.failing.store(false, Ordering::Relaxed);
+                health.bytes.store(w.total_bytes, Ordering::Relaxed);
+            }
+            Err(_) => health.failing.store(true, Ordering::Relaxed),
+        }
+        drop(w);
+        if let Some(reply) = reply {
+            let _ = reply.send(result);
+        }
     }
 }
 
@@ -548,14 +707,6 @@ fn lock_dir(dir: &Path) -> io::Result<File> {
         )),
         Err(std::fs::TryLockError::Error(e)) => Err(e),
     }
-}
-
-async fn blocking<T: Send + 'static>(
-    f: impl FnOnce() -> io::Result<T> + Send + 'static,
-) -> io::Result<T> {
-    tokio::task::spawn_blocking(f)
-        .await
-        .unwrap_or_else(|_| Err(io::Error::other("the journal write ended abnormally")))
 }
 
 fn lock(writer: &Mutex<Writer>) -> std::sync::MutexGuard<'_, Writer> {
@@ -608,13 +759,12 @@ struct Writer {
     broken: bool,
     /// The segment was sealed: the next write opens a new one.
     sealed: bool,
-    health: Arc<Health>,
     /// Set by tests only ([`Journal::fail_writes`]): every write fails.
     fail: bool,
 }
 
 impl Writer {
-    fn open(dir: &Path, health: Arc<Health>) -> io::Result<(Self, Recovery)> {
+    fn open(dir: &Path) -> io::Result<(Self, Recovery)> {
         let mut segments = list_segments(dir)?;
         // A segment the last run made and wrote nothing into (it stopped
         // between the file and its first record): there is nothing in it to
@@ -632,7 +782,7 @@ impl Writer {
             .last()
             .map(|(_, p)| file_name(p))
             .unwrap_or_default();
-        let mut writer = Writer::start_segment(dir, scan.next_seq, scan.prev, total_bytes, health)?;
+        let mut writer = Writer::start_segment(dir, scan.next_seq, scan.prev, total_bytes)?;
         writer.pending = scan.pending;
         let mut note = json!({
             "previous_segment": previous,
@@ -657,13 +807,7 @@ impl Writer {
     }
 
     /// A new segment file whose first record will have `seq`.
-    fn start_segment(
-        dir: &Path,
-        seq: u64,
-        prev: Digest,
-        total_bytes: u64,
-        health: Arc<Health>,
-    ) -> io::Result<Self> {
+    fn start_segment(dir: &Path, seq: u64, prev: Digest, total_bytes: u64) -> io::Result<Self> {
         let segment = format!("segment-{seq:020}.jsonl");
         let path = dir.join(&segment);
         // data-inventory: audit-journal
@@ -712,7 +856,6 @@ impl Writer {
             pending: BTreeMap::new(),
             broken: false,
             sealed: false,
-            health,
             fail: false,
         })
     }
@@ -745,8 +888,7 @@ impl Writer {
         let total = list_segments(&self.dir)
             .and_then(|s| segments_bytes(&s))
             .unwrap_or(self.total_bytes);
-        let mut next =
-            Writer::start_segment(&self.dir, self.seq, self.prev, total, self.health.clone())?;
+        let mut next = Writer::start_segment(&self.dir, self.seq, self.prev, total)?;
         next.pending = std::mem::take(&mut self.pending);
         next.fail = self.fail;
         let note = json!({ "previous_segment": self.segment, "previous_end": end });
@@ -793,7 +935,7 @@ impl Writer {
     }
 
     /// Append one line and sync it. A failure marks the segment broken (see
-    /// [`roll`](Self::roll)) and the journal failing; a success clears that.
+    /// [`roll`](Self::roll)); the writer thread marks the journal failing.
     fn write_record(
         &mut self,
         kind: Kind,
@@ -802,15 +944,8 @@ impl Writer {
         note: Option<Value>,
     ) -> io::Result<()> {
         let result = self.write_line(kind, op, event, note);
-        match &result {
-            Ok(()) => {
-                self.health.failing.store(false, Ordering::Relaxed);
-                self.health.bytes.store(self.total_bytes, Ordering::Relaxed);
-            }
-            Err(_) => {
-                self.broken = true;
-                self.health.failing.store(true, Ordering::Relaxed);
-            }
+        if result.is_err() {
+            self.broken = true;
         }
         result
     }
@@ -959,12 +1094,14 @@ fn scan(segments: &[(u64, PathBuf)]) -> io::Result<Scan> {
     let mut last_kind = None;
     let mut last_seq = None;
     let mut newest_torn = false;
+    let mut newest_empty = false;
     for (i, (_, path)) in segments.iter().enumerate().skip(start) {
         let data = std::fs::read(path)?;
         let (lines, torn) = complete_lines(&data);
         if i + 1 == segments.len() {
             // Bytes after the last newline, or no whole record at all.
             newest_torn = torn || lines.is_empty();
+            newest_empty = lines.is_empty();
         }
         for line in &lines {
             let record: Option<Value> = serde_json::from_slice(line).ok();
@@ -981,7 +1118,7 @@ fn scan(segments: &[(u64, PathBuf)]) -> io::Result<Scan> {
             expected_prev = sha384(line);
             if let Some(s) = seq {
                 expected_seq = Some(s + 1);
-                last_seq = Some(s);
+                last_seq = Some(last_seq.map_or(s, |l: u64| l.max(s)));
             }
             let Some(record) = record else { continue };
             let kind = record["kind"].as_str().unwrap_or_default().to_string();
@@ -1014,10 +1151,17 @@ fn scan(segments: &[(u64, PathBuf)]) -> io::Result<Scan> {
     } else {
         PreviousEnd::Unsealed
     };
+    // The next segment's name sorts after every segment there is, whatever a
+    // damaged record says: with no whole record in the newest segment, it
+    // takes that segment's name (which then is put aside); otherwise it comes
+    // after it.
+    let floor = if newest_torn && newest_empty {
+        *newest_seq
+    } else {
+        newest_seq.saturating_add(1)
+    };
     Ok(Scan {
-        // With no whole record at all, the chain goes on from the number in
-        // the newest segment's name.
-        next_seq: last_seq.map_or(*newest_seq, |s| s + 1),
+        next_seq: last_seq.map_or(0, |s| s.saturating_add(1)).max(floor),
         prev: expected_prev,
         pending,
         end,
