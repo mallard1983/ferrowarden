@@ -48,6 +48,15 @@ fn interpolated_values_are_escaped() {
             bytes: 10,
             over_limit: true,
         },
+        archive: crate::archive::upload::Status {
+            on: true,
+            failing: true,
+            pending: 2,
+            uploaded: 5,
+            failures: 3,
+            object_lock: false,
+            last_upload: Some("<b>2030-01-01T00:00:00Z</b>".to_string()),
+        },
         ssh_targets_disabled: Some(vec!["<b>old</b>".to_string()]),
         managed: ManagedView {
             configured: true,
@@ -87,6 +96,19 @@ fn interpolated_values_are_escaped() {
     // A disabled target is named, escaped.
     assert!(page.contains("Disabled SSH targets") && !page.contains("<b>old</b>"));
     assert!(!page.contains("Could not be checked"));
+    // The archive: failing, with its counts and the lock warning.
+    assert!(page.contains("Audit archive") && page.contains("Cannot upload"));
+    assert!(
+        page.contains("a failed upload by itself refuses no change") && page.contains("Not locked")
+    );
+    status.archive.failing = false;
+    let page = status.render().unwrap();
+    assert!(page.contains("5 segments uploaded") && page.contains("2 waiting"));
+    assert!(page.contains("Not locked") && !page.contains("<b>2030-01-01T00"));
+    assert!(page.contains("&#60;b&#62;2030-01-01T") || page.contains("&lt;b&gt;2030-01-01T"));
+    status.archive = crate::archive::upload::Status::off();
+    let page = status.render().unwrap();
+    assert!(page.contains("audit.s3.endpoint</code> is not set") && !page.contains("Not locked"));
     // Targets that cannot be read are "not known", never the all-clear.
     status.ssh_targets_disabled = None;
     let page = status.render().unwrap();

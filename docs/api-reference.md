@@ -839,11 +839,22 @@ Current operational status.
     "bytes": 18432,
     "over_limit": false
   },
+  "archive": {
+    "on": true,
+    "failing": false,
+    "pending": 0,
+    "uploaded": 12,
+    "failures": 0,
+    "object_lock": true,
+    "last_upload": "2026-12-16T09:05:12Z"
+  },
   "ssh_targets_disabled": []
 }
 ```
 
-`journal` is the [audit journal](events.md#the-audit-journal): `on` (it has a directory), `failing` (the last write failed: changes that grant or widen access are refused with `503` `journal_unavailable` until one works), `failures` (failed writes since the start), `bytes` (all segments together) and `over_limit` (`bytes` is past `audit.journal_warn_bytes`; Ferrowarden never deletes a segment).
+`journal` is the [audit journal](events.md#the-audit-journal): `on` (it has a directory), `failing` (the last write failed: changes that grant or widen access are refused with `503` `journal_unavailable` until one works), `failures` (failed writes since the start), `bytes` (all segments together) and `over_limit` (`bytes` is past `audit.journal_warn_bytes`; Ferrowarden deletes a segment only after the archive has stored it).
+
+`archive` is the [audit archive](audit-archive.md): `on` (`audit.s3.endpoint` is set; when `false` the other fields are `0`, `false` and `null`), `failing` (the last round could not upload everything: nothing is refused, the segments stay on the disk and are tried again), `pending` (complete segments not uploaded yet, as of the last round), `uploaded` and `failures` (since the start), `object_lock` (objects are uploaded under Object Lock; `false` while `on` means they are not protected from deletion) and `last_upload` (RFC 3339, `null` before the first upload since the start).
 
 `ssh_targets_disabled` lists the names of the SSH targets that this version loaded [disabled](#ssh-targets): a rule or a profile variable of theirs is one that a fixed list of this version refuses, so every request to them is answered `409` `ssh_target_disabled`. `[]` normally. It is `null` when the targets cannot be read at that moment (the log says why): that is "not known", never "none", and every SSH request is refused meanwhile. See [operations.md](operations.md#ssh-targets-this-version-refuses-to-use). `stores_unconfirmed` lists the stores whose **last** save is [not confirmed on disk](#admin-endpoints): `agent_keys`, `approvers`, `ui_accounts`, `ssh_targets`, `reminders`, `kv_keys` or `ssh_written`. It is `[]` when every store's last save is confirmed, which is the normal state. The next confirmed save of a store takes it off the list. A restart empties it: at start Ferrowarden syncs every store directory, so a change that survived the restart is confirmed on disk from then on (check after the restart that it is still there). The admin UI's status page shows the same as a warning ([operations.md](operations.md#a-save-that-is-not-confirmed-on-disk)).
 

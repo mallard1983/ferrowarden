@@ -107,6 +107,8 @@ pub struct StatusPage<'a> {
     pub stores_unconfirmed: Vec<&'static str>,
     /// The audit journal ([`crate::journal::Journal::status`]).
     pub journal: crate::journal::Status,
+    /// The audit archive ([`crate::archive::upload::Status`]).
+    pub archive: crate::archive::upload::Status,
     /// The SSH targets this version refuses to use (a rule or a profile of
     /// theirs is one that a fixed list now forbids); empty when there are
     /// none. Names only.

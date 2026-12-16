@@ -714,6 +714,7 @@ pub enum Kind {
     JournalFailed,
     /// After a restart, the outcome of a journalled change is unknown.
     JournalOutcomeUnknown,
+    AuditUploadFailed,
     NotificationsDropped,
     Paused {
         limit: u32,
@@ -747,6 +748,7 @@ impl Kind {
             | Kind::EventsDropped
             | Kind::JournalFailed
             | Kind::JournalOutcomeUnknown
+            | Kind::AuditUploadFailed
             | Kind::NotificationsDropped
             | Kind::Paused { .. }
             | Kind::ApprovalRequest
@@ -771,6 +773,7 @@ impl Kind {
             | Kind::EventsDropped
             | Kind::JournalFailed
             | Kind::JournalOutcomeUnknown
+            | Kind::AuditUploadFailed
             | Kind::NotificationsDropped
             | Kind::Paused { .. } => "warning",
             Kind::AuthFailures { .. } | Kind::LockedOut => "lock,warning",
@@ -805,6 +808,7 @@ impl Kind {
             Kind::EventsDropped => "Ferrowarden: security events dropped",
             Kind::JournalFailed => "Ferrowarden: audit journal failing",
             Kind::JournalOutcomeUnknown => "Ferrowarden: change outcome unknown",
+            Kind::AuditUploadFailed => "Ferrowarden: audit archive upload failing",
             Kind::NotificationsDropped => "Ferrowarden: notifications dropped",
             Kind::Paused { .. } => "Ferrowarden: notifications paused",
             Kind::Test => "Ferrowarden: test notification",
@@ -1047,6 +1051,7 @@ fn message(kind: &Kind, f: &EventFields) -> String {
         ),
         Kind::JournalFailed => "The audit journal could not be written. Changes that grant or widen access are refused until it can be; changes that take access away still go through. Check the disk that holds the journal.".to_string(),
         Kind::JournalOutcomeUnknown => "Ferrowarden restarted while an audited change was in progress: the change may or may not have been made. The journal_outcome_unknown event names it; check its state.".to_string(),
+        Kind::AuditUploadFailed => "The audit journal's segments could not be uploaded to the archive. They stay on the disk and are tried again; nothing is refused. The audit_upload_failed event says why.".to_string(),
         Kind::NotificationsDropped => format!(
             "{} notification{} dropped because a queue was full.",
             f.count,

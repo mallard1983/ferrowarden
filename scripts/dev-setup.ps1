@@ -64,6 +64,7 @@
 #   docker compose -f docker-compose.test.yml down -v
 #   Remove-Item secrets-test\bw_client_id, secrets-test\bw_client_secret, secrets-test\test_agent_key, secrets-test\test_cards_agent_key, secrets-test\test_hidden_agent_key, secrets-test\test_approvers, secrets-test\test_cards_approvers, secrets-test\test_hidden_approvers, secrets-test\test_hidden_ui_accounts -ErrorAction SilentlyContinue
 #   Remove-Item secrets-test\test_ssh_read_key, secrets-test\test_ssh_read_key.pub, secrets-test\test_ssh_write_key, secrets-test\test_ssh_write_key.pub, secrets-test\test_install_key, secrets-test\test_install_key.pub -ErrorAction SilentlyContinue
+#   Remove-Item secrets-test\archive_* -ErrorAction SilentlyContinue
 #   Remove-Item secrets-test\kv_root_token, secrets-test\kv_unseal_key, secrets-test\kv_role_id, secrets-test\kv_secret_id, secrets-test\kv_ca.crt, secrets-test\test_kv_agent_key, secrets-test\test_kv_approvers, secrets-test\test_kv_ui_users, secrets-test\kv_ui_mfa_method -ErrorAction SilentlyContinue
 #   .\scripts\dev-setup.ps1
 # (A server that is reset has new keys, so the KV stack's files go with the
@@ -274,6 +275,123 @@ function New-InstallKey {
     }
 }
 
+# The secrets of the audit archive (#35, docs/audit-archive.md), made once: the
+# three identities of the archive store (admin makes the bucket, writer is what
+# Ferrowarden uploads with, reader is what the end-to-end test reads with: an
+# access key id and a secret key each), the store's identity file
+# (secrets-test\archive_s3.json, which seaweedfs reads), and the age identity
+# (post-quantum, `age-keygen`) with its recipients file. Ferrowarden gets the
+# writer's pair and the recipients; the age identity never leaves secrets-test.
+# Test fixtures; the secret gate checks for the writer's secret key and the age
+# identity.
+function New-ArchiveSecrets {
+    $pairs = @(
+        @('archive_admin_access_key_id', 20), @('archive_admin_secret_access_key', 40),
+        @('archive_reader_access_key_id', 20), @('archive_reader_secret_access_key', 40),
+        @('archive_s3_access_key_id', 20), @('archive_s3_secret_access_key', 40)
+    )
+    foreach ($p in $pairs) {
+        $f = "$secretsDir\$($p[0])"
+        if (-not (Test-Path $f) -or (Get-Item $f).Length -eq 0) {
+            Write-Secret $f (New-RandomToken $p[1])
+            Write-Sub "Generated: $($p[0])"
+        } else {
+            Write-Sub "Skipping: $($p[0]) already exists"
+        }
+    }
+    $read = { param($n) ([System.IO.File]::ReadAllText([System.IO.Path]::GetFullPath("$secretsDir\$n"))).Trim() }
+    $bucket = 'ferrowarden-audit'
+    $identity = {
+        param($name, $idFile, $keyFile, $actions)
+        [ordered]@{
+            name        = $name
+            credentials = @([ordered]@{ accessKey = (& $read $idFile); secretKey = (& $read $keyFile) })
+            actions     = @($actions)
+        }
+    }
+    $config = [ordered]@{ identities = @(
+        (& $identity 'admin' 'archive_admin_access_key_id' 'archive_admin_secret_access_key' @('Admin', 'Read', 'Write', 'List', 'Tagging')),
+        # The writer may add objects to the bucket, with a retention (seaweedfs
+        # refuses an upload that carries Object Lock headers without
+        # PutObjectRetention), and nothing else: no Read, no List, no Admin.
+        (& $identity 'writer' 'archive_s3_access_key_id' 'archive_s3_secret_access_key' @("Write:$bucket", "PutObjectRetention:$bucket")),
+        (& $identity 'reader' 'archive_reader_access_key_id' 'archive_reader_secret_access_key' @("Read:$bucket", "List:$bucket", "GetObjectRetention:$bucket"))
+    ) }
+    # Written in place, so that a running seaweedfs keeps its mount of the file.
+    Write-Secret "$secretsDir\archive_s3.json" (($config | ConvertTo-Json -Depth 6) + "`n")
+    # The identity is made only when there is none (an existing, non-empty one
+    # is never touched, let alone deleted before a new one is written), and the
+    # recipients file is derived from it (`-y`) when it is missing or empty.
+    # Both by stock age-keygen in a container of the age tools image. It prints
+    # the public key on stderr: shown only on a failure.
+    $nonEmpty = { param($n) (Test-Path "$secretsDir\$n") -and ((Get-Item "$secretsDir\$n").Length -gt 0) }
+    if (-not (& $nonEmpty 'archive_age_identity')) {
+        # Made in a file of its own and moved into place only once age-keygen
+        # has succeeded, so that a failure leaves nothing half-written.
+        Remove-Item "$secretsDir\archive_age_identity.new" -ErrorAction SilentlyContinue
+        $out = docker compose -f docker-compose.test.yml --profile setup run --rm archive-keygen -pq -o /secrets/archive_age_identity.new 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            $out | Write-Host
+            Remove-Item "$secretsDir\archive_age_identity.new" -ErrorAction SilentlyContinue
+            throw 'age-keygen could not make the archive age identity'
+        }
+        # A recipients file of an identity that is gone does not fit the new
+        # one: invalidated before the new identity is installed, derived from
+        # it below.
+        Remove-Item "$secretsDir\archive_age_recipients", "$secretsDir\archive_age_identity" -ErrorAction SilentlyContinue
+        Move-Item -Force "$secretsDir\archive_age_identity.new" "$secretsDir\archive_age_identity"
+        Write-Sub 'Generated: archive_age_identity'
+    } else {
+        Write-Sub 'Skipping: archive_age_identity already exists'
+    }
+    if (-not (& $nonEmpty 'archive_age_recipients')) {
+        # Derived into a file of its own, then moved into place.
+        Remove-Item "$secretsDir\archive_age_recipients", "$secretsDir\archive_age_recipients.new" -ErrorAction SilentlyContinue
+        try {
+            Invoke-Compose --profile setup run --rm archive-keygen -y -o /secrets/archive_age_recipients.new /secrets/archive_age_identity
+        } catch {
+            Remove-Item "$secretsDir\archive_age_recipients.new" -ErrorAction SilentlyContinue
+            throw
+        }
+        Move-Item -Force "$secretsDir\archive_age_recipients.new" "$secretsDir\archive_age_recipients"
+        Write-Sub 'Generated: archive_age_recipients'
+    } else {
+        Write-Sub 'Skipping: archive_age_recipients already exists'
+    }
+    # Rewritten by this script (same bytes), so that Docker Desktop, which
+    # keeps the mode a container gave a bind-mounted file, makes them readable
+    # to Ferrowarden's user and to the age container. A disposable test key.
+    foreach ($n in 'archive_age_recipients', 'archive_age_identity') {
+        $c = [System.IO.File]::ReadAllText([System.IO.Path]::GetFullPath("$secretsDir\$n"))
+        Write-Secret "$secretsDir\$n.tmp" $c
+        Move-Item -Force "$secretsDir\$n.tmp" "$secretsDir\$n"
+    }
+}
+
+# The internal CA of an existing test stack was made with the names the stack
+# had then, and keeps a name it does not permit out of the certificates until
+# the next CA (docs/tls.md): the audit archive's store, `seaweedfs`, would never
+# get a certificate that its clients accept, and its healthcheck would fail
+# without saying why. Say so here, before anything is started. Nothing is
+# deleted.
+function Test-InternalPkiNames {
+    $vol = 'ferrowarden-test_internal-pki'
+    docker volume inspect $vol *> $null
+    if ($LASTEXITCODE -ne 0) { return }
+    $line = Select-String -Path 'docker-compose.test.yml' -Pattern '^\s*image:\s*(chrislusf/seaweedfs\S*)' | Select-Object -First 1
+    if (-not $line) { return }
+    $image = $line.Matches[0].Groups[1].Value
+    $sans = docker run --rm --network none --entrypoint cat -v "${vol}:/pki:ro" $image /pki/vaultwarden.sans 2>$null
+    if ($LASTEXITCODE -ne 0 -or -not $sans -or ($sans -match 'DNS:seaweedfs')) { return }
+    Write-Host "ERROR: this test stack's internal CA (volume $vol) was made before the audit" -ForegroundColor Red
+    Write-Host "archive's store existed and does not permit the name seaweedfs, so the store"
+    Write-Host "cannot get a certificate that its clients accept (the certificate's names are"
+    Write-Host "$sans)."
+    Write-Host 'Reset the test stack and run this script again (this deletes the stack''s volumes):'
+    Write-Host '  docker compose -f docker-compose.test.yml --profile setup down -v'
+    exit 1
+}
+
 # ── The KV stack (FERROWARDEN_TEST_KV=openbao|vault) ─────────────────────────
 # A second way to run the suites (docs/kv-backend.md, docs/cicd.md): the KV
 # backend against a real OpenBao or HashiCorp Vault server. It needs no
@@ -461,6 +579,8 @@ if ($env:FERROWARDEN_TEST_KV) {
 
 # ── Generate secrets (if not already present) ────────────────────────────────
 
+Test-InternalPkiNames
+
 Write-Step '[1/7] Generating secrets...'
 
 $masterPwFile = "$secretsDir\bw_master_password"
@@ -534,6 +654,7 @@ if (-not (Test-Path $cardNumberFile) -or -not (Test-Path $cardCodeFile)) {
 }
 
 New-SshTestKeys
+New-ArchiveSecrets
 
 # ── Generate self-signed TLS certificate (if not already present) ────────────
 
@@ -640,7 +761,7 @@ Remove-Item env:TEST_CARD_NUMBER, env:TEST_CARD_CODE, env:TEST_SSH_READ_PRIVATE_
 
 # ── Start the full test stack ────────────────────────────────────────────────
 
-Write-Step '[6/7] Starting full test stack (ferrowarden, ferrowarden-cards, ferrowarden-hidden, mock-api, ssh-target)...'
+Write-Step '[6/7] Starting full test stack (ferrowarden, ferrowarden-cards, ferrowarden-hidden, mock-api, ssh-target, seaweedfs)...'
 # The secret files were written again above, some by rename (a new inode): a
 # running container keeps its mount on the old file, so recreate the three
 # Ferrowarden services to give them the files as they are now.
@@ -648,6 +769,10 @@ Invoke-Compose up -d mock-api
 # The SSH target gets the public keys (compose secrets) at its start, so it is
 # recreated too; its healthcheck waits for sshd.
 Invoke-Compose up -d --force-recreate --wait ssh-target
+# The audit archive's store comes with ferrowarden (it depends on archive-setup,
+# which makes the bucket with Object Lock once seaweedfs answers). The store is
+# recreated as well, to read the identities of this run.
+Invoke-Compose up -d --force-recreate seaweedfs
 Invoke-Compose up -d --force-recreate ferrowarden ferrowarden-cards ferrowarden-hidden
 
 $adminKey = [System.IO.File]::ReadAllText([System.IO.Path]::GetFullPath($adminKeyFile))
@@ -850,4 +975,5 @@ Write-Host 'To reset everything (down -v deletes the test stack volumes):'
 Write-Host '  docker compose -f docker-compose.test.yml down -v'
 Write-Host '  Remove-Item secrets-test\bw_client_id, secrets-test\bw_client_secret, secrets-test\test_agent_key, secrets-test\test_cards_agent_key, secrets-test\test_hidden_agent_key, secrets-test\test_approvers, secrets-test\test_cards_approvers, secrets-test\test_hidden_approvers, secrets-test\test_hidden_ui_accounts -ErrorAction SilentlyContinue'
 Write-Host '  Remove-Item secrets-test\test_ssh_read_key, secrets-test\test_ssh_read_key.pub, secrets-test\test_ssh_write_key, secrets-test\test_ssh_write_key.pub, secrets-test\test_install_key, secrets-test\test_install_key.pub -ErrorAction SilentlyContinue'
+Write-Host '  Remove-Item secrets-test\archive_* -ErrorAction SilentlyContinue'
 Write-Host '  .\scripts\dev-setup.ps1'

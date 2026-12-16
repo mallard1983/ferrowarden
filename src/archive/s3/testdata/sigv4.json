@@ -1,0 +1,98 @@
+{
+ "source": "awslabs/aws-c-auth tests/aws-signing-test-suite/v4 (the AWS SigV4 test suite): request headers, the canonical path and query, the payload hash and the expected signature",
+ "vectors": [
+  {
+   "name": "get-space-unnormalized",
+   "method": "GET",
+   "path": "/example%20space/",
+   "query": "",
+   "headers": [
+    [
+     "Host",
+     "example.amazonaws.com"
+    ]
+   ],
+   "payload_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+   "signature": "652487583200325589f1fba4c7e578f72c47cb61beeca81406b39ddec1366741"
+  },
+  {
+   "name": "get-unreserved",
+   "method": "GET",
+   "path": "/-._~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+   "query": "",
+   "headers": [
+    [
+     "Host",
+     "example.amazonaws.com"
+    ]
+   ],
+   "payload_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+   "signature": "07ef7494c76fa4850883e2b006601f940f8a34d404d0cfa977f52a65bbf5f24f"
+  },
+  {
+   "name": "get-vanilla",
+   "method": "GET",
+   "path": "/",
+   "query": "",
+   "headers": [
+    [
+     "Host",
+     "example.amazonaws.com"
+    ]
+   ],
+   "payload_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+   "signature": "5fa00fa31553b73ebf1942676e86291e8372ff2a2260956d9b8aae1d763fbf31"
+  },
+  {
+   "name": "get-vanilla-query-order-key-case",
+   "method": "GET",
+   "path": "/",
+   "query": "Param1=value1&Param2=value2",
+   "headers": [
+    [
+     "Host",
+     "example.amazonaws.com"
+    ]
+   ],
+   "payload_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+   "signature": "b97d918cfa904a5beff61c982a1b6f458b799221646efd99d3219ec94cdf2500"
+  },
+  {
+   "name": "post-header-key-sort",
+   "method": "POST",
+   "path": "/",
+   "query": "",
+   "headers": [
+    [
+     "Host",
+     "example.amazonaws.com"
+    ],
+    [
+     "My-Header1",
+     "value1"
+    ]
+   ],
+   "payload_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+   "signature": "c5410059b04c1ee005303aed430f6e6645f61f4dc9e1461ec8f8916fdf18852c"
+  },
+  {
+   "name": "post-vanilla",
+   "method": "POST",
+   "path": "/",
+   "query": "",
+   "headers": [
+    [
+     "Host",
+     "example.amazonaws.com"
+    ]
+   ],
+   "payload_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+   "signature": "5da7c1a2acd57cee7505fc6676e4e544621c30862966e37dddb68e92efbe5d6b"
+  }
+ ],
+ "access_key_id": "AKIDEXAMPLE",
+ "secret_access_key": "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+ "region": "us-east-1",
+ "service": "service",
+ "timestamp": "2015-08-30T12:36:00Z"
+}

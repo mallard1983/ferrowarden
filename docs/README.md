@@ -59,6 +59,7 @@ Read these in order to decide whether to run it.
 |---|---|
 | [Security events](events.md) | What does it record, in what format, and how do I ship it to a SIEM? |
 | [Logging](logging.md) | What does it log, at which levels, and how do I keep the logs? |
+| [Audit archive](audit-archive.md) | How do I keep an encrypted, tamper-resistant off-host copy of the audit journal in S3-compatible storage, and how do I read it? |
 | [Metrics](metrics.md) | What does the Prometheus endpoint expose, how is it protected, and what is never a label? |
 
 ## Developing it

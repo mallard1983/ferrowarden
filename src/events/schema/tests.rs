@@ -82,6 +82,7 @@ fn all_actions_are_listed() {
             Action::SshWriteFile => 53,
             Action::JournalFailed => 54,
             Action::JournalOutcomeUnknown => 55,
+            Action::AuditUploadFailed => 56,
         }
     }
     for (i, a) in Action::ALL.into_iter().enumerate() {
@@ -744,4 +745,15 @@ fn a_forward_over_tls_carries_what_the_handshake_negotiated() {
     let v = to_json(&SecurityEvent::new(Action::Forward).tls(None));
     assert!(v.get("tls").is_none(), "{v}");
     assert!(v["ferrowarden"].get("details").is_none(), "{v}");
+}
+
+#[test]
+fn every_action_serializes_as_its_name() {
+    for a in Action::ALL {
+        assert_eq!(
+            serde_json::to_value(a).unwrap(),
+            serde_json::Value::String(a.as_str().to_string()),
+            "{a:?}"
+        );
+    }
 }

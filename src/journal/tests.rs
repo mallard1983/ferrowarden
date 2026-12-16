@@ -489,3 +489,123 @@ async fn a_damaged_seq_never_names_a_segment_before_the_newest() {
     let (_, again) = open(dir.path(), &log);
     assert_eq!(again.previous_end, PreviousEnd::Unsealed);
 }
+
+#[tokio::test]
+async fn rotate_ends_a_segment_with_records_and_leaves_one_with_only_its_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = events();
+    let (journal, _) = open(dir.path(), &log);
+    let first = journal.live_segment();
+    // Only the open record: nothing to end.
+    journal.rotate().await.unwrap();
+    assert_eq!(journal.live_segment(), first);
+    assert_eq!(segment_paths(dir.path()).len(), 1);
+
+    journal.record(&event(Action::KeyCreate)).await.unwrap();
+    journal.rotate().await.unwrap();
+    let live = journal.live_segment();
+    assert!(live > first);
+    let paths = segment_paths(dir.path());
+    assert_eq!(paths.len(), 2);
+    // The ended segment is sealed, and the chain goes on in the new one.
+    assert_eq!(kinds(dir.path()), ["open", "event", "seal", "open"]);
+    assert_eq!(verify_chain(dir.path()), Ok(()));
+    assert_eq!(list_segments(dir.path()).unwrap()[1].0, live);
+}
+
+#[tokio::test]
+async fn the_journal_id_is_made_once_and_carried_in_every_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = events();
+    let id = {
+        let (journal, _) = open(dir.path(), &log);
+        journal.record(&event(Action::KeyCreate)).await.unwrap();
+        journal.rotate().await.unwrap();
+        journal.seal().await.unwrap();
+        journal.id().to_string()
+    };
+    assert_eq!(id.len(), 32);
+    let (journal, _) = open(dir.path(), &log);
+    assert_eq!(journal.id(), id);
+    let opens: Vec<String> = records(dir.path())
+        .iter()
+        .filter(|r| r["kind"] == "open")
+        .map(|r| r["note"]["journal_id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(opens.len(), 3);
+    assert!(opens.iter().all(|o| *o == id));
+    // A different journal gets a different id.
+    let other = tempfile::tempdir().unwrap();
+    let (journal_b, _) = open(other.path(), &log);
+    assert_ne!(journal_b.id(), id);
+}
+
+#[tokio::test]
+async fn segments_archived_and_removed_do_not_break_the_chain_at_the_next_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = events();
+    {
+        let (journal, _) = open(dir.path(), &log);
+        journal.record(&event(Action::KeyCreate)).await.unwrap();
+        journal.rotate().await.unwrap();
+        journal.record(&event(Action::KeyRevoke)).await.unwrap();
+        // The archive took the complete segment away.
+        let live = journal.live_segment();
+        for (seq, path) in list_segments(dir.path()).unwrap() {
+            if seq < live {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+        journal.remeasure();
+        journal.seal().await.unwrap();
+    }
+    let (journal, recovery) = open(dir.path(), &log);
+    assert_eq!(recovery.broken_at, None);
+    assert_eq!(recovery.previous_end, PreviousEnd::Sealed);
+    // The size counts what is left on the disk only.
+    let on_disk: u64 = segment_paths(dir.path())
+        .iter()
+        .map(|p| std::fs::metadata(p).unwrap().len())
+        .sum();
+    journal.record(&event(Action::KeyCreate)).await.unwrap();
+    assert!(journal.bytes() >= on_disk);
+}
+
+#[tokio::test]
+async fn a_changed_first_record_after_archiving_is_still_caught() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = events();
+    {
+        let (journal, _) = open(dir.path(), &log);
+        journal.record(&event(Action::KeyCreate)).await.unwrap();
+        journal.rotate().await.unwrap();
+        journal.record(&event(Action::KeyRevoke)).await.unwrap();
+        journal.seal().await.unwrap();
+    }
+    // The oldest segment was archived; a record after the open is changed.
+    let paths = segment_paths(dir.path());
+    std::fs::remove_file(&paths[0]).unwrap();
+    let data = std::fs::read_to_string(&paths[1]).unwrap();
+    std::fs::write(&paths[1], data.replace("key_revoke", "key_create")).unwrap();
+    let (_, recovery) = open(dir.path(), &log);
+    assert!(recovery.broken_at.is_some());
+}
+
+#[tokio::test]
+async fn the_first_segment_is_anchored_to_the_start_of_the_chain_whatever_it_says() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = events();
+    {
+        let (journal, _) = open(dir.path(), &log);
+        journal.record(&event(Action::KeyCreate)).await.unwrap();
+    }
+    // Only segment 0 is there; its open record's prev is changed.
+    let paths = segment_paths(dir.path());
+    assert_eq!(paths.len(), 1);
+    let data = std::fs::read_to_string(&paths[0]).unwrap();
+    let zeros = "0".repeat(96);
+    assert!(data.contains(&zeros));
+    std::fs::write(&paths[0], data.replacen(&zeros, &"1".repeat(96), 1)).unwrap();
+    let (_, recovery) = open(dir.path(), &log);
+    assert!(recovery.broken_at.is_some());
+}

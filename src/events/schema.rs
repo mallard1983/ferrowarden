@@ -101,12 +101,13 @@ pub enum Action {
     SshWriteFile,
     JournalFailed,
     JournalOutcomeUnknown,
+    AuditUploadFailed,
 }
 
 impl Action {
     /// Every action, in the order the audit view lists them. Keep in step
     /// with the enum: the `all_actions_are_listed` test counts the variants.
-    pub const ALL: [Action; 56] = [
+    pub const ALL: [Action; 57] = [
         Action::Forward,
         Action::CredentialsList,
         Action::AgentAuth,
@@ -163,6 +164,7 @@ impl Action {
         Action::SshWriteFile,
         Action::JournalFailed,
         Action::JournalOutcomeUnknown,
+        Action::AuditUploadFailed,
     ];
 
     /// The action whose wire name (`as_str`) is `name`.
@@ -228,6 +230,7 @@ impl Action {
             Action::SshWriteFile => "ssh_write_file",
             Action::JournalFailed => "journal_failed",
             Action::JournalOutcomeUnknown => "journal_outcome_unknown",
+            Action::AuditUploadFailed => "audit_upload_failed",
         }
     }
 
@@ -288,6 +291,7 @@ impl Action {
             | Action::EventsDropped
             | Action::JournalFailed
             | Action::JournalOutcomeUnknown
+            | Action::AuditUploadFailed
             | Action::NotifyTest => "configuration",
         }
     }
@@ -362,6 +366,7 @@ impl Action {
             Action::SshWriteFile => "SSH file write",
             Action::JournalFailed => "audit journal",
             Action::JournalOutcomeUnknown => "audit journal recovery",
+            Action::AuditUploadFailed => "audit archive",
         }
     }
 
@@ -424,6 +429,7 @@ impl Action {
             Action::SshWriteFile => "SSH file written",
             Action::JournalFailed => "the audit journal could not be written",
             Action::JournalOutcomeUnknown => "a change's outcome is unknown after a restart",
+            Action::AuditUploadFailed => "the audit archive could not upload",
         }
     }
 }
@@ -1213,6 +1219,7 @@ impl SecurityEvent {
             | Action::EventsDropped
             | Action::JournalFailed
             | Action::JournalOutcomeUnknown
+            | Action::AuditUploadFailed
             | Action::NotifyTest
             | Action::SshTargetLoaded => vec!["info"],
             Action::RotationDue

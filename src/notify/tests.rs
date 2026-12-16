@@ -157,6 +157,7 @@ fn expected_class(action: Action, outcome: Outcome, reason: Option<Reason>) -> O
         EventsDropped => Some(Class::EventsDropped),
         JournalFailed => Some(Class::JournalFailed),
         JournalOutcomeUnknown => Some(Class::JournalOutcomeUnknown),
+        AuditUploadFailed => Some(Class::AuditUploadFailed),
         ApprovalRequested if ok => Some(Class::ApprovalRequested),
         _ => None,
     }
@@ -935,6 +936,11 @@ fn hostile_events() -> Vec<SecurityEvent> {
         SecurityEvent::new(Action::JournalOutcomeUnknown)
             .outcome(Outcome::Unknown)
             .detail("for_action", "key_create"),
+    ));
+    events.push(hostile(
+        SecurityEvent::new(Action::AuditUploadFailed)
+            .outcome(Outcome::Failure)
+            .detail("pending", 3u64),
     ));
     events
 }

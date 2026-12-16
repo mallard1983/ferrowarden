@@ -373,12 +373,35 @@ tls_key_file = "/run/certs/server.key"
 # written before each change is answered (docs/events.md, "The audit journal").
 # On when it has a directory: `journal_dir`, or `audit` in the directory of
 # `keys_file`. A journal that cannot be written refuses the changes that grant
-# or widen access (503 journal_unavailable). Segments are never deleted.
+# or widen access (503 journal_unavailable). Segments are deleted only
+# after the audit archive below has stored them.
 # Environment: FERROWARDEN_AUDIT__<KEY>.
 #
 # [audit]
 # journal_dir = "/data/audit"       # default: "audit" beside keys_file; none without either
 # journal_warn_bytes = 1073741824   # warn (and show over_limit) past this size of all segments
+
+
+# ── Audit archive ───────────────────────────────────────────────────────────
+#
+# Complete journal segments, encrypted with age (post-quantum recipients only)
+# and uploaded to S3-compatible storage under Object Lock, then deleted from
+# the disk (docs/audit-archive.md). Off unless `endpoint` is set; needs the
+# journal. The writer's credentials are environment variables only:
+# FERROWARDEN_AUDIT_S3_ACCESS_KEY_ID and FERROWARDEN_AUDIT_S3_SECRET_ACCESS_KEY
+# (or the same with _FILE). Environment: FERROWARDEN_AUDIT__S3__<KEY>.
+#
+# [audit.s3]
+# endpoint = "https://s3.example.lan:9000"  # https://host[:port]; http is refused
+# bucket = "ferrowarden-audit"              # created with Object Lock enabled
+# recipients_file = "/run/secrets/audit_recipients.txt"  # age1pq1... one per line (age-keygen -pq -y)
+# region = "us-east-1"
+# prefix = "ferrowarden/"
+# path_style = true                         # false: https://bucket.host/key
+# ca_file = ""                              # extra CA (PEM) for a private CA
+# upload_interval_secs = 300                # 10 to 86400
+# object_lock = true                        # false: store without Object Lock (reported as not locked)
+# retention_days = 90                       # 1 to 36500; compliance mode: cannot be shortened
 
 
 # ── Admin web UI ────────────────────────────────────────────────────────────
@@ -428,6 +451,7 @@ tls_key_file = "/run/certs/server.key"
 # forward   = "compatible"  # forward targets
 # notify    = "compatible"  # Gotify, ntfy, webhook
 # syslog    = "compatible"  # syslog over TLS
+# archive   = "compatible"  # the audit archive's S3-compatible store
 
 
 # ── Logging ──────────────────────────────────────────────────────────────────

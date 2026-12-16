@@ -134,6 +134,14 @@ pub const DEPLOYMENT_NAMES: &[&str] = &[
     "ssh-target",
     // Makes the key pair of the target's install tickets (#18).
     "install-key-gen",
+    // The audit archive's store and its tooling (#35): the S3 gateway that
+    // holds the archived journal, the one-shot that makes its bucket, the AWS
+    // CLI and the age tools that read it back.
+    "seaweedfs",
+    "archive-setup",
+    "archive-aws",
+    "archive-keygen",
+    "age-tools",
     // Volumes.
     "vaultwarden-data",
     "vaultwarden-test-data",
@@ -146,6 +154,7 @@ pub const DEPLOYMENT_NAMES: &[&str] = &[
     "internal-ca-public",
     "kv-server-data",
     "kv-seed",
+    "seaweedfs-data",
 ];
 
 /// The names that are protected besides the fixed ones: the host of the

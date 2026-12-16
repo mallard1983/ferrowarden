@@ -3093,3 +3093,184 @@ fn nothing_else_may_be_written_in_the_audit_journal_directory() {
     c.audit.journal_dir = Some(at("journal"));
     assert!(c.check_store_paths(None).is_ok());
 }
+
+/// A valid archive configuration on top of `base_config` (which has no
+/// `keys_file`): the journal directory is set so the archive has a journal.
+fn archive_config() -> Config {
+    let mut c = base_config(UnlockMode::Manual);
+    c.audit.journal_dir = Some("/data/audit".into());
+    c.audit.s3 = ArchiveConfig {
+        endpoint: "https://s3.example.test:9000".to_string(),
+        bucket: "ferrowarden-audit".to_string(),
+        recipients_file: Some("/run/recipients.txt".into()),
+        ..ArchiveConfig::default()
+    };
+    c
+}
+
+#[test]
+fn the_archive_is_off_by_default_and_a_valid_one_passes() {
+    let c = base_config(UnlockMode::Manual);
+    assert!(!c.audit.s3.enabled());
+    assert!(c.validate().is_ok());
+    let c = archive_config();
+    assert!(c.audit.s3.enabled());
+    assert!(c.validate().is_ok(), "{:?}", c.validate().unwrap_err());
+    // The defaults: a locked archive, every five minutes, 90 days.
+    assert!(c.audit.s3.object_lock && c.audit.s3.path_style);
+    assert_eq!(
+        (c.audit.s3.upload_interval_secs, c.audit.s3.retention_days),
+        (300, 90)
+    );
+}
+
+#[test]
+fn an_archive_setting_out_of_bounds_is_refused_by_name() {
+    type Change = Box<dyn Fn(&mut ArchiveConfig)>;
+    let cases: Vec<(Change, &str)> = vec![
+        (
+            Box::new(|a| a.endpoint = "http://s3.example.test".into()),
+            "must be https",
+        ),
+        (
+            Box::new(|a| a.endpoint = "https://s3.example.test/bucket".into()),
+            "without a path",
+        ),
+        (
+            Box::new(|a| a.endpoint = "https://user:pw@s3.example.test".into()),
+            "must not hold credentials",
+        ),
+        (
+            Box::new(|a| a.endpoint = "not a url".into()),
+            "is not a URL",
+        ),
+        (Box::new(|a| a.bucket = "Audit".into()), "bucket"),
+        (Box::new(|a| a.bucket = "ab".into()), "bucket"),
+        (Box::new(|a| a.bucket = "-audit".into()), "bucket"),
+        (Box::new(|a| a.prefix = "/abs/".into()), "prefix"),
+        (Box::new(|a| a.prefix = "a/../b/".into()), "prefix"),
+        (Box::new(|a| a.prefix = "a b/".into()), "prefix"),
+        (Box::new(|a| a.region = "us east".into()), "region"),
+        (Box::new(|a| a.recipients_file = None), "recipients_file"),
+        (
+            Box::new(|a| a.upload_interval_secs = 9),
+            "upload_interval_secs",
+        ),
+        (
+            Box::new(|a| a.upload_interval_secs = 86_401),
+            "upload_interval_secs",
+        ),
+        (Box::new(|a| a.retention_days = 0), "retention_days"),
+        (Box::new(|a| a.retention_days = 36_501), "retention_days"),
+    ];
+    for (change, want) in cases {
+        let mut c = archive_config();
+        change(&mut c.audit.s3);
+        let err = c.validate().unwrap_err().to_string();
+        assert!(err.contains(want), "{want}: {err}");
+    }
+}
+
+#[test]
+fn an_archive_with_no_journal_to_archive_is_refused() {
+    let mut c = archive_config();
+    c.audit.journal_dir = None;
+    c.keys_file = None;
+    let err = c.validate().unwrap_err().to_string();
+    assert!(err.contains("no audit journal"), "{err}");
+}
+
+#[test]
+fn the_archive_credentials_come_from_the_environment_only_when_it_is_on() {
+    let get_none = |_: &str| None;
+    let read_none = |_: &std::path::Path| Err(std::io::Error::other("no file"));
+    // Off: nothing is asked for.
+    let mut off = ArchiveConfig::default();
+    off.load_credentials(get_none, read_none).unwrap();
+    assert!(off.credentials.is_none());
+
+    // On without them: refused, naming the variables.
+    let mut on = archive_config().audit.s3;
+    let err = on
+        .load_credentials(get_none, read_none)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("FERROWARDEN_AUDIT_S3_ACCESS_KEY_ID"), "{err}");
+
+    let secret = crate::test_values::random_secret();
+    let id = crate::test_values::random_secret();
+    let vars: HashMap<String, String> = [
+        ("FERROWARDEN_AUDIT_S3_ACCESS_KEY_ID".to_string(), id.clone()),
+        (
+            "FERROWARDEN_AUDIT_S3_SECRET_ACCESS_KEY".to_string(),
+            secret.clone(),
+        ),
+    ]
+    .into();
+    on.load_credentials(|n| vars.get(n).cloned(), read_none)
+        .unwrap();
+    let c = on.credentials.as_ref().unwrap();
+    assert!(c.access_key_id == id && c.secret_access_key.as_str() == secret);
+    // The secret never shows in the configuration's debug output.
+    assert!(!format!("{on:?}").contains(secret.as_str()));
+
+    // A value with a space is refused.
+    let spaced: HashMap<String, String> = [
+        (
+            "FERROWARDEN_AUDIT_S3_ACCESS_KEY_ID".to_string(),
+            "a b".to_string(),
+        ),
+        ("FERROWARDEN_AUDIT_S3_SECRET_ACCESS_KEY".to_string(), secret),
+    ]
+    .into();
+    let mut on = archive_config().audit.s3;
+    assert!(on
+        .load_credentials(|n| spaced.get(n).cloned(), read_none)
+        .is_err());
+}
+
+#[test]
+fn the_archive_section_loads_from_the_environment() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vars = isolated_base_vars();
+    vars.extend([
+        (
+            "FERROWARDEN_KEYS_FILE",
+            dir.path().join("keys.json").to_string_lossy().into_owned(),
+        ),
+        (
+            "FERROWARDEN_ADMIN_KEY",
+            crate::test_values::random_secret() + &crate::test_values::random_secret(),
+        ),
+        (
+            "FERROWARDEN_AUDIT__S3__ENDPOINT",
+            "https://minio.test:9000".to_string(),
+        ),
+        (
+            "FERROWARDEN_AUDIT__S3__BUCKET",
+            "ferrowarden-audit".to_string(),
+        ),
+        (
+            "FERROWARDEN_AUDIT__S3__RECIPIENTS_FILE",
+            "/run/r.txt".to_string(),
+        ),
+        (
+            "FERROWARDEN_AUDIT__S3__UPLOAD_INTERVAL_SECS",
+            "10".to_string(),
+        ),
+        ("FERROWARDEN_AUDIT__S3__OBJECT_LOCK", "false".to_string()),
+        (
+            "FERROWARDEN_AUDIT_S3_ACCESS_KEY_ID",
+            crate::test_values::random_secret(),
+        ),
+        (
+            "FERROWARDEN_AUDIT_S3_SECRET_ACCESS_KEY",
+            crate::test_values::random_secret(),
+        ),
+    ]);
+    let c = load_isolated(dir.path(), &vars).unwrap();
+    assert_eq!(c.audit.s3.endpoint, "https://minio.test:9000");
+    assert_eq!(c.audit.s3.upload_interval_secs, 10);
+    assert!(!c.audit.s3.object_lock);
+    assert!(c.audit.s3.credentials.is_some());
+}

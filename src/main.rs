@@ -1,6 +1,7 @@
 mod api;
 mod approvals;
 mod approvers;
+mod archive;
 mod card_use;
 mod config;
 mod create;
@@ -574,7 +575,32 @@ async fn run(
                 };
             let _ = journal_slot.set(journal.clone());
             journal_recovery = Some(recovery);
-            Arc::new(state.with_journal(journal))
+            let state = state.with_journal(journal.clone());
+            // The archive: a configured one that cannot work stops the start.
+            if config.audit.s3.enabled() {
+                let archive = match archive::upload::Archive::new(
+                    &config.audit.s3,
+                    config.crypto.archive(),
+                    journal,
+                    events.clone(),
+                ) {
+                    Ok(a) => Arc::new(a),
+                    Err(e) => {
+                        events.flush().await;
+                        return Err(anyhow::anyhow!(
+                            "audit archive: {e} (docs/audit-archive.md)"
+                        ));
+                    }
+                };
+                if !config.audit.s3.object_lock {
+                    tracing::warn!(
+                        "audit.s3.object_lock is off: the archive's objects can be deleted by anyone with delete rights on the bucket (docs/audit-archive.md)"
+                    );
+                }
+                Arc::new(state.with_archive(archive))
+            } else {
+                Arc::new(state)
+            }
         }
         None => {
             tracing::warn!(
@@ -630,6 +656,15 @@ async fn run(
         kv_flavour,
     );
     startup = startup.detail("journal", if state.journal.is_on() { "on" } else { "off" });
+    match &state.archive {
+        Some(archive) => {
+            startup = startup
+                .detail("archive", "on")
+                .detail("archive_object_lock", config.audit.s3.object_lock)
+                .detail("archive_recipients", archive.recipients_short());
+        }
+        None => startup = startup.detail("archive", "off"),
+    }
     if let Some(recovery) = &journal_recovery {
         startup = startup.detail("journal_previous_end", recovery.previous_end.as_str());
         if let Some(at) = recovery.broken_at {
@@ -809,6 +844,9 @@ async fn run(
 
     // The daily rotation check: stops with the servers.
     let reminders = reminders::spawn(state.clone(), stop_rx.clone());
+    // The audit archive's uploads: stop with the servers (an upload in
+    // progress is cut off; what is left goes at the next start).
+    let archiver = state.archive.clone().map(|a| a.spawn(stop_rx.clone()));
 
     let addr: std::net::SocketAddr = config.bind_addr.parse()?;
 
@@ -895,6 +933,11 @@ async fn run(
         if tokio::time::timeout(SHUTDOWN_GRACE, task).await.is_err() {
             tracing::warn!("The rotation check did not stop within the shutdown grace period");
         }
+    }
+    if let Some(task) = archiver {
+        // It ends as soon as it sees the stop: wait for it, so that it does
+        // not end a segment after the journal's seal below.
+        let _ = task.await;
     }
 
     // The backend lets go of what it holds on a server (the KV backend revokes

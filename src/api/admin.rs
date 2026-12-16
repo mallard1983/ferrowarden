@@ -386,6 +386,11 @@ pub async fn get_status(
         // writes failed since the start, its size, and whether that is past
         // `audit.journal_warn_bytes`.
         "journal": state.journal.status(),
+        // The audit archive: whether it is on, whether the last round could
+        // not upload everything, the segments waiting, the uploads and
+        // failures since the start, whether objects are locked, and when the
+        // last upload was.
+        "archive": state.archive_status(),
         // The SSH targets this version refuses to use, because a rule or a
         // profile of theirs is now one that a fixed list forbids (see
         // docs/operations.md). Empty when there are none; `null` when the
