@@ -260,6 +260,12 @@ pub struct Config {
     #[serde(default)]
     pub reminders: RemindersConfig,
 
+    /// The audit journal (docs/events.md): where it is kept and when
+    /// to warn about its size. `[audit]` in the TOML file,
+    /// `FERROWARDEN_AUDIT__*` in the environment.
+    #[serde(default)]
+    pub audit: AuditConfig,
+
     /// The crypto profile of each kind of TLS connection (src/tls.rs,
     /// docs/tls.md). `[crypto]` in the TOML file, `FERROWARDEN_CRYPTO__*` in
     /// the environment.
@@ -389,6 +395,56 @@ impl RemindersConfig {
             return Err(FerroError::Config(
                 "reminders.check_at must be a time of day in UTC as HH:MM (24 hours), for example 09:00"
                     .to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// `[audit]`: the audit journal, a local write-ahead record of the
+/// audit-critical changes (#35).
+#[derive(Debug, Deserialize, Clone, PartialEq)]
+#[serde(default)]
+pub struct AuditConfig {
+    /// The directory of the journal's segments. Unset: `audit` next to
+    /// `keys_file`, and with no `keys_file` either, no journal (the `startup`
+    /// event says so).
+    pub journal_dir: Option<std::path::PathBuf>,
+    /// The size of all segments together past which the status shows
+    /// `over_limit` and a warning is logged, in bytes. At least 1. Default 1
+    /// GiB. Segments are never deleted by Ferrowarden.
+    pub journal_warn_bytes: u64,
+}
+
+impl Default for AuditConfig {
+    fn default() -> Self {
+        Self {
+            journal_dir: None,
+            journal_warn_bytes: 1 << 30,
+        }
+    }
+}
+
+impl AuditConfig {
+    /// The journal directory in effect: `journal_dir`, else `audit` beside
+    /// `keys_file`, else none.
+    pub fn dir(&self, keys_file: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+        if let Some(dir) = &self.journal_dir {
+            return Some(dir.clone());
+        }
+        let keys = keys_file?;
+        Some(
+            keys.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."))
+                .join("audit"),
+        )
+    }
+
+    fn validate(&self) -> FerroResult<()> {
+        if self.journal_warn_bytes == 0 {
+            return Err(FerroError::Config(
+                "audit.journal_warn_bytes must be at least 1".to_string(),
             ));
         }
         Ok(())
@@ -1965,6 +2021,14 @@ impl Config {
                 ));
             }
         }
+        // The audit journal's directory, which is the journal's alone: any
+        // other file in it (or the directory inside another file's place)
+        // collides. A file at its lock would let a second process open the
+        // same journal, and one at a segment's name could be rotated or
+        // removed under the journal.
+        if let Some(dir) = self.audit.dir(self.keys_file.as_deref()) {
+            files.push((None, "the audit journal directory".to_string(), dir));
+        }
         if !self.events.file.is_empty() {
             let file = PathBuf::from(&self.events.file);
             // A file_keep above the limit stops the server at startup, so no
@@ -2352,6 +2416,7 @@ impl Config {
         self.sessions.validate()?;
         self.approval.validate()?;
         self.reminders.validate()?;
+        self.audit.validate()?;
         for warning in self.vault.validate(self.bw_serve_url.is_some())? {
             tracing::warn!("{warning}");
         }

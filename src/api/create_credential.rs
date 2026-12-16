@@ -89,15 +89,13 @@ pub async fn create_credential(
     }
     // Success or not, a create that got past the gate names who approved it.
     event = crate::approvals::name_approvals(event, progress.approved_by.as_slice());
-    match &result {
-        Ok(created) => state.events.emit(
-            event
-                .detail("cache_refreshed", created.cache_refreshed)
-                .status(StatusCode::CREATED.as_u16()),
-        ),
-        Err(e) => state
-            .events
-            .emit(event.failed_with(e).status(e.status_code().as_u16())),
-    }
+    let event = match &result {
+        Ok(created) => event
+            .detail("cache_refreshed", created.cache_refreshed)
+            .status(StatusCode::CREATED.as_u16()),
+        Err(e) => event.failed_with(e).status(e.status_code().as_u16()),
+    };
+    state.journal.finish(progress.op.take(), &event).await;
+    state.events.emit(event);
     result.map(|created| (StatusCode::CREATED, Json(created)))
 }

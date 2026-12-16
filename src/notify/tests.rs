@@ -155,6 +155,8 @@ fn expected_class(action: Action, outcome: Outcome, reason: Option<Reason>) -> O
         CredentialRotateCommit if ok => Some(Class::CredentialRotated),
         CredentialRotateAbort if ok => Some(Class::RotationAborted),
         EventsDropped => Some(Class::EventsDropped),
+        JournalFailed => Some(Class::JournalFailed),
+        JournalOutcomeUnknown => Some(Class::JournalOutcomeUnknown),
         ApprovalRequested if ok => Some(Class::ApprovalRequested),
         _ => None,
     }
@@ -924,6 +926,16 @@ fn hostile_events() -> Vec<SecurityEvent> {
             .outcome(Outcome::Unknown)
             .detail("dropped", 4u64),
     ));
+    events.push(hostile(
+        SecurityEvent::new(Action::JournalFailed)
+            .outcome(Outcome::Failure)
+            .detail("for_action", "key_create"),
+    ));
+    events.push(hostile(
+        SecurityEvent::new(Action::JournalOutcomeUnknown)
+            .outcome(Outcome::Unknown)
+            .detail("for_action", "key_create"),
+    ));
     events
 }
 
@@ -1133,6 +1145,8 @@ fn severity_and_priorities_follow_the_mapping() {
         ("Ferrowarden: admin UI sign-in", Severity::Normal),
         ("Ferrowarden: approval needed", Severity::High),
         ("Ferrowarden: security events dropped", Severity::High),
+        ("Ferrowarden: audit journal failing", Severity::High),
+        ("Ferrowarden: change outcome unknown", Severity::High),
         ("Ferrowarden: notifications dropped", Severity::High),
         ("Ferrowarden: notifications paused", Severity::High),
         ("Ferrowarden: test notification", Severity::Normal),

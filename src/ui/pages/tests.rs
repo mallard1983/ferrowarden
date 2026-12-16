@@ -41,6 +41,13 @@ fn interpolated_values_are_escaped() {
         },
         ca_renewal_due: Some("<b>2030-01-01</b>".to_string()),
         stores_unconfirmed: vec!["agent_keys", "ssh_targets"],
+        journal: crate::journal::Status {
+            on: true,
+            failing: true,
+            failures: 2,
+            bytes: 10,
+            over_limit: true,
+        },
         ssh_targets_disabled: Some(vec!["<b>old</b>".to_string()]),
         managed: ManagedView {
             configured: true,

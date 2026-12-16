@@ -153,6 +153,7 @@ use crate::approvals::{self, GateResult, GateTrace};
 use crate::error::{FerroError, FerroResult};
 use crate::events::sinks::{EVENT_RESERVE, MAX_UDP_DATAGRAM};
 use crate::events::{emit_rejected, Action, SecurityEvent};
+use crate::journal::Effect;
 use crate::middleware::request_context::RequestContext;
 use crate::proxy::placeholder::{self, Collected, Placeholder};
 use crate::proxy::substitute::{
@@ -283,6 +284,9 @@ struct Audit {
     /// How many redaction rules (items and profile) applied to the output: a
     /// number, never a rule.
     redact_rules: Option<usize>,
+    /// The journal's record of the run, once its intent was written: the
+    /// request's end writes its outcome.
+    op: Option<crate::journal::Op>,
 }
 
 /// POST /v1/ssh/exec
@@ -337,15 +341,17 @@ pub async fn exec(
     }
     match result {
         Ok(outcome) => {
-            state.events.emit(with_outcome(event, &outcome).status(200));
+            let event = with_outcome(event, &outcome).status(200);
+            state.journal.finish(audit.op.take(), &event).await;
+            state.events.emit(event);
             Ok(Json(ExecResponse::from(outcome)))
         }
         Err(refused) => {
-            state.events.emit(
-                event
-                    .failed_with(&refused)
-                    .status(refused.status_code().as_u16()),
-            );
+            let event = event
+                .failed_with(&refused)
+                .status(refused.status_code().as_u16());
+            state.journal.finish(audit.op.take(), &event).await;
+            state.events.emit(event);
             Err(refused)
         }
     }
@@ -598,6 +604,13 @@ async fn admit(
         audit.gate.passed = Some(passed.result);
         audit.gate.by = passed.by;
     }
+
+    // The run is attempted from here: the intent, before the checks below
+    // and before anything is fetched or sent (a key revoked while the intent
+    // is written is still seen by them). A command on a host is access, so
+    // with no journal to say so it does not run.
+    let intent = event(ctx, agent, audit, &audit.gate.by);
+    audit.op = Some(state.journal.intent(Effect::Widens, &intent).await?);
 
     // What a person approved is what runs. The wait can be long, and the
     // target, the vault and the items may have changed meanwhile: a target

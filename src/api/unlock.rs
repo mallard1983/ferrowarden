@@ -8,6 +8,7 @@ use crate::api::strict_json::StrictJson;
 use crate::config::UnlockMode;
 use crate::error::{FerroError, FerroResult};
 use crate::events::{emit_rejected, Action, Outcome, Reason, SecurityEvent};
+use crate::journal::Effect;
 use crate::middleware::request_context::RequestContext;
 use crate::state::AppState;
 use crate::vault::refresh::refresh_credentials;
@@ -65,6 +66,17 @@ pub async fn unlock(
     // a second unlock whose first sync fails, and locks the backend again,
     // cannot do so under one that has just succeeded.
     let _one_at_a_time = state.unlock_lock.lock().await;
+    // The intent, before the vault is opened: an unlocked vault is access, so
+    // with no journal to say so it stays locked.
+    let op = match state.journal.intent(Effect::Widens, &event).await {
+        Ok(op) => op,
+        Err(e) => {
+            state
+                .events
+                .emit(event.failed_with(&e).status(e.status_code().as_u16()));
+            return Err(e);
+        }
+    };
     let result = async {
         state.vault.unlock(password).await?;
         // Sync and refresh the credential cache now that the vault is
@@ -84,16 +96,18 @@ pub async fn unlock(
         Ok(()) => {
             state.set_unlocked().await;
             tracing::info!("Vault unlocked via manual endpoint");
-            state.events.emit(event.status(200));
+            let event = event.status(200);
+            state.journal.outcome(op, &event).await;
+            state.events.emit(event);
             Ok(Json(serde_json::json!({ "status": "unlocked" })))
         }
         Err(e) => {
-            state.events.emit(
-                event
-                    .outcome(Outcome::Failure)
-                    .reason(Reason::UnlockFailed)
-                    .status(e.status_code().as_u16()),
-            );
+            let event = event
+                .outcome(Outcome::Failure)
+                .reason(Reason::UnlockFailed)
+                .status(e.status_code().as_u16());
+            state.journal.outcome(op, &event).await;
+            state.events.emit(event);
             Err(e)
         }
     }

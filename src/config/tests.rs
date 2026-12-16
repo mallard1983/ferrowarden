@@ -37,6 +37,7 @@ fn base_config(mode: UnlockMode) -> Config {
         sessions: Default::default(),
         approval: Default::default(),
         reminders: Default::default(),
+        audit: Default::default(),
         crypto: Default::default(),
         ssh: Default::default(),
     }
@@ -3066,4 +3067,29 @@ fn an_unused_local_accounts_directory_does_not_stop_the_start() {
         let e = on.unwrap_err().to_string();
         assert!(e.contains("read access"), "{e}");
     }
+}
+
+#[test]
+fn nothing_else_may_be_written_in_the_audit_journal_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    let mut c = base_config(UnlockMode::Manual);
+    c.keys_file = Some(at("agent_keys.json"));
+    c.events.file = at("events.jsonl").to_string_lossy().into_owned();
+    assert!(c.check_store_paths(None).is_ok());
+
+    // The event file at the journal's lock, or at a segment's name: a
+    // rotation would move the journal's own file away.
+    for name in [
+        "audit/journal.lock",
+        "audit/segment-00000000000000000000.jsonl",
+    ] {
+        c.events.file = at(name).to_string_lossy().into_owned();
+        let err = c.check_store_paths(None).unwrap_err().to_string();
+        assert!(err.contains("the audit journal directory"), "{err}");
+    }
+
+    // A journal directory set elsewhere frees the default one.
+    c.audit.journal_dir = Some(at("journal"));
+    assert!(c.check_store_paths(None).is_ok());
 }

@@ -250,6 +250,8 @@ pub struct Metrics {
     vault_last_sync: Gauge,
     agent_keys: Gauge,
     events_dropped: Counter,
+    journal_bytes: Gauge,
+    journal_failures: Counter,
     event_sink_failures: Family<SinkLabels, Counter>,
     tls_key_exchanges: Family<TlsLabels, Counter>,
     ssh_key_exchanges: Family<SshLabels, Counter>,
@@ -308,6 +310,8 @@ impl Metrics {
             vault_last_sync: Gauge::default(),
             agent_keys: Gauge::default(),
             events_dropped: Counter::default(),
+            journal_bytes: Gauge::default(),
+            journal_failures: Counter::default(),
             event_sink_failures: Family::default(),
             tls_key_exchanges: Family::default(),
             ssh_key_exchanges: Family::default(),
@@ -388,6 +392,16 @@ impl Metrics {
             "events_dropped",
             "Security events dropped because the sink queue was full",
             m.events_dropped.clone(),
+        );
+        registry.register(
+            "journal_bytes",
+            "Size of the audit journal's segments, in bytes (0 when the journal is off)",
+            m.journal_bytes.clone(),
+        );
+        registry.register(
+            "journal_failures",
+            "Writes to the audit journal that failed since the start: while one does, changes that grant or widen access are refused",
+            m.journal_failures.clone(),
         );
         registry.register(
             "event_sink_failures",
@@ -578,6 +592,11 @@ impl Metrics {
         self.events_dropped
             .inner()
             .store(s.events_dropped, Ordering::Relaxed);
+        self.journal_bytes
+            .set(i64::try_from(s.journal_bytes).unwrap_or(i64::MAX));
+        self.journal_failures
+            .inner()
+            .store(s.journal_failures, Ordering::Relaxed);
         for (sink, n) in &s.sink_failures {
             self.event_sink_failures
                 .get_or_create(&SinkLabels { sink })
@@ -639,6 +658,9 @@ pub struct Snapshot {
     pub last_sync: i64,
     pub agent_keys: usize,
     pub events_dropped: u64,
+    /// The audit journal's size and its failed writes since start.
+    pub journal_bytes: u64,
+    pub journal_failures: u64,
     /// Failed writes and flushes per configured sink, since start.
     pub sink_failures: Vec<(&'static str, u64)>,
     /// TLS key exchanges since start, by class, version and group.
@@ -680,6 +702,8 @@ impl Snapshot {
             last_sync: state.sync_stats.last_sync_unix(),
             agent_keys,
             events_dropped: state.events.dropped_total(),
+            journal_bytes: state.journal.bytes(),
+            journal_failures: state.journal.failures(),
             sink_failures: state.events.sink_failures(),
             tls_key_exchanges: crate::tls::key_exchange_counts(),
             ssh_key_exchanges: crate::ssh::key_exchange_counts(),

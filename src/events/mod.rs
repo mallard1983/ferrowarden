@@ -103,7 +103,13 @@ struct Shared {
     /// The metrics consumer's queue, once metrics are on. `offer` is a
     /// `try_send`: it cannot block either.
     metrics: OnceLock<crate::metrics::Feed>,
+    /// Called with each `events_dropped` event the writer makes: the audit
+    /// journal records it (best effort; `Journal::record_events_dropped`).
+    tap: OnceLock<Tap>,
 }
+
+/// What [`EventLog::attach_tap`] takes.
+pub type Tap = Box<dyn Fn(&SecurityEvent) + Send + Sync>;
 
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, VecDeque<Arc<SecurityEvent>>> {
@@ -142,6 +148,7 @@ impl EventLog {
                 sink_failures: OnceLock::new(),
                 notify: OnceLock::new(),
                 metrics: OnceLock::new(),
+                tap: OnceLock::new(),
             }),
             tx: None,
         }
@@ -180,6 +187,12 @@ impl EventLog {
     /// has an effect.
     pub fn attach_metrics(&self, feed: crate::metrics::Feed) {
         let _ = self.shared.metrics.set(feed);
+    }
+
+    /// Call `tap` with every `events_dropped` event the writer makes. Only
+    /// the first call has an effect.
+    pub fn attach_tap(&self, tap: Tap) {
+        let _ = self.shared.tap.set(tap);
     }
 
     /// Record an event. Never blocks, never fails.
@@ -498,6 +511,9 @@ async fn report_dropped(
     }
     if let Some(feed) = shared.metrics.get() {
         feed.offer(&event);
+    }
+    if let Some(tap) = shared.tap.get() {
+        tap(&event);
     }
     write_event(sinks, remotes, shared, &event).await;
 }

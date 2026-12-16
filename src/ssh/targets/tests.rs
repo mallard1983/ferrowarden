@@ -2784,3 +2784,35 @@ fn redact_in_a_targets_json_is_read_with_its_two_lists_and_no_other_member() {
     assert!(serde_json::from_str::<ProfileSpec>(r#"{"redact":{"fields":["a"]}}"#).is_err());
     assert!(serde_json::from_str::<ProfileSpec>(r#"{"redact":["a"]}"#).is_err());
 }
+
+#[test]
+fn only_a_patch_that_empties_rules_and_write_paths_counts_as_taking_access_away() {
+    // Emptying the rules alone can enable a target a refused rule disabled,
+    // with its write paths.
+    let empty_rules = TargetPatch {
+        rules: Some(vec![]),
+        ..TargetPatch::default()
+    };
+    assert!(!empty_rules.only_empties_access());
+    let both = TargetPatch {
+        rules: Some(vec![]),
+        write_paths: Some(vec![]),
+        ..TargetPatch::default()
+    };
+    assert!(both.only_empties_access());
+    // A shorter list that is not empty may let a looser rule apply.
+    let one_rule = TargetPatch {
+        rules: Some(vec![rule_spec("uptime")]),
+        ..TargetPatch::default()
+    };
+    assert!(!one_rule.only_empties_access());
+    // Anything else changed with it may give access.
+    let and_host = TargetPatch {
+        rules: Some(vec![]),
+        write_paths: Some(vec![]),
+        host: Some("other.example".to_string()),
+        ..TargetPatch::default()
+    };
+    assert!(!and_host.only_empties_access());
+    assert!(!TargetPatch::default().only_empties_access());
+}

@@ -696,6 +696,7 @@ async fn overlapping_changes_are_settled_in_the_order_they_were_committed() {
             change_and_record(
                 &state,
                 SecurityEvent::new(Action::SshTargetChange),
+                crate::journal::Effect::Widens,
                 "t",
                 move |_| {
                     op_log.lock().unwrap().push("change 1");
@@ -720,6 +721,7 @@ async fn overlapping_changes_are_settled_in_the_order_they_were_committed() {
             change_and_record(
                 &state,
                 SecurityEvent::new(Action::SshTargetChange),
+                crate::journal::Effect::Widens,
                 "t",
                 move |_| {
                     op_log.lock().unwrap().push("change 2");
@@ -783,6 +785,7 @@ async fn a_target_being_changed_refuses_every_version_and_a_failed_change_restor
         let _ = change_and_record(
             &state,
             SecurityEvent::new(Action::SshTargetChange),
+            crate::journal::Effect::Widens,
             "t",
             |_| Ok(((), Durability::Confirmed)),
             |event, (), _| event,
@@ -818,6 +821,7 @@ async fn a_target_being_changed_refuses_every_version_and_a_failed_change_restor
     let failed = change_and_record(
         &state,
         SecurityEvent::new(Action::SshTargetChange),
+        crate::journal::Effect::Widens,
         "t",
         |_| Err::<((), Durability), _>(StoreError::Busy),
         |event, (), _| event,

@@ -34,6 +34,8 @@
 <dt>Unconfirmed saves</dt>
 <dd><span class="badge bad">Not confirmed on disk</span> The last save of {% for store in stores_unconfirmed %}<code>{{ store }}</code>{% if !loop.last %}, {% endif %}{% endfor %} was written, but its directory could not be synced. The change is in effect now, but after a power failure the previous version may come back (a revoked agent key, for one). Check the disk; after a restart, check that the change is still there. The next save that is confirmed clears this.</dd>
 {% endif %}
+<dt>Audit journal</dt>
+<dd>{% if !journal.on %}<span class="muted">Off: no directory is set (<code>audit.journal_dir</code>, or <code>keys_file</code>), so audit-critical changes are not recorded ahead of the event stream.</span>{% else if journal.failing %}<span class="badge bad">Cannot be written</span> {{ journal.failures }} write{% if journal.failures != 1 %}s{% endif %} failed. Changes that grant or widen access are refused until it can be written again (revoking and denying still work). Check the journal's disk.{% else %}<span class="badge ok">On</span> <span class="muted">{{ journal.bytes }} bytes{% if journal.failures > 0 %}, {{ journal.failures }} failed write{% if journal.failures != 1 %}s{% endif %} since the start{% endif %}</span>{% endif %}{% if journal.on && journal.over_limit %} <span class="badge bad">Over the size limit</span> The segments are past <code>audit.journal_warn_bytes</code>. Ferrowarden never deletes them: archive old ones.{% endif %}</dd>
 {% match ssh_targets_disabled %}
 {% when None %}
 <dt>Disabled SSH targets</dt>

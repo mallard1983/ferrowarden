@@ -26,6 +26,7 @@ use crate::approvals::{self, ApprovalNeed, ClearCause, Reasons};
 use crate::durability::Durability;
 use crate::error::{FerroError, FerroResult};
 use crate::events::{Action, Outcome, Reason, SecurityEvent};
+use crate::journal::{Effect, Op};
 use crate::keys::{hash_token, load, save, StoredKey};
 use crate::middleware::request_context::RequestContext;
 use crate::policy::{KeyPolicy, Patch};
@@ -250,7 +251,20 @@ pub async fn create_key(
     create: Vec<String>,
     rotate: Vec<String>,
 ) -> FerroResult<CreateKeyResponse> {
-    match create_key_inner(state, name, credentials, methods, approval, create, rotate).await {
+    let mut op = None;
+    match create_key_inner(
+        state,
+        caller,
+        &mut op,
+        name,
+        credentials,
+        methods,
+        approval,
+        create,
+        rotate,
+    )
+    .await
+    {
         Ok(created) => {
             // The token itself never leaves the response: only id + name.
             let event = caller
@@ -263,26 +277,31 @@ pub async fn create_key(
                 .detail("approval", created.approval.clone())
                 .detail("create", created.create.clone())
                 .detail("rotate", created.rotate.clone());
-            state.events.emit(match created.durability {
+            let event = match created.durability {
                 Some(label) => event.detail_str("durability", label),
                 None => event,
-            });
+            };
+            state.journal.finish(op, &event).await;
+            state.events.emit(event);
             Ok(created)
         }
         Err(e) => {
-            state.events.emit(
-                caller
-                    .event(Action::KeyCreate)
-                    .failed_with(&e)
-                    .status(e.status_code().as_u16()),
-            );
+            let event = caller
+                .event(Action::KeyCreate)
+                .failed_with(&e)
+                .status(e.status_code().as_u16());
+            state.journal.finish(op, &event).await;
+            state.events.emit(event);
             Err(e)
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)] // the caller, the op slot, the name and the five policy lists
 async fn create_key_inner(
     state: &Arc<AppState>,
+    caller: Caller<'_>,
+    op: &mut Option<Op>,
     name: &str,
     credentials: Vec<String>,
     methods: Vec<String>,
@@ -307,6 +326,19 @@ async fn create_key_inner(
     // Serialize key-file updates: without this, two concurrent creates (or a
     // create and a revoke) can each read the old file and drop the other's change.
     let _guard = state.keys_file_lock.lock().await;
+
+    // The intent, before anything changes: a key is access, so with no
+    // journal to say so it is not made.
+    let intent = caller
+        .event(Action::KeyCreate)
+        .detail("key_id", id.as_str())
+        .detail_str("key_name", &name)
+        .detail("credentials", policy.credentials.clone())
+        .detail("methods", policy.methods.clone())
+        .detail("approval", policy.approval.clone())
+        .detail("create", policy.create.clone())
+        .detail("rotate", policy.rotate.clone());
+    *op = Some(state.journal.intent(Effect::Widens, &intent).await?);
 
     // Persist first. If the write fails, the key is never activated, so the
     // caller is not left with an error response for a token that still works.
@@ -392,34 +424,40 @@ pub async fn revoke_key(
     caller: Caller<'_>,
     id: &str,
 ) -> FerroResult<(String, Durability)> {
-    match revoke_key_inner(state, id).await {
+    let mut op = None;
+    match revoke_key_inner(state, caller, &mut op, id).await {
         Ok((name, durability)) => {
-            state.events.emit(
-                durability.on_event(
-                    caller
-                        .event(Action::KeyRevoke)
-                        .status(200)
-                        .detail_str("key_id", id)
-                        .detail_str("key_name", &name),
-                ),
+            let event = durability.on_event(
+                caller
+                    .event(Action::KeyRevoke)
+                    .status(200)
+                    .detail_str("key_id", id)
+                    .detail_str("key_name", &name),
             );
+            state.journal.finish(op, &event).await;
+            state.events.emit(event);
             Ok((name, durability))
         }
         Err(e) => {
-            state.events.emit(
-                caller
-                    .event(Action::KeyRevoke)
-                    // AgentKeyNotFound maps to reason `key_not_found`.
-                    .failed_with(&e)
-                    .status(e.status_code().as_u16())
-                    .detail_str("key_id", id),
-            );
+            let event = caller
+                .event(Action::KeyRevoke)
+                // AgentKeyNotFound maps to reason `key_not_found`.
+                .failed_with(&e)
+                .status(e.status_code().as_u16())
+                .detail_str("key_id", id);
+            state.journal.finish(op, &event).await;
+            state.events.emit(event);
             Err(e)
         }
     }
 }
 
-async fn revoke_key_inner(state: &Arc<AppState>, id: &str) -> FerroResult<(String, Durability)> {
+async fn revoke_key_inner(
+    state: &Arc<AppState>,
+    caller: Caller<'_>,
+    op: &mut Option<Op>,
+    id: &str,
+) -> FerroResult<(String, Durability)> {
     let _guard = state.keys_file_lock.lock().await;
 
     let name = state
@@ -430,6 +468,14 @@ async fn revoke_key_inner(state: &Arc<AppState>, id: &str) -> FerroResult<(Strin
         .find(|k| k.id == id)
         .map(|k| k.name.clone())
         .ok_or(FerroError::AgentKeyNotFound)?;
+
+    // Revoking only takes access away: it is made even when the journal
+    // cannot be written.
+    let intent = caller
+        .event(Action::KeyRevoke)
+        .detail_str("key_id", id)
+        .detail_str("key_name", &name);
+    *op = Some(state.journal.intent(Effect::Reduces, &intent).await?);
 
     // Rewrite the key file without the revoked entry first, so a failed write
     // is reported before the in-memory state diverges from disk.
@@ -470,8 +516,11 @@ pub async fn patch_key(
     rotate: Patch<Vec<String>>,
     base: SaveBase<'_>,
 ) -> FerroResult<PolicyChange> {
+    let mut op = None;
     match patch_key_inner(
         state,
+        caller,
+        &mut op,
         id,
         credentials,
         methods,
@@ -483,35 +532,37 @@ pub async fn patch_key(
     .await
     {
         Ok(change) => {
-            state.events.emit(
-                change.durability.on_event(
-                    caller
-                        .event(Action::KeyPolicyChange)
-                        .status(200)
-                        .detail_str("key_id", id)
-                        .detail_str("key_name", &change.name)
-                        .detail("before", change.before.to_json())
-                        .detail("after", change.after.to_json()),
-                ),
+            let event = change.durability.on_event(
+                caller
+                    .event(Action::KeyPolicyChange)
+                    .status(200)
+                    .detail_str("key_id", id)
+                    .detail_str("key_name", &change.name)
+                    .detail("before", change.before.to_json())
+                    .detail("after", change.after.to_json()),
             );
+            state.journal.finish(op, &event).await;
+            state.events.emit(event);
             Ok(change)
         }
         Err(e) => {
-            state.events.emit(
-                caller
-                    .event(Action::KeyPolicyChange)
-                    .failed_with(&e)
-                    .status(e.status_code().as_u16())
-                    .detail_str("key_id", id),
-            );
+            let event = caller
+                .event(Action::KeyPolicyChange)
+                .failed_with(&e)
+                .status(e.status_code().as_u16())
+                .detail_str("key_id", id);
+            state.journal.finish(op, &event).await;
+            state.events.emit(event);
             Err(e)
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)] // the id, the five policy lists and the base
+#[allow(clippy::too_many_arguments)] // the caller, the op slot, the id, the five policy lists and the base
 async fn patch_key_inner(
     state: &Arc<AppState>,
+    caller: Caller<'_>,
+    op: &mut Option<Op>,
     id: &str,
     credentials: Patch<Vec<String>>,
     methods: Patch<Vec<String>>,
@@ -562,6 +613,22 @@ async fn patch_key_inner(
             return Err(FerroError::PolicyChanged);
         }
     }
+
+    // The intent, before anything changes. A change that gives the key more
+    // access in any of the five lists widens (refused with no journal); one
+    // that only narrows it is made whatever the journal does.
+    let effect = if before.is_widened_by(&after) {
+        Effect::Widens
+    } else {
+        Effect::Reduces
+    };
+    let intent = caller
+        .event(Action::KeyPolicyChange)
+        .detail_str("key_id", id)
+        .detail_str("key_name", &name)
+        .detail("before", before.to_json())
+        .detail("after", after.to_json());
+    *op = Some(state.journal.intent(effect, &intent).await?);
 
     // Persist first, so a failed write leaves memory and disk consistent. The
     // entry is saved with all five lists explicit.

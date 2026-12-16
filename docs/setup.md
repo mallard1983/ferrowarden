@@ -371,6 +371,8 @@ Environment variables mirror config file keys with the `FERROWARDEN_` prefix:
 | `approval.max_waiters_per_key` | `FERROWARDEN_APPROVAL__MAX_WAITERS_PER_KEY` | `8` — requests one agent key may have held at once, 1 to 100 |
 | `approval.time_zone` | `FERROWARDEN_APPROVAL__TIME_ZONE` | `UTC` — the IANA time zone (`America/Chicago`, `Europe/London`) in which [run windows](approvals.md#time-conditions) are read and an approver's "not before" is entered and shown; an unknown name stops Ferrowarden at startup |
 | `reminders.enabled` | `FERROWARDEN_REMINDERS__ENABLED` | `true` — run the daily [rotation reminder](managed-credentials.md#rotation-reminders) check; `false` leaves the listing and the gauges, with no check, no events and no digest |
+| `audit.journal_dir` | `FERROWARDEN_AUDIT__JOURNAL_DIR` | `audit` in the directory of `keys_file` (no journal when neither is set) — where the [audit journal](events.md#the-audit-journal) keeps its segments. A directory that cannot be written stops the start |
+| `audit.journal_warn_bytes` | `FERROWARDEN_AUDIT__JOURNAL_WARN_BYTES` | `1073741824` (1 GiB) — the size of all segments together past which the status shows `over_limit` and a warning is logged. Ferrowarden never deletes a segment. At least 1 |
 | `reminders.check_at` | `FERROWARDEN_REMINDERS__CHECK_AT` | `09:00` — the time of day of the check, **UTC**, `HH:MM`; anything else stops Ferrowarden at startup. The date of the last completed check is kept in `reminders_state.json` next to the agent key file |
 | `events.*` | `FERROWARDEN_EVENTS__*` | The security event sinks (stdout, file, syslog): see [events.md](events.md) |
 | `notify.*` | `FERROWARDEN_NOTIFY__*` | Notifications (Gotify, ntfy, webhook): see [notifications.md](notifications.md) |

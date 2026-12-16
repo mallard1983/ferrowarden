@@ -367,6 +367,20 @@ tls_key_file = "/run/certs/server.key"
 # check_at = "09:00"        # time of day, UTC, HH:MM
 
 
+# ── Audit journal ───────────────────────────────────────────────────────────
+#
+# A local, append-only, hash-chained record of the audit-critical changes,
+# written before each change is answered (docs/events.md, "The audit journal").
+# On when it has a directory: `journal_dir`, or `audit` in the directory of
+# `keys_file`. A journal that cannot be written refuses the changes that grant
+# or widen access (503 journal_unavailable). Segments are never deleted.
+# Environment: FERROWARDEN_AUDIT__<KEY>.
+#
+# [audit]
+# journal_dir = "/data/audit"       # default: "audit" beside keys_file; none without either
+# journal_warn_bytes = 1073741824   # warn (and show over_limit) past this size of all segments
+
+
 # ── Admin web UI ────────────────────────────────────────────────────────────
 #
 # Optional operator UI on its own port (separate from the API): sign in with the

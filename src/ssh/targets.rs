@@ -1096,6 +1096,25 @@ impl TargetPatch {
         *self == Self::default()
     }
 
+    /// Whether the patch can only take access away: it empties both the
+    /// rules and the write paths, and changes nothing else. The target that
+    /// results can run no command and write no file, whatever it was before
+    /// (a target disabled by a refused rule is enabled again by a patch that
+    /// drops the rule, so emptying the rules alone could give back its write
+    /// paths). A shorter list that is not empty is not counted either: rules
+    /// match in order and a write path's group comes from its longest entry,
+    /// so removing one entry can let a looser one apply.
+    pub fn only_empties_access(&self) -> bool {
+        let rest = TargetPatch {
+            rules: None,
+            write_paths: None,
+            ..self.clone()
+        };
+        rest.is_empty()
+            && self.rules.as_ref().is_some_and(Vec::is_empty)
+            && self.write_paths.as_ref().is_some_and(Vec::is_empty)
+    }
+
     fn apply(&self, mut spec: TargetSpec) -> TargetSpec {
         if let Some(host) = &self.host {
             spec.host = host.clone();

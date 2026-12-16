@@ -6,6 +6,7 @@ use crate::approvals::ApprovalStore;
 use crate::config::Config;
 use crate::error::{FerroError, FerroResult};
 use crate::events::{Action, EventLog, SecurityEvent};
+use crate::journal::Effect;
 use crate::keys::{hash_token, is_legacy_hash, legacy_hash_token};
 use crate::net::TargetPolicy;
 use crate::notify::NotifyHandle;
@@ -85,6 +86,11 @@ pub struct AppState {
     /// Security event stream (ring buffer + sinks) — the one emitter, also
     /// read by the admin audit endpoint.
     pub events: Arc<EventLog>,
+
+    /// The audit journal: the write-ahead record of the audit-critical
+    /// changes (`crate::journal`). Off until `main` opens it
+    /// ([`AppState::with_journal`]).
+    pub journal: Arc<crate::journal::Journal>,
 
     /// The push notifier: what is enabled, its counters and the test
     /// notification. Disabled until `main` starts it.
@@ -213,6 +219,7 @@ impl AppState {
         if let Ok(all) = ssh_targets.list() {
             approvals.register_targets(all.iter().map(|t| (t.name.as_str(), t.version())));
         }
+        let journal = Arc::new(crate::journal::Journal::off(events.clone()));
         Self {
             config,
             vault,
@@ -224,6 +231,7 @@ impl AppState {
             target_policy,
             forward_tls,
             events,
+            journal,
             notify,
             sync_stats: Arc::new(SyncStats::default()),
             sessions: Arc::new(SessionStore::default()),
@@ -243,6 +251,12 @@ impl AppState {
             reminders: Arc::new(crate::reminders::Runner::new(config_keys_file.as_deref())),
             requests: Arc::new(crate::middleware::run_to_end::InFlight::default()),
         }
+    }
+
+    /// Use `journal` as the audit journal (`main` opens it before the start).
+    pub fn with_journal(mut self, journal: Arc<crate::journal::Journal>) -> Self {
+        self.journal = journal;
+        self
     }
 
     /// Sign install tickets with `key` (`None`: write-file is unavailable).
@@ -325,6 +339,14 @@ impl AppState {
     /// silent. `cause` is a fixed code such as `vault_locked`. Locking also
     /// drops the backend's keys and the credential map.
     pub async fn set_locked(&self, cause: &'static str) {
+        let event = SecurityEvent::new(Action::VaultLock).detail("cause", cause);
+        // The intent, when this is a lock of an unlocked vault. Locking only
+        // takes access away: it is made whatever the journal does.
+        let op = if self.is_locked().await {
+            None
+        } else {
+            self.journal.intent(Effect::Reduces, &event).await.ok()
+        };
         self.vault.lock().await;
         self.credentials.write().await.clear();
         // A captured session is a credential too: it does not outlive the
@@ -339,9 +361,23 @@ impl AppState {
             *state = LockState::Locked;
             was_unlocked
         };
+        // The journal records what happened, whichever way two calls raced:
+        // the lock that was made (with its intent, or on its own when the
+        // check above saw the vault already locked) and, for an intent taken
+        // by a call that found the vault locked after all, that nothing
+        // changed.
+        match (op, was_unlocked) {
+            (Some(op), true) => self.journal.outcome(op, &event).await,
+            (None, true) => self.journal.record_reduced(&event).await,
+            (Some(op), false) => {
+                self.journal
+                    .outcome(op, &event.clone().detail("changed", false))
+                    .await;
+            }
+            (None, false) => {}
+        }
         if was_unlocked {
-            self.events
-                .emit(SecurityEvent::new(Action::VaultLock).detail("cause", cause));
+            self.events.emit(event);
         }
     }
 

@@ -1553,6 +1553,12 @@ paths:
                       items: 3
                     cards_enabled: false
                     stores_unconfirmed: []
+                    journal:
+                      on: true
+                      failing: false
+                      failures: 0
+                      bytes: 18432
+                      over_limit: false
                     ssh_targets_disabled: []
                 kvBackend:
                   summary: With the KV backend
@@ -1566,6 +1572,12 @@ paths:
                       usable: false
                     cards_enabled: false
                     stores_unconfirmed: []
+                    journal:
+                      on: true
+                      failing: false
+                      failures: 0
+                      bytes: 18432
+                      over_limit: false
                     ssh_targets_disabled: []
                     kv:
                       mount: secret
@@ -2467,6 +2479,7 @@ components:
             - ssh_target_disabled
             - key_changed
             - shutting_down
+            - journal_unavailable
             - ssh_targets_busy
             - ssh_command_forbidden
             - ssh_path_protected
@@ -4030,7 +4043,7 @@ components:
       description: "Present only when the change's save is not confirmed on disk, with the value `uncertain`. The change is in effect (in memory and in the file), but the sync of the file's directory failed, so after a power failure the previous version may come back (a revoked key returning, for one). Check the disk, and after a restart check that the change is still there. Absent when the save is confirmed, which is the normal case. The change's event has the same detail (`durability`), `GET /v1/admin/status` lists the store in `stores_unconfirmed`, and `ferrowarden_store_sync_failures_total` counts it."
     Status:
       type: object
-      required: [locked, vault_backend, credential_count, agent_key_count, managed_collection, cards_enabled, stores_unconfirmed, ssh_targets_disabled]
+      required: [locked, vault_backend, credential_count, agent_key_count, managed_collection, cards_enabled, stores_unconfirmed, journal, ssh_targets_disabled]
       description: Operational status.
       properties:
         managed_collection:
@@ -4106,6 +4119,28 @@ components:
           items:
             type: string
           description: "`null` when the SSH targets cannot be read at that moment, so whether any is disabled is not known (never read it as none). Otherwise the names of the SSH targets this version loaded disabled: a rule or a profile variable of theirs is one that a fixed list of this version refuses (a later build added an entry after the policy was saved). Every request to such a target is answered `409` `ssh_target_disabled`. Empty in the normal state. See `disabled` on the target."
+        journal:
+          type: object
+          required: [on, failing, failures, bytes, over_limit]
+          description: "The audit journal, a local write-ahead record of the audit-critical changes. Numbers and flags only. While `failing` is true, changes that grant or widen access are refused with `503` `journal_unavailable`; changes that only take access away still happen."
+          properties:
+            on:
+              type: boolean
+              description: "The journal has a directory (`audit.journal_dir`, or `audit` beside `keys_file`). `false`: nothing is journaled."
+            failing:
+              type: boolean
+              description: "The last write to the journal failed."
+            failures:
+              type: integer
+              minimum: 0
+              description: "Writes that failed since the start."
+            bytes:
+              type: integer
+              minimum: 0
+              description: "The size of all segments together."
+            over_limit:
+              type: boolean
+              description: "`bytes` is past `audit.journal_warn_bytes`. Ferrowarden never deletes a segment."
         stores_unconfirmed:
           type: array
           items:
@@ -4250,6 +4285,7 @@ components:
         - ssh_target_disabled
         - key_changed
         - shutting_down
+        - journal_unavailable
         - ssh_command_forbidden
         - ssh_path_protected
         - protected_container

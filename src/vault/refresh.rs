@@ -13,6 +13,7 @@ use std::time::Duration;
 use crate::config::UnlockMode;
 use crate::error::{FerroError, FerroResult};
 use crate::events::{Action, Outcome, Reason, SecurityEvent};
+use crate::journal::Effect;
 use crate::state::AppState;
 use crate::vault::model::{ExclusionReport, ManagedState};
 use crate::vault::{read_password_file, Vault};
@@ -286,13 +287,26 @@ fn emit_sync_failed(state: &AppState, stage: &'static str) {
 /// backend that signs in with its own credentials (KV) reports the method
 /// instead (`approle` or `token`), at startup and afterwards alike.
 pub async fn unlock_from_file(state: &AppState, mode: &'static str) -> FerroResult<()> {
-    let result = unlock_from_file_inner(state).await;
     let mode = state.vault.self_unlock_mode().unwrap_or(mode);
     let event = SecurityEvent::new(Action::VaultUnlock).detail("mode", mode);
-    state.events.emit(match &result {
+    // The intent, before the vault is opened: an unlocked vault is access, so
+    // with no journal to say so it stays locked.
+    let op = match state.journal.intent(Effect::Widens, &event).await {
+        Ok(op) => op,
+        Err(e) => {
+            state
+                .events
+                .emit(event.failed_with(&e).status(e.status_code().as_u16()));
+            return Err(e);
+        }
+    };
+    let result = unlock_from_file_inner(state).await;
+    let event = match &result {
         Ok(()) => event,
         Err(_) => event.outcome(Outcome::Failure).reason(Reason::UnlockFailed),
-    });
+    };
+    state.journal.outcome(op, &event).await;
+    state.events.emit(event);
     result
 }
 
