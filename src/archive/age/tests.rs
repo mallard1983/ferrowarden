@@ -168,7 +168,7 @@ pub(crate) fn decrypt(identity: &Identity, file: &[u8]) -> Result<(Vec<u8>, Vec<
         return Err(Failure::Payload);
     }
     let (nonce, chunks) = payload.split_at(PAYLOAD_NONCE_LEN);
-    let key = aead(hkdf32(nonce, &file_key, b"payload").as_ref()).unwrap();
+    let key = aead(hkdf32(Some(nonce), &file_key, b"payload").as_ref()).unwrap();
     let mut plaintext = Vec::new();
     let sealed: Vec<&[u8]> = chunks.chunks(CHUNK + 16).collect();
     if sealed.is_empty() {

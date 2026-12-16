@@ -560,15 +560,20 @@ impl Journal {
     /// record, and start a new one: everything written so far is then in
     /// complete segments, numbered below [`live_segment`](Self::live_segment).
     /// Waits at most [`WRITE_WAIT`].
+    /// A failure is alarmed like any other write.
     pub async fn rotate(&self) -> io::Result<()> {
         let Some(queue) = &self.queue else {
             return Ok(());
         };
         let (reply, answer) = oneshot::channel();
-        match queue.try_send(Job::Rotate { reply }) {
+        let result = match queue.try_send(Job::Rotate { reply }) {
             Ok(()) => self.wait_for(answer, WRITE_WAIT).await,
             Err(e) => Err(self.not_queued(&e)),
+        };
+        if let Err(e) = &result {
+            self.alarm(Action::AuditUploadFailed, e);
         }
+        result
     }
 
     /// The number of the segment being written. Read it before listing the
@@ -730,10 +735,13 @@ fn run_writer(writer: &Mutex<Writer>, health: &Health, jobs: &Receiver<Job>) {
             Ok(()) => {
                 health.failing.store(false, Ordering::Relaxed);
                 health.bytes.store(w.total_bytes, Ordering::Relaxed);
+                // Only after a write that succeeded: the segment being
+                // written then begins with a synced `open` record, so the
+                // ones numbered below it may be archived and removed.
+                health.live.store(w.first_seq, Ordering::Relaxed);
             }
             Err(_) => health.failing.store(true, Ordering::Relaxed),
         }
-        health.live.store(w.first_seq, Ordering::Relaxed);
         drop(w);
         if let Some(reply) = reply {
             let _ = reply.send(result);
@@ -1204,6 +1212,9 @@ fn scan(segments: &[(u64, PathBuf)]) -> io::Result<Scan> {
         // were archived and removed. The `open` record's own `prev` is then
         // where the local chain starts (the archive's copies carry the rest;
         // the review tool checks the whole chain).
+        // Segment 0 is the first ever written: it is anchored to GENESIS,
+        // whatever its record says.
+        None if segments[start].0 == 0 => Some(GENESIS),
         None => first_prev(&segments[start].1)?,
     };
     let mut expected_prev = before.unwrap_or(GENESIS);

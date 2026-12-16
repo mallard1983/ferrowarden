@@ -250,7 +250,7 @@ impl Client {
         }
         // S3's error body is XML with a <Code>; only the code is kept (the
         // message may echo request details).
-        let text = resp.text().await.unwrap_or_default();
+        let text = read_capped(resp, ERROR_BODY_LIMIT).await;
         let code = xml_code(&text).unwrap_or("no error code");
         Err(PutError(format!("the store answered {status} ({code})")))
     }
@@ -313,3 +313,23 @@ fn xml_code(body: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests;
+
+/// The most of an error answer's body that is read: S3's error XML is a few
+/// hundred bytes, and only its `<Code>` is kept.
+const ERROR_BODY_LIMIT: usize = 8 * 1024;
+
+/// The body of `resp` as text, reading at most `limit` bytes (the rest is
+/// dropped with the connection). A read that fails gives what was read.
+async fn read_capped(mut resp: reqwest::Response, limit: usize) -> String {
+    let mut body = Vec::new();
+    while body.len() < limit {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                let take = chunk.len().min(limit - body.len());
+                body.extend_from_slice(&chunk[..take]);
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&body).into_owned()
+}

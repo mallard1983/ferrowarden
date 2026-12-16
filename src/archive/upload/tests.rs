@@ -117,7 +117,8 @@ async fn a_round_uploads_what_is_complete_encrypted_and_deletes_it() {
     assert_eq!(got.len(), 1);
     let put = &got[0];
     assert_eq!(put.method, "PUT");
-    let day = Utc::now();
+    // Dated by the segment's first record, not by the upload.
+    let day = first_record_day(&before).unwrap();
     let want = format!(
         "/audit/ferrowarden/journal/{}/{:04}/{:02}/{:02}/segment-{:020}.jsonl.age",
         s.journal.id(),
@@ -305,4 +306,26 @@ fn a_prefix_always_ends_the_way_a_key_needs() {
     assert_eq!(prefix_with_slash("audit"), "audit/");
     assert_eq!(prefix_with_slash("a/b"), "a/b/");
     assert_eq!(prefix_with_slash(""), "");
+}
+
+#[tokio::test]
+async fn a_round_whose_rotation_fails_uploads_and_deletes_nothing() {
+    let s = setup().await;
+    let st = store(|_| 200).await;
+    let a = archive(&s, &st, true);
+    s.journal.record(&event(Action::KeyCreate)).await.unwrap();
+    // An earlier complete segment exists too.
+    s.journal.rotate().await.unwrap();
+    s.journal.record(&event(Action::KeyRevoke)).await.unwrap();
+    let before = segments(s.dir.path());
+    let live = s.journal.live_segment();
+    s.journal.fail_writes(true);
+    assert!(a.round().await.is_err());
+    assert!(st.got.lock().unwrap().is_empty());
+    assert_eq!(segments(s.dir.path()), before);
+    // The failed rotation did not move the frontier.
+    assert_eq!(s.journal.live_segment(), live);
+    s.journal.fail_writes(false);
+    a.round().await.unwrap();
+    assert_eq!(segments(s.dir.path()), [s.journal.live_segment()]);
 }

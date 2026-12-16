@@ -196,12 +196,14 @@ pub(crate) fn combine(ss_m: &[u8], ss_x: &[u8], ct_x: &[u8], pk_x: &[u8]) -> Zer
     Zeroizing::new(ctx.finish().as_ref().to_vec())
 }
 
-fn labeled_extract(salt: &[u8], label: &[u8], ikm: &[u8]) -> Zeroizing<Vec<u8>> {
+/// `salt` `None` is HKDF's absent salt, which RFC 5869 defines as the same
+/// as the empty salt the specifications write.
+fn labeled_extract(salt: Option<&[u8]>, label: &[u8], ikm: &[u8]) -> Zeroizing<Vec<u8>> {
     let mut labeled = b"HPKE-v1".to_vec();
     labeled.extend_from_slice(SUITE_ID);
     labeled.extend_from_slice(label);
     labeled.extend_from_slice(ikm);
-    let (prk, _) = Hkdf::<Sha256>::extract(Some(salt), &labeled);
+    let (prk, _) = Hkdf::<Sha256>::extract(salt, &labeled);
     Zeroizing::new(prk.to_vec())
 }
 
@@ -223,12 +225,12 @@ fn labeled_expand(prk: &[u8], label: &[u8], info: &[u8], out: &mut [u8]) {
 /// HPKE's key schedule in the base mode (no PSK): the AEAD key and its base
 /// nonce, for `info`.
 pub(crate) fn key_schedule(shared_secret: &[u8]) -> (Zeroizing<[u8; 32]>, [u8; 12]) {
-    let psk_id_hash = labeled_extract(b"", b"psk_id_hash", b"");
-    let info_hash = labeled_extract(b"", b"info_hash", INFO);
+    let psk_id_hash = labeled_extract(None, b"psk_id_hash", b"");
+    let info_hash = labeled_extract(None, b"info_hash", INFO);
     let mut context = vec![0u8]; // mode_base
     context.extend_from_slice(&psk_id_hash);
     context.extend_from_slice(&info_hash);
-    let secret = labeled_extract(shared_secret, b"secret", b"");
+    let secret = labeled_extract(Some(shared_secret), b"secret", b"");
     let mut key = Zeroizing::new([0u8; 32]);
     labeled_expand(&secret, b"key", &context, key.as_mut());
     let mut nonce = [0u8; 12];
@@ -243,9 +245,10 @@ pub(crate) fn aead(key: &[u8]) -> Result<LessSafeKey, Error> {
 }
 
 /// HKDF-SHA-256 with a 32-byte output, as age uses it.
-pub(crate) fn hkdf32(salt: &[u8], ikm: &[u8], info: &[u8]) -> Zeroizing<[u8; 32]> {
+/// HKDF-SHA256 to 32 bytes; `salt` `None` is the empty salt (RFC 5869).
+pub(crate) fn hkdf32(salt: Option<&[u8]>, ikm: &[u8], info: &[u8]) -> Zeroizing<[u8; 32]> {
     let mut out = Zeroizing::new([0u8; 32]);
-    Hkdf::<Sha256>::new(Some(salt), ikm)
+    Hkdf::<Sha256>::new(salt, ikm)
         .expand(info, out.as_mut())
         .expect("32 bytes is within HKDF's limit");
     out
@@ -253,7 +256,7 @@ pub(crate) fn hkdf32(salt: &[u8], ikm: &[u8], info: &[u8]) -> Zeroizing<[u8; 32]
 
 /// The header MAC over `header` (which ends with `---`).
 pub(crate) fn header_mac(file_key: &[u8], header: &[u8]) -> [u8; 32] {
-    let key = hkdf32(b"", file_key, b"header");
+    let key = hkdf32(None, file_key, b"header");
     let mut mac =
         <Hmac<Sha256> as KeyInit>::new_from_slice(key.as_ref()).expect("HMAC takes any key length");
     mac.update(header);
@@ -306,11 +309,12 @@ pub fn encrypt(recipients: &[Recipient], plaintext: &[u8]) -> Result<Vec<u8>, Er
     out.extend_from_slice(STANDARD_NO_PAD.encode(mac).as_bytes());
     out.push(b'\n');
 
-    let mut nonce = [0u8; PAYLOAD_NONCE_LEN];
-    aws_lc_rs::rand::fill(&mut nonce)
-        .map_err(|_| Error("no random numbers for the payload nonce".to_string()))?;
+    let nonce: [u8; PAYLOAD_NONCE_LEN] =
+        aws_lc_rs::rand::generate(&aws_lc_rs::rand::SystemRandom::new())
+            .map_err(|_| Error("no random numbers for the payload nonce".to_string()))?
+            .expose();
     out.extend_from_slice(&nonce);
-    let key = aead(hkdf32(&nonce, file_key.as_ref(), b"payload").as_ref())?;
+    let key = aead(hkdf32(Some(&nonce), file_key.as_ref(), b"payload").as_ref())?;
     // An empty payload is one empty final chunk.
     let chunks: Vec<&[u8]> = if plaintext.is_empty() {
         vec![&[]]

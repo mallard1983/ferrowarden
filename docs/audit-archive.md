@@ -195,7 +195,7 @@ age -d -i key.txt segment-00000000000000000001.jsonl.age > segment-0000000000000
 
 The result is the JSON-lines segment described in [events.md](events.md#the-audit-journal): one record per line (`v`, `seq`, `ts`, `prev`, `kind`, `op`, `event`, `note`). Each record's `prev` is the SHA-384 of the line before it, across segments, so a missing or changed segment breaks the chain. Verifying the chain across the objects (and finding a gap) is the job of the review tool, a later part of the same work, **which is not released yet**: until then it is by hand.
 
-After segments have been archived, the **local** chain no longer starts at the first record ever written. It starts at the `prev` of the oldest remaining segment's `open` record, and the start checks the segments that are still on the disk from there. The complete chain is the archive plus what is local.
+After segments have been archived, the **local** chain no longer starts at the first record ever written. The start does not check every segment still on the disk: it checks from the newest segment that begins with an `open` record (the last start), linked to the last line of the segment before it, or, when no segment is left before it, to that `open` record's own `prev` (segment 0 is always linked to the fixed start of the chain). A change in an older local segment, for example one of several left by an upload outage, is not found at the start. Checking the complete chain, the archive plus what is local, is the review tool's job.
 
 ## When it fails
 

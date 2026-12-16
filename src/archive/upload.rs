@@ -239,9 +239,13 @@ impl Archive {
     /// segments in order, stopping at the first that fails.
     pub async fn round(&self) -> Result<(), ()> {
         if let Err(e) = self.journal.rotate().await {
-            // Not an upload failure: what is complete is still uploaded, and
-            // the journal raises its own alarm.
-            tracing::warn!(error = %e, "the audit journal's segment could not be ended for the archive");
+            // The journal raised its own alarm. Nothing is uploaded or
+            // deleted until a rotation succeeds: the segment being written
+            // must hold a synced `open` record before the ones before it may
+            // leave the disk, or the next start would have nothing to anchor
+            // the local chain to.
+            tracing::warn!(error = %e, "the audit journal's segment could not be ended for the archive: nothing is uploaded this round");
+            return Err(());
         }
         let Some(dir) = self.journal.dir().map(Path::to_path_buf) else {
             return Ok(());
@@ -268,6 +272,13 @@ impl Archive {
                             "the archive already holds this journal segment (an earlier upload whose answer was lost): it is not uploaded again"
                         );
                     }
+                    // The store holds it: count it now, whatever happens to
+                    // the local file.
+                    self.uploaded.fetch_add(1, Ordering::Relaxed);
+                    *self
+                        .last_upload
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = Some(Utc::now());
                     if let Err(e) = remove_segment(&dir, &path) {
                         // Uploaded: the next round finds it again, and the
                         // store answers that it has it.
@@ -278,12 +289,7 @@ impl Archive {
                         return Err(());
                     }
                     self.journal.remeasure();
-                    self.uploaded.fetch_add(1, Ordering::Relaxed);
                     self.pending.fetch_sub(1, Ordering::Relaxed);
-                    *self
-                        .last_upload
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner) = Some(Utc::now());
                 }
                 Err(e) => {
                     self.fail(&format!("segment {seq}: {e}"));

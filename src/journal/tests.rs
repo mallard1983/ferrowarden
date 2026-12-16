@@ -590,3 +590,22 @@ async fn a_changed_first_record_after_archiving_is_still_caught() {
     let (_, recovery) = open(dir.path(), &log);
     assert!(recovery.broken_at.is_some());
 }
+
+#[tokio::test]
+async fn the_first_segment_is_anchored_to_the_start_of_the_chain_whatever_it_says() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = events();
+    {
+        let (journal, _) = open(dir.path(), &log);
+        journal.record(&event(Action::KeyCreate)).await.unwrap();
+    }
+    // Only segment 0 is there; its open record's prev is changed.
+    let paths = segment_paths(dir.path());
+    assert_eq!(paths.len(), 1);
+    let data = std::fs::read_to_string(&paths[0]).unwrap();
+    let zeros = "0".repeat(96);
+    assert!(data.contains(&zeros));
+    std::fs::write(&paths[0], data.replacen(&zeros, &"1".repeat(96), 1)).unwrap();
+    let (_, recovery) = open(dir.path(), &log);
+    assert!(recovery.broken_at.is_some());
+}
