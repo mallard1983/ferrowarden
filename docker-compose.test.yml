@@ -29,6 +29,13 @@
 #     Ferrowarden (or ferrowarden-kv) through it. It has no Docker socket, no
 #     published port, and a network of its own (ssh-internal), not the vault's.
 #
+#   - the audit archive (#35, docs/audit-archive.md): seaweedfs (an S3
+#     gateway with Object Lock, HTTPS from the internal CA), archive-setup (a
+#     one-shot that creates the locked bucket) and archive-keygen / age-tools /
+#     archive-aws (the age tools and the AWS CLI that the end-to-end test
+#     reads the archive back with). The first Ferrowarden archives its audit
+#     journal there; the others do not.
+#
 # A project of its own: `name: ferrowarden-test` below keeps this stack's
 # containers, volumes and networks apart from the production stack
 # (docker-compose.yml), even though both files sit in the same directory. Its
@@ -108,9 +115,10 @@ services:
       VW_HOSTNAME: "vaultwarden"
       SERVER_TLS_DIR: /server-tls
       # The mock API serves the card tests over TLS with the same certificate
-      # (a card is only sent over https), and kv-server serves the KV stack's
-      # API with it. Test stack only.
-      VW_EXTRA_SANS: "mock-api,kv-server"
+      # (a card is only sent over https), kv-server serves the KV stack's
+      # API with it and seaweedfs serves the audit archive's S3 API with it.
+      # Test stack only.
+      VW_EXTRA_SANS: "mock-api,kv-server,seaweedfs"
       # No PKI_PERMITTED_DOMAINS: the CA is limited to the names above (name
       # constraints, docs/tls.md), and the test stack never adds one.
     restart: "no"
@@ -236,6 +244,12 @@ services:
       - metrics_token
       # The key that signs install tickets (write-file, #18).
       - ssh_install_key
+      # The audit archive's writer (docs/audit-archive.md): the access key
+      # pair that may only add objects, and the age recipients (public keys)
+      # the segments are encrypted to. The age identity is never here.
+      - archive_s3_access_key_id
+      - archive_s3_secret_access_key
+      - archive_age_recipients
     volumes:
       - ferrowarden-keys:/data
       # Public CA certificate only; the CA private key stays in internal-pki,
@@ -243,6 +257,23 @@ services:
       - internal-ca-public:/ca-public:ro
     environment:
       FERROWARDEN_VAULT__URL: "https://vaultwarden"
+      # The audit archive (docs/audit-archive.md): complete journal segments,
+      # encrypted to the recipients file, uploaded to seaweedfs under Object
+      # Lock (COMPLIANCE, one day: the retention only says until when an object
+      # cannot be deleted, nothing expires or deletes it afterwards; the test
+      # stack's `down -v` removes the volume). The journal is on because
+      # keys_file is set. A short interval so that the end-to-end test
+      # (tests/integration.rs) sees an upload within a minute.
+      FERROWARDEN_AUDIT__S3__ENDPOINT: "https://seaweedfs:9000"
+      FERROWARDEN_AUDIT__S3__BUCKET: "ferrowarden-audit"
+      FERROWARDEN_AUDIT__S3__PATH_STYLE: "true"
+      FERROWARDEN_AUDIT__S3__CA_FILE: "/ca-public/ca.crt"
+      FERROWARDEN_AUDIT__S3__RECIPIENTS_FILE: "/run/secrets/archive_age_recipients"
+      FERROWARDEN_AUDIT__S3__UPLOAD_INTERVAL_SECS: "10"
+      FERROWARDEN_AUDIT__S3__OBJECT_LOCK: "true"
+      FERROWARDEN_AUDIT__S3__RETENTION_DAYS: "1"
+      FERROWARDEN_AUDIT_S3_ACCESS_KEY_ID_FILE: "/run/secrets/archive_s3_access_key_id"
+      FERROWARDEN_AUDIT_S3_SECRET_ACCESS_KEY_FILE: "/run/secrets/archive_s3_secret_access_key"
       FERROWARDEN_VAULT__CA_FILE: "/ca-public/ca.crt"
       # The collection agents may create credentials in (docs/managed-credentials.md):
       # seeded by docker/bw-seed.js, with the account as the organisation's owner.
@@ -335,6 +366,9 @@ services:
         condition: service_healthy
       notify-sink:
         condition: service_started
+      # The bucket exists (with Object Lock) before the first upload.
+      archive-setup:
+        condition: service_completed_successfully
     healthcheck:
       test: ["CMD", "/app/ferrowarden", "healthcheck"]
       interval: 5s
@@ -865,6 +899,148 @@ services:
       retries: 10
       start_period: 5s
 
+  # ── The audit archive's store (#35, docs/audit-archive.md) ───────────────────
+  # SeaweedFS, `weed server` with its S3 gateway: S3 with Object Lock, which
+  # Ferrowarden's archive needs, under an Apache-2.0 licence. HTTPS only, with
+  # the internal certificate (its SANs include seaweedfs). The gateway checks
+  # every request against the identities of secrets-test/archive_s3.json
+  # (scripts/dev-setup.* writes it): `admin` (creates the bucket), `writer`
+  # (Ferrowarden: may only write) and `reader` (the test: read and list). Test
+  # stack only: one process, one volume, no replication.
+  seaweedfs:
+    image: chrislusf/seaweedfs:4.58@sha256:f26673b1a6c7545d8b68f70513ebe07b71d2c5d1173357039e5b679bcb5ea168
+    labels:
+      ferrowarden.protected: "true"
+    restart: unless-stopped
+    entrypoint: ["weed"]
+    command:
+      - server
+      - -dir=/data
+      - -ip=seaweedfs
+      - -master.telemetry=false
+      - -s3
+      - -s3.port=0
+      - -s3.port.https=9000
+      - -s3.cert.file=/pki/vaultwarden.crt
+      - -s3.key.file=/pki/vaultwarden.key
+      - -s3.config=/etc/seaweedfs/s3.json
+    # Root, because the certificate's key (in internal-pki) is root's, like
+    # mock-api and kv-server; DAC_OVERRIDE, because the data directory belongs
+    # to the image's own user and every other capability is dropped.
+    user: "0"
+    cap_drop:
+      - ALL
+    cap_add:
+      - DAC_OVERRIDE
+    security_opt:
+      - "no-new-privileges:true"
+    volumes:
+      - seaweedfs-data:/data
+      - internal-pki:/pki:ro
+      - ./secrets-test/archive_s3.json:/etc/seaweedfs/s3.json:ro
+    depends_on:
+      internal-certs:
+        condition: service_completed_successfully
+    # Up when the S3 port answers over verified TLS (an unauthenticated
+    # request gets an HTTP error, which is an answer).
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s -o /dev/null --cacert /pki/ca.crt https://seaweedfs:9000/"]
+      interval: 3s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+    networks:
+      - vault-internal
+
+  # Creates the archive's bucket with Object Lock enabled (it can only be
+  # enabled when the bucket is made), as `admin`. Idempotent: a bucket that
+  # exists is left alone. The AWS CLI image is pinned like the others.
+  archive-setup:
+    image: amazon/aws-cli:2.44.1@sha256:376715c9991e3370ee6580edaf4eaf488a4d9a04274b35bd9db76771f9e0d959
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    entrypoint: ["/bin/sh", "/archive/aws.sh", "admin", "setup"]
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    volumes:
+      - ./docker/archive-aws.sh:/archive/aws.sh:ro
+      - ./secrets-test:/secrets:ro
+      - internal-ca-public:/ca-public:ro
+    environment:
+      HOME: /tmp
+    networks:
+      - vault-internal
+    depends_on:
+      seaweedfs:
+        condition: service_healthy
+    restart: "no"
+
+  # The AWS CLI as `reader`, `writer` or `admin` (the first argument), for the
+  # end-to-end test of the archive (`docker compose run --rm -T archive-aws
+  # reader s3api ...`). It speaks only to seaweedfs, over TLS verified with
+  # the internal CA.
+  archive-aws:
+    profiles: ["setup"]
+    image: amazon/aws-cli:2.44.1@sha256:376715c9991e3370ee6580edaf4eaf488a4d9a04274b35bd9db76771f9e0d959
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    entrypoint: ["/bin/sh", "/archive/aws.sh"]
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    volumes:
+      - ./docker/archive-aws.sh:/archive/aws.sh:ro
+      - ./secrets-test:/secrets:ro
+      - internal-ca-public:/ca-public:ro
+    environment:
+      HOME: /tmp
+    networks:
+      - vault-internal
+    restart: "no"
+
+  # Makes the age identity of the archive (a post-quantum one,
+  # `age-keygen -pq`) and its recipients file in secrets-test/, once. The
+  # identity is what decrypts the archive: Ferrowarden never has it, only the
+  # recipients file. Run by scripts/dev-setup.*; once made, the pair is kept.
+  archive-keygen:
+    profiles: ["setup"]
+    build:
+      context: ./docker
+      dockerfile: age-tools.Dockerfile
+    image: ferrowarden-age-tools:test
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    entrypoint: ["/usr/local/bin/age-keygen"]
+    network_mode: none
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    volumes:
+      - ./secrets-test:/secrets
+    restart: "no"
+
+  # Stock `age` (v1.4.0, built from source) with the archive's identity
+  # mounted read-only: the end-to-end test decrypts an archived object with it
+  # (`docker compose run --rm -T age-tools -d -i /secrets/archive_age_identity`).
+  age-tools:
+    profiles: ["setup"]
+    build:
+      context: ./docker
+      dockerfile: age-tools.Dockerfile
+    image: ferrowarden-age-tools:test
+    entrypoint: ["/usr/local/bin/age"]
+    network_mode: none
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    volumes:
+      - ./secrets-test/archive_age_identity:/secrets/archive_age_identity:ro
+    restart: "no"
+
   # ── Notification sink ───────────────────────────────────────────────────────
   # The notifier posts here (FERROWARDEN_NOTIFY__WEBHOOK_URL). A container of
   # its own, with an address of its own: Ferrowarden keeps agents away from the
@@ -1057,6 +1233,10 @@ volumes:
       ferrowarden.protected: "true"
   # kv-seed-prep's output (the seed as plain files), read by kv-setup.
   kv-seed:
+  # The archive store's data (seaweedfs).
+  seaweedfs-data:
+    labels:
+      ferrowarden.protected: "true"
 
 secrets:
   bw_client_id:
@@ -1102,3 +1282,14 @@ secrets:
     file: ./secrets-test/kv_secret_id
   kv_root_token:
     file: ./secrets-test/kv_root_token
+  # The audit archive (docs/audit-archive.md): the writer's S3 access key pair
+  # (Ferrowarden holds it, so the secret gate looks for it) and the age
+  # recipients the segments are encrypted to. Test values generated by
+  # scripts/dev-setup.*. The age identity and the reader's keys are not secrets
+  # of any Ferrowarden service.
+  archive_s3_access_key_id:
+    file: ./secrets-test/archive_s3_access_key_id
+  archive_s3_secret_access_key:
+    file: ./secrets-test/archive_s3_secret_access_key
+  archive_age_recipients:
+    file: ./secrets-test/archive_age_recipients

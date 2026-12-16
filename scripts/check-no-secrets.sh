@@ -24,6 +24,10 @@
 #   - the private keys of the SSH target (secrets-test/test_ssh_read_key and
 #     test_ssh_write_key, both stacks), line by line: Ferrowarden reads
 #     them for a run, so no part of one may reach a log, an event or a metric
+#   - the audit archive's writer secret key (secrets-test/archive_s3_secret_access_key,
+#     which Ferrowarden holds) and the age identity of the archive
+#     (secrets-test/archive_age_identity, which Ferrowarden must never have):
+#     native stack only
 #   - the TOTP secret of every test approver (the otpauth:// links that
 #     scripts/dev-setup.* write to secrets-test/*approvers, named by the
 #     FERROWARDEN_TEST_*APPROVERS_FILE variables of .env.test): Ferrowarden holds
@@ -356,6 +360,24 @@ for f in test_ssh_read_key test_ssh_write_key; do
         printf '%s\t%s\n' "$f" "$line" >> "$secrets"
     done < "secrets-test/$f"
 done
+
+# The audit archive (docs/audit-archive.md; native stack: the KV stack has no
+# archive). Ferrowarden holds the writer's S3 secret key (a docker secret), so
+# it must never reach a log, an event or a metric. It never holds the age
+# identity at all (only the recipients, which are public): the identity's secret
+# line must not appear anywhere Ferrowarden writes. Required: the gate must not
+# pass because a file is missing.
+if [ "$BACKEND" = "native" ]; then
+    for f in archive_s3_secret_access_key archive_age_identity; do
+        [ -s "secrets-test/$f" ] || fail "secrets-test/$f not found (run scripts/dev-setup.sh first)"
+    done
+    printf 'archive_s3_secret_access_key\t%s\n' "$(tr -d '\r\n' < secrets-test/archive_s3_secret_access_key)" >> "$secrets"
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="$(printf '%s' "$line" | tr -d '\r')"
+        case "$line" in AGE-SECRET-KEY-*) printf 'archive_age_identity\t%s\n' "$line" >> "$secrets" ;; esac
+    done < secrets-test/archive_age_identity
+    grep -q '^archive_age_identity	' "$secrets" || fail "secrets-test/archive_age_identity holds no age secret key"
+fi
 
 # The test approvers' TOTP secrets. The files are the ones scripts/dev-setup.*
 # wrote (one otpauth:// link per line, the secret after `secret=`), named in

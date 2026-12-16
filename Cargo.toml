@@ -203,6 +203,10 @@ libc = "0.2"
 # in-memory stream (client side is not compiled into the release binary).
 rmcp = { version = "3.11", default-features = false, features = ["server", "client", "transport-io"] }
 tempfile = "3"
+# The age encryption's tests decrypt with a test-only identity: ML-KEM-768
+# from its seed and SHAKE256 (both already built for russh's key exchange).
+ml-kem = "0.3.4"
+shake = "0.1"
 # Paused time in tests: the audit journal's bounded waits end at once
 # instead of after their real seconds.
 tokio = { version = "1", features = ["test-util"] }

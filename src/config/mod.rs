@@ -330,6 +330,9 @@ pub struct CryptoConfig {
     /// The syslog-over-TLS event sink.
     #[serde(default)]
     pub syslog: Option<crate::tls::Profile>,
+    /// The audit archive's S3-compatible store (docs/audit-archive.md).
+    #[serde(default)]
+    pub archive: Option<crate::tls::Profile>,
     /// The SSH client's connections to targets (src/ssh, docs/design/ssh-v0.5.0.md).
     #[serde(default)]
     pub ssh: Option<crate::tls::Profile>,
@@ -350,6 +353,9 @@ impl CryptoConfig {
     }
     pub fn syslog(&self) -> crate::tls::Profile {
         self.syslog.unwrap_or(self.profile)
+    }
+    pub fn archive(&self) -> crate::tls::Profile {
+        self.archive.unwrap_or(self.profile)
     }
     pub fn ssh(&self) -> crate::tls::Profile {
         self.ssh.unwrap_or(self.profile)
@@ -412,8 +418,13 @@ pub struct AuditConfig {
     pub journal_dir: Option<std::path::PathBuf>,
     /// The size of all segments together past which the status shows
     /// `over_limit` and a warning is logged, in bytes. At least 1. Default 1
-    /// GiB. Segments are never deleted by Ferrowarden.
+    /// GiB. Ferrowarden deletes a segment only once the archive (`s3`) has
+    /// stored it.
     pub journal_warn_bytes: u64,
+    /// The archive: complete segments, encrypted to age recipients and
+    /// uploaded to S3-compatible storage (docs/audit-archive.md). Off unless
+    /// `endpoint` is set. `[audit.s3]`, `FERROWARDEN_AUDIT__S3__*`.
+    pub s3: ArchiveConfig,
 }
 
 impl Default for AuditConfig {
@@ -421,7 +432,193 @@ impl Default for AuditConfig {
         Self {
             journal_dir: None,
             journal_warn_bytes: 1 << 30,
+            s3: ArchiveConfig::default(),
         }
+    }
+}
+
+/// Settings of the audit archive (docs/audit-archive.md).
+#[derive(Debug, Deserialize, Clone, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ArchiveConfig {
+    /// The store's address, `https://host[:port]` (no path). Empty: the
+    /// archive is off. Plain `http` is refused: TLS with a verified
+    /// certificate is required.
+    pub endpoint: String,
+    /// The region the requests are signed for. Default `us-east-1` (what
+    /// MinIO and most other stores accept).
+    pub region: String,
+    /// The bucket. Required with `endpoint`.
+    pub bucket: String,
+    /// The start of every object key. Default `ferrowarden/`.
+    pub prefix: String,
+    /// `https://host/bucket/key` (true, the default: every store takes it)
+    /// or `https://bucket.host/key`.
+    pub path_style: bool,
+    /// A PEM file of extra CA certificates for the store (a private CA).
+    /// The public roots are trusted as well.
+    pub ca_file: String,
+    /// A file of age recipients, one `age1pq1…` per line (`#` comments and
+    /// blank lines allowed): what `age-keygen -pq -y` prints. Required with
+    /// `endpoint`. Only post-quantum recipients are taken.
+    pub recipients_file: Option<PathBuf>,
+    /// Upload every this many seconds: the segment being written is ended
+    /// and everything complete is uploaded. 10 to 86400. Default 300.
+    pub upload_interval_secs: u64,
+    /// Upload under Object Lock in compliance mode until `retention_days`
+    /// from the upload. Default true. False is for stores without Object
+    /// Lock: the `startup` event and the status say the archive is not
+    /// locked.
+    pub object_lock: bool,
+    /// Days each object is locked for. 1 to 36500. Default 90.
+    pub retention_days: u32,
+    /// The writer's credentials, from the environment only.
+    #[serde(skip)]
+    pub credentials: Option<crate::archive::s3::Credentials>,
+}
+
+impl PartialEq for crate::archive::s3::Credentials {
+    fn eq(&self, other: &Self) -> bool {
+        self.access_key_id == other.access_key_id
+            && self.secret_access_key == other.secret_access_key
+    }
+}
+
+impl Default for ArchiveConfig {
+    fn default() -> Self {
+        Self {
+            endpoint: String::new(),
+            region: "us-east-1".to_string(),
+            bucket: String::new(),
+            prefix: "ferrowarden/".to_string(),
+            path_style: true,
+            ca_file: String::new(),
+            recipients_file: None,
+            upload_interval_secs: 300,
+            object_lock: true,
+            retention_days: 90,
+            credentials: None,
+        }
+    }
+}
+
+impl ArchiveConfig {
+    pub fn enabled(&self) -> bool {
+        !self.endpoint.trim().is_empty()
+    }
+
+    /// The endpoint as a URL: `https`, a host, no path, query or user.
+    pub fn endpoint_url(&self) -> FerroResult<reqwest::Url> {
+        let bad = |why: &str| FerroError::Config(format!("audit.s3.endpoint {why}"));
+        let url = reqwest::Url::parse(self.endpoint.trim()).map_err(|_| bad("is not a URL"))?;
+        if url.scheme() != "https" {
+            return Err(bad(
+                "must be https: the archive needs TLS with a verified certificate",
+            ));
+        }
+        if url.host_str().is_none_or(str::is_empty) {
+            return Err(bad("has no host"));
+        }
+        if !matches!(url.path(), "" | "/") || url.query().is_some() || url.fragment().is_some() {
+            return Err(bad(
+                "must be only https://host[:port], without a path or query",
+            ));
+        }
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(bad(
+                "must not hold credentials: they come from FERROWARDEN_AUDIT_S3_*",
+            ));
+        }
+        Ok(url)
+    }
+
+    /// Load the writer's credentials (only when the archive is on: a stale
+    /// variable must not stop a start that does not use it).
+    pub fn load_credentials(
+        &mut self,
+        get: impl Fn(&str) -> Option<String> + Copy,
+        read: impl Fn(&std::path::Path) -> std::io::Result<Vec<u8>> + Copy,
+    ) -> FerroResult<()> {
+        use crate::archive::s3::{ENV_ACCESS_KEY_ID, ENV_SECRET_ACCESS_KEY};
+        if !self.enabled() {
+            return Ok(());
+        }
+        let one = |name: &'static str| -> FerroResult<Zeroizing<String>> {
+            let value = secrets::load_secret(name, Both::Error, get, read)?.ok_or_else(|| {
+                FerroError::Config(format!(
+                    "the audit archive is on (audit.s3.endpoint): set {name} (or {name}_FILE)"
+                ))
+            })?;
+            let value = Zeroizing::new(value.trim().to_string());
+            if value.is_empty() || !value.bytes().all(|b| b.is_ascii_graphic()) {
+                return Err(FerroError::Config(format!(
+                    "{name} (or {name}_FILE) must be printable ASCII without spaces"
+                )));
+            }
+            Ok(value)
+        };
+        let id = one(ENV_ACCESS_KEY_ID)?;
+        let secret = one(ENV_SECRET_ACCESS_KEY)?;
+        self.credentials = Some(crate::archive::s3::Credentials {
+            access_key_id: id.to_string(),
+            secret_access_key: secret,
+        });
+        Ok(())
+    }
+
+    fn validate(&self, journal_on: bool) -> FerroResult<()> {
+        if !self.enabled() {
+            return Ok(());
+        }
+        let bad = |m: &str| Err(FerroError::Config(format!("audit.s3.{m}")));
+        if !journal_on {
+            return Err(FerroError::Config(
+                "audit.s3.endpoint is set but there is no audit journal to archive: set audit.journal_dir or keys_file".to_string(),
+            ));
+        }
+        self.endpoint_url()?;
+        if self.region.trim().is_empty()
+            || !self
+                .region
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return bad("region must be letters, digits and dashes");
+        }
+        // S3's bucket naming rules, the part that matters for a URL.
+        let b = self.bucket.as_str();
+        if !(3..=63).contains(&b.len())
+            || !b
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'.')
+            || !b.as_bytes()[0].is_ascii_alphanumeric()
+            || !b.as_bytes()[b.len() - 1].is_ascii_alphanumeric()
+        {
+            return bad("bucket must be 3 to 63 lowercase letters, digits, dots and dashes");
+        }
+        let p = self.prefix.as_str();
+        if p.len() > 256
+            || p.starts_with('/')
+            || p.contains("//")
+            || p.split('/').any(|s| s == "." || s == "..")
+            || !p
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b'/'))
+        {
+            return bad("prefix must be letters, digits, `-`, `_`, `.` and `/`, at most 256, not starting with `/`");
+        }
+        if self.recipients_file.is_none() {
+            return bad(
+                "recipients_file must be set: the age recipients the segments are encrypted to",
+            );
+        }
+        if !(10..=86_400).contains(&self.upload_interval_secs) {
+            return bad("upload_interval_secs must be 10 to 86400");
+        }
+        if !(1..=36_500).contains(&self.retention_days) {
+            return bad("retention_days must be 1 to 36500");
+        }
+        Ok(())
     }
 }
 
@@ -441,13 +638,13 @@ impl AuditConfig {
         )
     }
 
-    fn validate(&self) -> FerroResult<()> {
+    fn validate(&self, keys_file: Option<&std::path::Path>) -> FerroResult<()> {
         if self.journal_warn_bytes == 0 {
             return Err(FerroError::Config(
                 "audit.journal_warn_bytes must be at least 1".to_string(),
             ));
         }
-        Ok(())
+        self.s3.validate(self.dir(keys_file).is_some())
     }
 }
 
@@ -1862,6 +2059,7 @@ impl Config {
                 .into();
 
         cfg.notify.tokens = NotifyTokens::load(get, &read)?;
+        cfg.audit.s3.load_credentials(get, &read)?;
 
         // Only when metrics are on: a stale variable must not stop a start
         // that does not use it.
@@ -2416,7 +2614,7 @@ impl Config {
         self.sessions.validate()?;
         self.approval.validate()?;
         self.reminders.validate()?;
-        self.audit.validate()?;
+        self.audit.validate(self.keys_file.as_deref())?;
         for warning in self.vault.validate(self.bw_serve_url.is_some())? {
             tracing::warn!("{warning}");
         }

@@ -252,6 +252,10 @@ pub struct Metrics {
     events_dropped: Counter,
     journal_bytes: Gauge,
     journal_failures: Counter,
+    archive_uploaded: Counter,
+    archive_failures: Counter,
+    archive_pending: Gauge,
+    archive_failing: Gauge,
     event_sink_failures: Family<SinkLabels, Counter>,
     tls_key_exchanges: Family<TlsLabels, Counter>,
     ssh_key_exchanges: Family<SshLabels, Counter>,
@@ -312,6 +316,10 @@ impl Metrics {
             events_dropped: Counter::default(),
             journal_bytes: Gauge::default(),
             journal_failures: Counter::default(),
+            archive_uploaded: Counter::default(),
+            archive_failures: Counter::default(),
+            archive_pending: Gauge::default(),
+            archive_failing: Gauge::default(),
             event_sink_failures: Family::default(),
             tls_key_exchanges: Family::default(),
             ssh_key_exchanges: Family::default(),
@@ -402,6 +410,26 @@ impl Metrics {
             "journal_failures",
             "Writes to the audit journal that failed since the start: while one does, changes that grant or widen access are refused",
             m.journal_failures.clone(),
+        );
+        registry.register(
+            "archive_uploaded",
+            "Audit journal segments uploaded to the archive since the start (0 when the archive is off)",
+            m.archive_uploaded.clone(),
+        );
+        registry.register(
+            "archive_failures",
+            "Audit archive uploads that failed since the start: the segments stay on the disk and are tried again",
+            m.archive_failures.clone(),
+        );
+        registry.register(
+            "archive_pending_segments",
+            "Complete audit journal segments not yet uploaded to the archive, as of its last round (0 when the archive is off)",
+            m.archive_pending.clone(),
+        );
+        registry.register(
+            "archive_failing",
+            "1 while the audit archive's last round could not upload everything, else 0",
+            m.archive_failing.clone(),
         );
         registry.register(
             "event_sink_failures",
@@ -597,6 +625,15 @@ impl Metrics {
         self.journal_failures
             .inner()
             .store(s.journal_failures, Ordering::Relaxed);
+        self.archive_uploaded
+            .inner()
+            .store(s.archive.uploaded, Ordering::Relaxed);
+        self.archive_failures
+            .inner()
+            .store(s.archive.failures, Ordering::Relaxed);
+        self.archive_pending
+            .set(i64::try_from(s.archive.pending).unwrap_or(i64::MAX));
+        self.archive_failing.set(i64::from(s.archive.failing));
         for (sink, n) in &s.sink_failures {
             self.event_sink_failures
                 .get_or_create(&SinkLabels { sink })
@@ -661,6 +698,8 @@ pub struct Snapshot {
     /// The audit journal's size and its failed writes since start.
     pub journal_bytes: u64,
     pub journal_failures: u64,
+    /// The audit archive's counts (all zero when it is off).
+    pub archive: crate::archive::upload::Status,
     /// Failed writes and flushes per configured sink, since start.
     pub sink_failures: Vec<(&'static str, u64)>,
     /// TLS key exchanges since start, by class, version and group.
@@ -704,6 +743,7 @@ impl Snapshot {
             events_dropped: state.events.dropped_total(),
             journal_bytes: state.journal.bytes(),
             journal_failures: state.journal.failures(),
+            archive: state.archive_status(),
             sink_failures: state.events.sink_failures(),
             tls_key_exchanges: crate::tls::key_exchange_counts(),
             ssh_key_exchanges: crate::ssh::key_exchange_counts(),

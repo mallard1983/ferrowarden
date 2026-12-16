@@ -16,7 +16,12 @@
 #   5. Runs vault-seeder: populates the vault with test credentials, among them
 #      the two SSH keys (test_ssh_read_key, test_ssh_write_key) that step 1
 #      generates for the SSH target
-#   6. Starts the full test stack: mock-api, ssh-target (a real sshd with the
+#   1b. Generates the audit archive's secrets (#35): the store's three
+#      identities (admin, writer, reader) and their config, and a
+#      post-quantum age identity with its recipients file, by stock age-keygen
+#      in a container (docker/age-tools.Dockerfile)
+#   6. Starts the full test stack: seaweedfs (the archive's store, bucket with
+#      Object Lock), mock-api, ssh-target (a real sshd with the
 #      real ferrowarden-exec, for tests/ssh.rs) and three Ferrowarden instances (the
 #      native vault backend, docs/native-vault.md): the default one on port
 #      3000, one with vault.allow_cards = true on port 3002 for the card
@@ -80,6 +85,7 @@
 #   rm -f secrets-test/bw_client_id secrets-test/bw_client_secret secrets-test/test_agent_key secrets-test/test_cards_agent_key secrets-test/test_hidden_agent_key
 #   rm -f secrets-test/test_approvers secrets-test/test_cards_approvers secrets-test/test_hidden_approvers secrets-test/test_hidden_ui_accounts
 #   rm -f secrets-test/test_ssh_read_key secrets-test/test_ssh_read_key.pub secrets-test/test_ssh_write_key secrets-test/test_ssh_write_key.pub secrets-test/test_install_key secrets-test/test_install_key.pub
+#   rm -f secrets-test/archive_* (the audit archive's keys, identities and age identity)
 #   rm -f secrets-test/kv_root_token secrets-test/kv_unseal_key secrets-test/kv_role_id secrets-test/kv_secret_id secrets-test/kv_ca.crt secrets-test/test_kv_agent_key secrets-test/test_kv_approvers secrets-test/test_kv_ui_users secrets-test/kv_ui_mfa_method
 #   ./scripts/dev-setup.sh
 # (A server that is reset has new keys, so the KV stack's files go with the
@@ -145,7 +151,7 @@ MOCK_API_URL="${MOCK_API_URL:-http://localhost:7777}"
 
 # A random alphanumeric token of $2 characters in the file $1, unless it exists.
 gen_token_file() {
-    if [ -f "$1" ]; then
+    if [ -s "$1" ]; then
         echo "  Skipping: $(basename "$1") already exists"
         return
     fi
@@ -308,6 +314,95 @@ gen_install_key() {
     # 999) signs install tickets with this one (`ssh.install_key_file`). A
     # disposable test key, like the SSH keys beside it.
     chmod 644 "$SECRETS_DIR/test_install_key"
+}
+
+# The secrets of the audit archive (#35, docs/audit-archive.md), made once: the
+# three identities of the archive store (admin makes the bucket, writer is what
+# Ferrowarden uploads with, reader is what the end-to-end test reads with: an
+# access key id and a secret key each), the store's identity file
+# (secrets-test/archive_s3.json, which seaweedfs reads), and the age identity
+# (post-quantum, `age-keygen`) with its recipients file. Ferrowarden gets the
+# writer's pair and the recipients; the age identity never leaves secrets-test/.
+# Test fixtures; the secret gate checks for the writer's secret key and the
+# age identity.
+gen_archive_secrets() {
+    local role out
+    for role in admin reader; do
+        gen_token_file "$SECRETS_DIR/archive_${role}_access_key_id" 20
+        gen_token_file "$SECRETS_DIR/archive_${role}_secret_access_key" 40
+    done
+    gen_token_file "$SECRETS_DIR/archive_s3_access_key_id" 20
+    gen_token_file "$SECRETS_DIR/archive_s3_secret_access_key" 40
+    # Written in place (never replaced by a rename), so that a running
+    # seaweedfs keeps its mount of the file.
+    python3 -I - "$SECRETS_DIR" <<'PYEOF2'
+import json, sys
+d = sys.argv[1]
+def read(name):
+    with open(f"{d}/{name}", encoding="utf-8") as f:
+        return f.read().strip()
+bucket = "ferrowarden-audit"
+def ident(name, id_file, key_file, actions):
+    return {"name": name,
+            "credentials": [{"accessKey": read(id_file), "secretKey": read(key_file)}],
+            "actions": actions}
+config = {"identities": [
+    ident("admin", "archive_admin_access_key_id", "archive_admin_secret_access_key",
+          ["Admin", "Read", "Write", "List", "Tagging"]),
+    # The writer may add objects to the bucket, with a retention (seaweedfs
+    # refuses an upload that carries Object Lock headers without
+    # PutObjectRetention), and nothing else: no Read, no List, no Admin.
+    ident("writer", "archive_s3_access_key_id", "archive_s3_secret_access_key",
+          [f"Write:{bucket}", f"PutObjectRetention:{bucket}"]),
+    ident("reader", "archive_reader_access_key_id", "archive_reader_secret_access_key",
+          [f"Read:{bucket}", f"List:{bucket}", f"GetObjectRetention:{bucket}"]),
+]}
+with open(f"{d}/archive_s3.json", "w", encoding="utf-8", newline="\n") as f:
+    json.dump(config, f, indent=2)
+    f.write("\n")
+PYEOF2
+    # The identity is made only when there is none (an existing, non-empty one
+    # is never touched, let alone deleted before a new one is written), and the
+    # recipients file is derived from it (`-y`) when it is missing or empty.
+    # Both by stock age-keygen in a container of the age tools image
+    # (age-keygen prints the public key on stderr: shown only on a failure).
+    if [ ! -s "$SECRETS_DIR/archive_age_identity" ]; then
+        rm -f "$SECRETS_DIR/archive_age_identity"
+        if ! out="$(MSYS_NO_PATHCONV=1 $COMPOSE --profile setup run --rm archive-keygen -pq -o /secrets/archive_age_identity 2>&1)"; then
+            printf '%s\n' "$out" >&2
+            echo "  ERROR: age-keygen could not make the archive's age identity" >&2
+            exit 1
+        fi
+        echo "  Generated: archive_age_identity"
+        # A recipients file of an identity that is gone does not fit the new one.
+        rm -f "$SECRETS_DIR/archive_age_recipients"
+    else
+        echo "  Skipping: archive_age_identity already exists"
+    fi
+    if [ ! -s "$SECRETS_DIR/archive_age_recipients" ]; then
+        rm -f "$SECRETS_DIR/archive_age_recipients"
+        MSYS_NO_PATHCONV=1 $COMPOSE --profile setup run --rm archive-keygen -y -o /secrets/archive_age_recipients /secrets/archive_age_identity
+        echo "  Generated: archive_age_recipients"
+    else
+        echo "  Skipping: archive_age_recipients already exists"
+    fi
+    # age-keygen wrote the recipients file with mode 600, which Docker Desktop
+    # keeps for a bind-mounted file (chmod does not change it there): rewrite
+    # it, as for kv_role_id, so that Ferrowarden's user can read what Docker
+    # mounts. Public keys only.
+    # The identity too: the age-tools container (no capabilities) reads it as
+    # whichever user runs the test. A disposable test key, like the others.
+    for f in archive_age_recipients archive_age_identity; do
+        cat "$SECRETS_DIR/$f" > "$SECRETS_DIR/$f.tmp"
+        mv -f "$SECRETS_DIR/$f.tmp" "$SECRETS_DIR/$f"
+    done
+    chmod 644 "$SECRETS_DIR/archive_s3_access_key_id" "$SECRETS_DIR/archive_s3_secret_access_key" "$SECRETS_DIR/archive_age_recipients"
+    # The store's config stays private (seaweedfs runs as root); the key pairs
+    # and the identity are readable to every UID like the other test fixtures,
+    # so that the AWS CLI and age containers, which have no capabilities, can
+    # read them as whichever user runs the test.
+    chmod 644 "$SECRETS_DIR"/archive_admin_* "$SECRETS_DIR"/archive_reader_* "$SECRETS_DIR/archive_age_identity"
+    chmod 600 "$SECRETS_DIR/archive_s3.json"
 }
 
 setup_kv() {
@@ -615,6 +710,7 @@ else
 fi
 
 gen_ssh_keys
+gen_archive_secrets
 
 # TEST FIXTURES ONLY: the test stack's containers run as UID 999
 # (ferrowarden) and 1000 (the setup containers), and Compose mounts file secrets with
@@ -626,6 +722,7 @@ gen_ssh_keys
 for f in "$SECRETS_DIR"/*; do
     case "$(basename "$f")" in
         kv_root_token|kv_unseal_key|test_kv_ui_users|test_hidden_ui_accounts|test_ssh_read_key|test_ssh_write_key) ;;
+        archive_s3.json) ;;
         *) chmod 644 "$f" 2>/dev/null || true ;;
     esac
 done
@@ -728,7 +825,7 @@ unset TEST_SSH_READ_PRIVATE_KEY TEST_SSH_READ_PUBLIC_KEY TEST_SSH_WRITE_PRIVATE_
 # ── Start the full test stack ─────────────────────────────────────────────────
 
 echo ""
-echo "[6/7] Starting full test stack (ferrowarden, ferrowarden-cards, ferrowarden-hidden, mock-api, ssh-target)..."
+echo "[6/7] Starting full test stack (ferrowarden, ferrowarden-cards, ferrowarden-hidden, mock-api, ssh-target, seaweedfs)..."
 # The secret files were written again above, some by rename (a new inode): a
 # running container keeps its mount on the old file, so recreate the three
 # Ferrowarden services to give them the files as they are now.
@@ -736,6 +833,10 @@ $COMPOSE up -d mock-api
 # The SSH target gets the public keys (compose secrets) at its start, so it is
 # recreated too; its healthcheck waits for sshd.
 $COMPOSE up -d --force-recreate --wait ssh-target
+# The audit archive's store comes with ferrowarden (it depends on archive-setup,
+# which makes the bucket with Object Lock once seaweedfs answers). The store
+# is recreated as well, to read the identities of this run.
+$COMPOSE up -d --force-recreate seaweedfs
 $COMPOSE up -d --force-recreate ferrowarden ferrowarden-cards ferrowarden-hidden
 
 echo "  Waiting for ferrowarden to unlock and start accepting requests..."
@@ -903,4 +1004,5 @@ echo "  docker compose -f docker-compose.test.yml down -v"
 echo "  rm -f secrets-test/bw_client_id secrets-test/bw_client_secret secrets-test/test_agent_key secrets-test/test_cards_agent_key secrets-test/test_hidden_agent_key"
 echo "  rm -f secrets-test/test_approvers secrets-test/test_cards_approvers secrets-test/test_hidden_approvers secrets-test/test_hidden_ui_accounts"
 echo "  rm -f secrets-test/test_ssh_read_key secrets-test/test_ssh_read_key.pub secrets-test/test_ssh_write_key secrets-test/test_ssh_write_key.pub secrets-test/test_install_key secrets-test/test_install_key.pub"
+echo "  rm -f secrets-test/archive_*"
 echo "  ./scripts/dev-setup.sh"

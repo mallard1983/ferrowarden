@@ -35,6 +35,15 @@ fn snapshot() -> Snapshot {
         events_dropped: 4,
         journal_bytes: 123,
         journal_failures: 2,
+        archive: crate::archive::upload::Status {
+            on: true,
+            failing: true,
+            pending: 3,
+            uploaded: 11,
+            failures: 5,
+            object_lock: true,
+            last_upload: None,
+        },
         sink_failures: vec![("stdout", 0), ("syslog", 3)],
         tls_key_exchanges: vec![
             (crate::tls::Class::Forward, "1.3", "X25519MLKEM768", 5),
@@ -198,6 +207,10 @@ fn every_family_is_registered_with_the_right_type() {
         ("ferrowarden_forward_credential_uses", "counter"),
         ("ferrowarden_journal_bytes", "gauge"),
         ("ferrowarden_journal_failures", "counter"),
+        ("ferrowarden_archive_uploaded", "counter"),
+        ("ferrowarden_archive_failures", "counter"),
+        ("ferrowarden_archive_pending_segments", "gauge"),
+        ("ferrowarden_archive_failing", "gauge"),
     ]);
     let got = types(&text);
     let got: BTreeMap<&str, &str> = got.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();

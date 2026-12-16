@@ -92,6 +92,10 @@ pub struct AppState {
     /// ([`AppState::with_journal`]).
     pub journal: Arc<crate::journal::Journal>,
 
+    /// The audit archive's uploader, when `audit.s3` is on
+    /// ([`AppState::with_archive`]).
+    pub archive: Option<Arc<crate::archive::upload::Archive>>,
+
     /// The push notifier: what is enabled, its counters and the test
     /// notification. Disabled until `main` starts it.
     pub notify: Arc<NotifyHandle>,
@@ -232,6 +236,7 @@ impl AppState {
             forward_tls,
             events,
             journal,
+            archive: None,
             notify,
             sync_stats: Arc::new(SyncStats::default()),
             sessions: Arc::new(SessionStore::default()),
@@ -257,6 +262,18 @@ impl AppState {
     pub fn with_journal(mut self, journal: Arc<crate::journal::Journal>) -> Self {
         self.journal = journal;
         self
+    }
+
+    pub fn with_archive(mut self, archive: Arc<crate::archive::upload::Archive>) -> Self {
+        self.archive = Some(archive);
+        self
+    }
+
+    /// What the status shows of the archive.
+    pub fn archive_status(&self) -> crate::archive::upload::Status {
+        self.archive
+            .as_ref()
+            .map_or_else(crate::archive::upload::Status::off, |a| a.status())
     }
 
     /// Sign install tickets with `key` (`None`: write-file is unavailable).

@@ -296,6 +296,8 @@ pub enum Class {
     Notify,
     /// Syslog over TLS.
     Syslog,
+    /// The audit archive's S3-compatible store.
+    Archive,
     /// The container health check.
     Healthcheck,
     /// `ferrowarden-mcp`'s connection to Ferrowarden. Only that binary makes
@@ -313,6 +315,7 @@ impl Class {
             Class::Forward => "forward",
             Class::Notify => "notify",
             Class::Syslog => "syslog",
+            Class::Archive => "archive",
             Class::Healthcheck => "healthcheck",
             Class::Mcp => "mcp",
         }
@@ -432,6 +435,7 @@ fn baseline() -> BTreeMap<Key, u64> {
         Class::Forward,
         Class::Notify,
         Class::Syslog,
+        Class::Archive,
     ] {
         for group in PQ.iter().chain(&CLASSIC) {
             out.insert((class, "1.3", *group), 0);

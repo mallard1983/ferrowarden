@@ -1559,6 +1559,14 @@ paths:
                       failures: 0
                       bytes: 18432
                       over_limit: false
+                    archive:
+                      on: false
+                      failing: false
+                      pending: 0
+                      uploaded: 0
+                      failures: 0
+                      object_lock: false
+                      last_upload: null
                     ssh_targets_disabled: []
                 kvBackend:
                   summary: With the KV backend
@@ -1578,6 +1586,14 @@ paths:
                       failures: 0
                       bytes: 18432
                       over_limit: false
+                    archive:
+                      on: false
+                      failing: false
+                      pending: 0
+                      uploaded: 0
+                      failures: 0
+                      object_lock: false
+                      last_upload: null
                     ssh_targets_disabled: []
                     kv:
                       mount: secret
@@ -4043,7 +4059,7 @@ components:
       description: "Present only when the change's save is not confirmed on disk, with the value `uncertain`. The change is in effect (in memory and in the file), but the sync of the file's directory failed, so after a power failure the previous version may come back (a revoked key returning, for one). Check the disk, and after a restart check that the change is still there. Absent when the save is confirmed, which is the normal case. The change's event has the same detail (`durability`), `GET /v1/admin/status` lists the store in `stores_unconfirmed`, and `ferrowarden_store_sync_failures_total` counts it."
     Status:
       type: object
-      required: [locked, vault_backend, credential_count, agent_key_count, managed_collection, cards_enabled, stores_unconfirmed, journal, ssh_targets_disabled]
+      required: [locked, vault_backend, credential_count, agent_key_count, managed_collection, cards_enabled, stores_unconfirmed, journal, archive, ssh_targets_disabled]
       description: Operational status.
       properties:
         managed_collection:
@@ -4140,7 +4156,37 @@ components:
               description: "The size of all segments together."
             over_limit:
               type: boolean
-              description: "`bytes` is past `audit.journal_warn_bytes`. Ferrowarden never deletes a segment."
+              description: "`bytes` is past `audit.journal_warn_bytes`. Ferrowarden deletes a segment only after the audit archive has stored it; without an archive it never does."
+        archive:
+          type: object
+          required: [on, failing, pending, uploaded, failures, object_lock, last_upload]
+          description: "The audit archive: complete journal segments encrypted with age and uploaded to S3-compatible storage. Numbers and flags only. An upload failure refuses nothing: the segments stay on the disk and are tried again."
+          properties:
+            on:
+              type: boolean
+              description: "`audit.s3.endpoint` is set. `false`: no segment is uploaded, and the other fields are zero, false or null."
+            failing:
+              type: boolean
+              description: "The last round could not upload everything."
+            pending:
+              type: integer
+              minimum: 0
+              description: "Complete segments not uploaded yet, as of the last round."
+            uploaded:
+              type: integer
+              minimum: 0
+              description: "Segments uploaded since the start."
+            failures:
+              type: integer
+              minimum: 0
+              description: "Uploads that failed since the start."
+            object_lock:
+              type: boolean
+              description: "Objects are uploaded under Object Lock (`audit.s3.object_lock`). `false` while the archive is on: the store can delete or change the objects."
+            last_upload:
+              type: [string, "null"]
+              format: date-time
+              description: "When the last segment was uploaded since the start; `null` before the first."
         stores_unconfirmed:
           type: array
           items:

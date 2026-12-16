@@ -63,6 +63,7 @@ pub enum Class {
     JournalFailed,
     /// After a restart, a change's outcome is unknown (#35).
     JournalOutcomeUnknown,
+    AuditUploadFailed,
     /// A request is waiting for a human to approve it.
     ApprovalRequested,
     /// An agent key created a credential.
@@ -91,9 +92,10 @@ impl Class {
             | Class::CredentialCreated
             | Class::CredentialRotated
             | Class::RotationAborted => Category::Admin,
-            Class::EventsDropped | Class::JournalFailed | Class::JournalOutcomeUnknown => {
-                Category::System
-            }
+            Class::EventsDropped
+            | Class::JournalFailed
+            | Class::JournalOutcomeUnknown
+            | Class::AuditUploadFailed => Category::System,
             Class::ApprovalRequested => Category::Approval,
             Class::RotationDigest => Category::Rotation,
         }
@@ -153,6 +155,7 @@ pub fn classify(event: &SecurityEvent) -> Option<Class> {
         Action::EventsDropped => Some(Class::EventsDropped),
         Action::JournalFailed => Some(Class::JournalFailed),
         Action::JournalOutcomeUnknown => Some(Class::JournalOutcomeUnknown),
+        Action::AuditUploadFailed => Some(Class::AuditUploadFailed),
         // One digest per check, only when the check found something.
         Action::RotationCheck if e.outcome == Outcome::Success && rotation_items(event) > 0 => {
             Some(Class::RotationDigest)
@@ -336,6 +339,7 @@ impl Engine {
                 false,
             ),
             Class::JournalFailed => ("journal".to_string(), Kind::JournalFailed, 1, false),
+            Class::AuditUploadFailed => ("archive".to_string(), Kind::AuditUploadFailed, 1, false),
             // One notification per change: the subject is the journal's op,
             // so the rate limiter never folds two of them into one.
             Class::JournalOutcomeUnknown => (

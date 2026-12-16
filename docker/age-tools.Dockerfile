@@ -1,0 +1,14 @@
+# Stock `age` and `age-keygen` (the reference implementation, built from
+# source), for the test stack's audit archive (docker-compose.test.yml:
+# archive-keygen and age-tools). The archive encrypts to post-quantum age
+# recipients and must be readable by the stock tool: the end-to-end test
+# decrypts an archived object with this one. Test fixture only.
+#
+# Base image pinned by digest, as in the main Dockerfile. The age release is
+# pinned by tag; Go's module checksum database verifies what is built.
+FROM golang:1.27@sha256:6c84d962396dfb090cedb41e7ec9e9f979888641bb159a317a2bcb11c4f99bd5 AS build
+ENV CGO_ENABLED=0 GOBIN=/out
+RUN go install filippo.io/age/cmd/age@v1.4.0 filippo.io/age/cmd/age-keygen@v1.4.0
+
+FROM scratch
+COPY --from=build /out/age /out/age-keygen /usr/local/bin/

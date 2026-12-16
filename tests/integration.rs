@@ -6154,6 +6154,477 @@ async fn test_container_is_healthy_and_hardened() {
     );
 }
 
+// ── Audit archive (#35 part b, docs/audit-archive.md) ─────────────────────────
+
+/// What a command of the archive's tooling (the AWS CLI or stock `age`, run as
+/// containers of the test stack) did: its exit status, stdout and stderr.
+struct ToolRun {
+    ok: bool,
+    /// The command was killed because its time ran out: nothing else of the
+    /// run means anything then.
+    timed_out: bool,
+    stdout: Vec<u8>,
+    stderr: String,
+}
+
+/// The longest one probe that is not part of the wait for the upload may take.
+const TOOL_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Run `docker compose -f docker-compose.test.yml run --rm -T --no-deps
+/// SERVICE ARGS...`, with `stdin` on its standard input, for at most `limit`:
+/// past it the process is killed and reaped and the run says `timed_out`.
+/// `None` when docker itself cannot be run.
+fn compose_run(
+    service: &str,
+    args: &[&str],
+    stdin: Option<&[u8]>,
+    limit: std::time::Duration,
+) -> Option<ToolRun> {
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("docker")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args([
+            "compose",
+            "-f",
+            "docker-compose.test.yml",
+            "--profile",
+            "setup",
+            "run",
+            "--rm",
+            "-T",
+            "--no-deps",
+            service,
+        ])
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let mut pipe = child.stdin.take()?;
+    let mut out_pipe = child.stdout.take()?;
+    let mut err_pipe = child.stderr.take()?;
+    let input = stdin.map(<[u8]>::to_vec).unwrap_or_default();
+    // Threads, so that a large input and large outputs cannot block each
+    // other or the wait below.
+    let writer = std::thread::spawn(move || {
+        let _ = pipe.write_all(&input);
+    });
+    let out_reader = std::thread::spawn(move || {
+        let mut v = Vec::new();
+        let _ = out_pipe.read_to_end(&mut v);
+        v
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut v = Vec::new();
+        let _ = err_pipe.read_to_end(&mut v);
+        v
+    });
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait().ok()? {
+            Some(status) => {
+                let _ = writer.join();
+                return Some(ToolRun {
+                    ok: status.success(),
+                    timed_out: false,
+                    stdout: out_reader.join().unwrap_or_default(),
+                    stderr: String::from_utf8_lossy(&err_reader.join().unwrap_or_default())
+                        .into_owned(),
+                });
+            }
+            None if start.elapsed() >= limit => {
+                // Out of time: kill and reap it. The reader threads end with
+                // their pipes and are not waited for (a helper process of
+                // docker may hold a pipe a little longer).
+                let _ = child.kill();
+                let _ = child.wait();
+                return Some(ToolRun {
+                    ok: false,
+                    timed_out: true,
+                    stdout: Vec::new(),
+                    stderr: String::new(),
+                });
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(50)),
+        }
+    }
+}
+
+/// The AWS CLI as `role` (`reader`, `writer` or `admin`) against the archive's
+/// store, for at most `limit`. The credentials are read from files inside the
+/// container and never pass through this process.
+fn archive_aws_within(role: &str, args: &[&str], limit: std::time::Duration) -> ToolRun {
+    let mut all = vec![role];
+    all.extend_from_slice(args);
+    compose_run("archive-aws", &all, None, limit)
+        .expect("docker compose run archive-aws could not be started")
+}
+
+/// [`archive_aws_within`] with the generous limit of a probe that is not
+/// part of the wait for the upload; running out of it fails the test.
+fn archive_aws(role: &str, args: &[&str]) -> ToolRun {
+    let run = archive_aws_within(role, args, TOOL_LIMIT);
+    assert!(!run.timed_out, "the AWS CLI did not finish: {args:?}");
+    run
+}
+
+/// The writer's attempt `what` was refused by the store with the S3 error
+/// `code`: the command failed and says that code, not just any failure (a
+/// broken CLI, TLS or transport error or a wrong credential is not a refusal
+/// by the archive's policy or lock).
+fn assert_refused(run: &ToolRun, code: &str, what: &str) {
+    assert!(!run.ok, "the writer's {what} succeeded");
+    assert!(
+        run.stderr.contains(&format!("({code})")),
+        "the writer's {what} was not refused with {code}: {}",
+        run.stderr
+    );
+}
+
+const ARCHIVE_BUCKET: &str = "ferrowarden-audit";
+const ARCHIVE_PREFIX: &str = "ferrowarden/journal/";
+
+/// The keys of the objects under the archive's journal prefix, within `limit`
+/// (`None`: out of time).
+fn archive_keys_within(limit: std::time::Duration) -> Option<Vec<String>> {
+    let run = archive_aws_within(
+        "reader",
+        &[
+            "s3api",
+            "list-objects-v2",
+            "--bucket",
+            ARCHIVE_BUCKET,
+            "--prefix",
+            ARCHIVE_PREFIX,
+            "--query",
+            "Contents[].Key",
+            "--output",
+            "json",
+        ],
+        limit,
+    );
+    if run.timed_out {
+        return None;
+    }
+    assert!(
+        run.ok,
+        "the reader could not list the archive: {}",
+        run.stderr
+    );
+    let keys: Value = serde_json::from_slice(&run.stdout).expect("the listing is JSON");
+    Some(
+        keys.as_array()
+            .map(|a| a.iter().map(|k| k.as_str().unwrap().to_string()).collect())
+            .unwrap_or_default(),
+    )
+}
+
+/// Download an archived object (as the reader) and decrypt it with stock age
+/// and the test identity, within `limit` for both steps together (`None`: out
+/// of time). The identity is a file of the age-tools container; this process
+/// never sees it.
+fn archive_object_plaintext_within(
+    key: &str,
+    limit: std::time::Duration,
+) -> Option<(Vec<u8>, Vec<u8>)> {
+    let start = std::time::Instant::now();
+    let url = format!("s3://{ARCHIVE_BUCKET}/{key}");
+    let get = archive_aws_within(
+        "reader",
+        &["s3", "cp", &url, "-", "--only-show-errors"],
+        limit,
+    );
+    if get.timed_out {
+        return None;
+    }
+    assert!(
+        get.ok,
+        "the reader could not download {key}: {}",
+        get.stderr
+    );
+    assert!(!get.stdout.is_empty(), "{key} is empty");
+    let dec = compose_run(
+        "age-tools",
+        &["-d", "-i", "/secrets/archive_age_identity"],
+        Some(&get.stdout),
+        limit.saturating_sub(start.elapsed()),
+    )
+    .expect("docker compose run age-tools could not be started");
+    if dec.timed_out {
+        return None;
+    }
+    assert!(dec.ok, "stock age could not decrypt {key}: {}", dec.stderr);
+    Some((get.stdout, dec.stdout))
+}
+
+/// The id of a journal operation: 18 random bytes as URL-safe base64 without
+/// padding (`approvals::new_id`), 24 characters.
+fn is_op_id(v: &Value) -> bool {
+    v.as_str().is_some_and(|s| {
+        s.len() == 24
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    })
+}
+
+/// The archive (docs/audit-archive.md): an audit-critical change made through
+/// the admin API ends up, within a minute, as an object in the archive's
+/// bucket that is
+///  * encrypted: stock `age` 1.4 with the (post-quantum) identity opens it,
+///    and what it holds is the audit journal: JSON lines of `kind`, `seq` and
+///    `prev`, with the intent and the outcome of the change,
+///  * locked: COMPLIANCE retention, about the configured one day,
+///  * out of the writer's reach: the credentials Ferrowarden holds can add
+///    objects and nothing else. They cannot read one back, cannot replace
+///    this one (`If-None-Match: *`) and cannot delete its version.
+///
+/// Skips on the KV stack (its instance has no archive) and when docker or the
+/// archive's tooling is not available to the test.
+#[tokio::test]
+async fn test_audit_archive_uploads_encrypted_locked_segments() {
+    let Some(env) = TestEnv::load() else { return };
+    if !env.require_native("the audit archive is configured on the native stack's first instance") {
+        return;
+    }
+    if docker(&[
+        "compose",
+        "-f",
+        "docker-compose.test.yml",
+        "ps",
+        "-q",
+        "seaweedfs",
+    ])
+    .filter(|id| !id.is_empty())
+    .is_none()
+    {
+        // CI brings the store up (scripts/dev-setup.sh): there a missing
+        // store is a failure, not a reason to skip.
+        assert!(
+            std::env::var_os("GITHUB_ACTIONS").is_none(),
+            "the archive's store (seaweedfs) is not running in CI"
+        );
+        eprintln!("SKIP: docker or the archive's store (seaweedfs) is not available to this test");
+        return;
+    }
+
+    let before: std::collections::HashSet<String> = archive_keys_within(TOOL_LIMIT)
+        .expect("the archive could not be listed in time")
+        .into_iter()
+        .collect();
+
+    // An audit-critical change: a new agent key. Its name is the marker.
+    let marker = format!("archive-e2e-{}", uuid_like());
+    let (id, _token) = env.create_key(&marker, json!(["*"]), json!(["*"])).await;
+    env.revoke_key(&id).await;
+
+    // Within a minute (the test stack uploads every 10 seconds) an object
+    // appears that holds the change: its intent and its outcome. Every probe
+    // gets only the time that is left, and what finishes after the deadline
+    // is ignored.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    let left = || deadline.saturating_duration_since(std::time::Instant::now());
+    let mut found: Option<(String, Vec<u8>, Vec<u8>)> = None;
+    let mut seen = std::collections::HashSet::new();
+    'wait: while found.is_none() {
+        let listed = archive_keys_within(left());
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        for key in listed.into_iter().flatten() {
+            if before.contains(&key) || !seen.insert(key.clone()) {
+                continue;
+            }
+            let got = archive_object_plaintext_within(&key, left());
+            if std::time::Instant::now() >= deadline {
+                break 'wait;
+            }
+            let Some((cipher, plain)) = got else {
+                break 'wait;
+            };
+            if String::from_utf8_lossy(&plain).contains(&marker) {
+                found = Some((key, cipher, plain));
+                break;
+            }
+        }
+        if found.is_none() {
+            if left().is_zero() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(3).min(left())).await;
+        }
+    }
+    let Some((key, cipher, plain)) = found else {
+        panic!("no archived object holds the key creation within 90 seconds");
+    };
+    assert!(
+        key.starts_with(ARCHIVE_PREFIX) && key.ends_with(".jsonl.age"),
+        "the object key has the documented shape: {key}"
+    );
+    // The object is age, not the journal in the clear.
+    assert!(
+        cipher.starts_with(b"age-encryption.org/v1\n"),
+        "an age file"
+    );
+    assert!(
+        !String::from_utf8_lossy(&cipher).contains(&marker),
+        "the object holds the journal in the clear"
+    );
+
+    // The plaintext: the journal's records, chained, with the change.
+    let text = String::from_utf8(plain).expect("the journal is UTF-8");
+    let records: Vec<Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("every journal line is JSON"))
+        .collect();
+    assert!(!records.is_empty());
+    let mut prev_seq: Option<u64> = None;
+    for r in &records {
+        assert!(r["kind"].is_string(), "a record has a kind");
+        assert!(r["prev"].is_string(), "a record has prev");
+        let seq = r["seq"].as_u64().expect("a record has seq");
+        if let Some(p) = prev_seq {
+            assert_eq!(seq, p + 1, "seq counts up with no gap within a segment");
+        }
+        prev_seq = Some(seq);
+    }
+    let of_change = |kind: &str| {
+        records.iter().find(|r| {
+            r["kind"] == kind
+                && r["event"]["event"]["action"] == "key_create"
+                && r.to_string().contains(&marker)
+        })
+    };
+    let intent = of_change("intent").expect("the intent of the key creation is archived");
+    let outcome = of_change("outcome").expect("the outcome of the key creation is archived");
+    assert!(is_op_id(&intent["op"]), "the intent has an operation id");
+    assert!(is_op_id(&outcome["op"]), "the outcome has an operation id");
+    assert_eq!(intent["op"], outcome["op"], "one operation");
+
+    // Locked: COMPLIANCE, for about the configured day.
+    let ret = archive_aws(
+        "reader",
+        &[
+            "s3api",
+            "get-object-retention",
+            "--bucket",
+            ARCHIVE_BUCKET,
+            "--key",
+            &key,
+            "--output",
+            "json",
+        ],
+    );
+    assert!(ret.ok, "the retention could not be read: {}", ret.stderr);
+    let ret: Value = serde_json::from_slice(&ret.stdout).unwrap();
+    assert_eq!(ret["Retention"]["Mode"], "COMPLIANCE");
+    let until =
+        chrono::DateTime::parse_from_rfc3339(ret["Retention"]["RetainUntilDate"].as_str().unwrap())
+            .expect("the retain-until date");
+    let left = until.signed_duration_since(chrono::Utc::now());
+    assert!(
+        left > chrono::Duration::hours(20) && left < chrono::Duration::hours(26),
+        "locked for about one day, not {left}"
+    );
+
+    // The writer's credentials add objects and do nothing else.
+    let read = archive_aws(
+        "writer",
+        &[
+            "s3api",
+            "get-object",
+            "--bucket",
+            ARCHIVE_BUCKET,
+            "--key",
+            &key,
+            "/dev/null",
+        ],
+    );
+    assert_refused(&read, "AccessDenied", "read of an archived object");
+    let overwrite = archive_aws(
+        "writer",
+        &[
+            "s3api",
+            "put-object",
+            "--bucket",
+            ARCHIVE_BUCKET,
+            "--key",
+            &key,
+            "--body",
+            "/etc/hostname",
+            "--if-none-match",
+            "*",
+        ],
+    );
+    // The conditional write (`If-None-Match: *`, which the archive's own
+    // uploads use) is refused by the store: the key exists, so 412.
+    assert_refused(
+        &overwrite,
+        "PreconditionFailed",
+        "second put of an archived key",
+    );
+    // Nor can it delete the object's version while it is locked.
+    let versions = archive_aws(
+        "reader",
+        &[
+            "s3api",
+            "list-object-versions",
+            "--bucket",
+            ARCHIVE_BUCKET,
+            "--prefix",
+            &key,
+            "--query",
+            "Versions[].[Key,VersionId]",
+            "--output",
+            "json",
+        ],
+    );
+    assert!(versions.ok, "versions: {}", versions.stderr);
+    let versions: Value = serde_json::from_slice(&versions.stdout).unwrap();
+    // The versions of this exact key (the prefix also matches other keys).
+    let versions: Vec<&str> = versions
+        .as_array()
+        .expect("a list of versions")
+        .iter()
+        .filter(|v| v[0] == key.as_str())
+        .map(|v| v[1].as_str().expect("a version id"))
+        .collect();
+    assert!(!versions.is_empty(), "the archived object has a version");
+    for version in versions {
+        let del = archive_aws(
+            "writer",
+            &[
+                "s3api",
+                "delete-object",
+                "--bucket",
+                ARCHIVE_BUCKET,
+                "--key",
+                &key,
+                "--version-id",
+                version,
+            ],
+        );
+        assert_refused(&del, "AccessDenied", "delete of a locked version");
+    }
+
+    // Conditional-write behaviour, seen from the data: the store refused the
+    // second PUT (412 above), so the object is still the one that was
+    // archived.
+    let (cipher_again, _) = archive_object_plaintext_within(&key, TOOL_LIMIT)
+        .expect("the object could not be read again in time");
+    assert_eq!(cipher, cipher_again, "the archived object changed");
+}
+
+/// A short unique suffix for names made by a test run.
+fn uuid_like() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    format!("{nanos:x}")
+}
+
 // ── Seed-data checks ──────────────────────────────────────────────────────────
 //
 // These replace the backend equivalence suite (tests/equivalence.rs, removed

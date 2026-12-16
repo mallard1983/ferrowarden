@@ -171,6 +171,7 @@ A profile fixes the protocol versions, the key-exchange groups and the cipher su
 | **Forward targets** (what agents call) | Client | The public roots **plus** `forward_ca_file` when set. No proxy, no redirects; each address is checked by the target policy before connecting | `forward` |
 | **Notifiers** (Gotify, ntfy, a webhook) | Client | The public roots plus `notify.ca_file`. `http://` is refused unless `notify.allow_http` | `notify` |
 | **Syslog over TLS** | Client (`tokio-rustls` 0.26.6) | The public roots plus `events.syslog_ca_file`; the host name is verified | `syslog` |
+| **The audit archive's store** (S3-compatible, [audit-archive.md](audit-archive.md)) | Client (`reqwest`) | The public roots plus `audit.s3.ca_file`; https only, no proxy, no redirects; the host name is verified | `archive` |
 | **The container health check** | Client | Trusts exactly the certificate in `tls_cert_file` (it compares the certificate bytes and checks the server can sign with its key); it does not check the name: it compares the certificate itself | `listeners` |
 | **`ferrowarden-mcp`** | Client | The public roots plus `FERROWARDEN_CA_FILE`; no proxy, no redirects | `FERROWARDEN_TLS_PROFILE` (not `[crypto]`) |
 

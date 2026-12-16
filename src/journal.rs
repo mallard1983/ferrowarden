@@ -41,8 +41,8 @@
 //! segment and reports a break or a torn last line (a write the process did
 //! not finish). A write that failed part way is cut back before the chain
 //! goes on in a new segment, so no record that was not synced stays behind
-//! it. Segments are never deleted here: they are the local copy until
-//! part b uploads them.
+//! it. Segments are never deleted here: the archive (`crate::archive`)
+//! deletes one once the store holds it, and without an archive they stay.
 //!
 //! **Segments.** `segment-<first seq>.jsonl` in the journal directory. Every
 //! start opens a new one; a segment is also closed when it passes
@@ -173,6 +173,9 @@ struct Health {
     failing: AtomicBool,
     /// The size of every segment, in bytes.
     bytes: AtomicU64,
+    /// The number in the name of the segment being written: every segment
+    /// numbered below it is complete, and can be archived.
+    live: AtomicU64,
 }
 
 /// One piece of work for the writer thread.
@@ -186,6 +189,13 @@ enum Job {
     Seal {
         reply: oneshot::Sender<io::Result<()>>,
     },
+    /// End the segment now if it holds more than its `open` record, so what
+    /// was written so far can be archived.
+    Rotate {
+        reply: oneshot::Sender<io::Result<()>>,
+    },
+    /// Measure the size again: the archive removed uploaded segments.
+    Remeasure,
 }
 
 /// The journal. Off (every call succeeds and writes nothing) when no
@@ -202,6 +212,12 @@ pub struct Journal {
     queue: Option<SyncSender<Job>>,
     /// The writer itself, which only the writer thread uses (and tests).
     writer: Option<Arc<Mutex<Writer>>>,
+    /// The directory of the segments.
+    dir: Option<PathBuf>,
+    /// The journal's id: random, made when the journal began and carried in
+    /// every `open` record. The archive's object keys hold it, so two
+    /// journals never share a key.
+    journal_id: String,
     health: Arc<Health>,
     events: Arc<EventLog>,
     warn_bytes: u64,
@@ -241,6 +257,8 @@ impl Journal {
         Self {
             queue: None,
             writer: None,
+            dir: None,
+            journal_id: String::new(),
             health: Arc::new(Health::default()),
             events,
             warn_bytes: u64::MAX,
@@ -269,6 +287,8 @@ impl Journal {
         let (writer, recovery) = Writer::open(dir)?;
         let health = Arc::new(Health::default());
         health.bytes.store(writer.total_bytes, Ordering::Relaxed);
+        health.live.store(writer.first_seq, Ordering::Relaxed);
+        let journal_id = writer.journal_id.clone();
         let writer = Arc::new(Mutex::new(writer));
         let (queue, jobs) = std::sync::mpsc::sync_channel(QUEUE_LEN);
         {
@@ -280,6 +300,8 @@ impl Journal {
         let journal = Self {
             queue: Some(queue),
             writer: Some(writer),
+            dir: Some(dir.to_path_buf()),
+            journal_id,
             health,
             events,
             warn_bytes,
@@ -372,7 +394,7 @@ impl Journal {
                 tracing::warn!(
                     bytes = self.bytes(),
                     limit = self.warn_bytes,
-                    "the audit journal is past audit.journal_warn_bytes; Ferrowarden never deletes segments, so archive or remove old ones when they are safely kept elsewhere"
+                    "the audit journal is past audit.journal_warn_bytes; without the archive (audit.s3) Ferrowarden never deletes segments, so archive or remove old ones when they are safely kept elsewhere; with it, segments waiting for upload pile up while uploads fail"
                 );
             }
         } else {
@@ -534,6 +556,45 @@ impl Journal {
         result
     }
 
+    /// End the segment being written if it holds more than its `open`
+    /// record, and start a new one: everything written so far is then in
+    /// complete segments, numbered below [`live_segment`](Self::live_segment).
+    /// Waits at most [`WRITE_WAIT`].
+    pub async fn rotate(&self) -> io::Result<()> {
+        let Some(queue) = &self.queue else {
+            return Ok(());
+        };
+        let (reply, answer) = oneshot::channel();
+        match queue.try_send(Job::Rotate { reply }) {
+            Ok(()) => self.wait_for(answer, WRITE_WAIT).await,
+            Err(e) => Err(self.not_queued(&e)),
+        }
+    }
+
+    /// The number of the segment being written. Read it before listing the
+    /// directory: every segment numbered below it is complete.
+    pub fn live_segment(&self) -> u64 {
+        self.health.live.load(Ordering::Relaxed)
+    }
+
+    /// The directory of the segments, when the journal is on.
+    pub fn dir(&self) -> Option<&Path> {
+        self.dir.as_deref()
+    }
+
+    /// The journal's id (empty when it is off).
+    pub fn id(&self) -> &str {
+        &self.journal_id
+    }
+
+    /// Have the size measured again (the archive removed segments). Not
+    /// waited for; skipped when the queue is full.
+    pub fn remeasure(&self) {
+        if let Some(queue) = &self.queue {
+            let _ = queue.try_send(Job::Remeasure);
+        }
+    }
+
     /// Queue one record and wait at most `wait` for it to be written and
     /// synced. A write that does not finish in time stays queued, and lands
     /// in order if the disk comes back; until then the journal shows as
@@ -658,6 +719,12 @@ fn run_writer(writer: &Mutex<Writer>, health: &Health, jobs: &Receiver<Job>) {
                 reply,
             } => (w.append(kind, op.as_deref(), value), reply),
             Job::Seal { reply } => (w.seal(), Some(reply)),
+            Job::Rotate { reply } => (w.rotate(), Some(reply)),
+            Job::Remeasure => {
+                w.remeasure();
+                health.bytes.store(w.total_bytes, Ordering::Relaxed);
+                continue;
+            }
         };
         match &result {
             Ok(()) => {
@@ -666,6 +733,7 @@ fn run_writer(writer: &Mutex<Writer>, health: &Health, jobs: &Receiver<Job>) {
             }
             Err(_) => health.failing.store(true, Ordering::Relaxed),
         }
+        health.live.store(w.first_seq, Ordering::Relaxed);
         drop(w);
         if let Some(reply) = reply {
             let _ = reply.send(result);
@@ -743,6 +811,12 @@ struct Writer {
     dir: PathBuf,
     file: File,
     segment: String,
+    /// The number in the segment's name: the `seq` of its first record.
+    first_seq: u64,
+    /// The records written to this segment.
+    records: u64,
+    /// See [`Journal::id`].
+    journal_id: String,
     /// The bytes of this segment that were written and synced: the length
     /// it is cut back to when a write failed part way.
     segment_bytes: u64,
@@ -784,6 +858,7 @@ impl Writer {
             .unwrap_or_default();
         let mut writer = Writer::start_segment(dir, scan.next_seq, scan.prev, total_bytes)?;
         writer.pending = scan.pending;
+        writer.journal_id = scan.journal_id.unwrap_or_else(new_journal_id);
         let mut note = json!({
             "previous_segment": previous,
             "previous_end": scan.end.as_str(),
@@ -849,6 +924,9 @@ impl Writer {
             dir: dir.to_path_buf(),
             file,
             segment,
+            first_seq: seq,
+            records: 0,
+            journal_id: String::new(),
             segment_bytes: 0,
             total_bytes,
             seq,
@@ -867,6 +945,7 @@ impl Writer {
             .map(|(op, event)| json!({ "op": op, "event": event }))
             .collect();
         note["pending"] = Value::Array(pending);
+        note["journal_id"] = json!(self.journal_id);
         self.write_record(Kind::Open, None, None, Some(note))
     }
 
@@ -890,6 +969,7 @@ impl Writer {
             .unwrap_or(self.total_bytes);
         let mut next = Writer::start_segment(&self.dir, self.seq, self.prev, total)?;
         next.pending = std::mem::take(&mut self.pending);
+        next.journal_id = std::mem::take(&mut self.journal_id);
         next.fail = self.fail;
         let note = json!({ "previous_segment": self.segment, "previous_end": end });
         *self = next;
@@ -932,6 +1012,30 @@ impl Writer {
         self.write_record(Kind::Seal, None, None, Some(note))?;
         self.sealed = true;
         Ok(())
+    }
+
+    /// End the segment now (see [`Journal::rotate`]). A segment with only
+    /// its `open` record is left as it is: there is nothing in it to
+    /// archive yet.
+    fn rotate(&mut self) -> io::Result<()> {
+        if self.broken {
+            return self.roll("broken");
+        }
+        if self.sealed {
+            return self.roll("sealed");
+        }
+        if self.records <= 1 {
+            return Ok(());
+        }
+        self.seal()?;
+        self.roll("sealed")
+    }
+
+    /// The size of the segments in the directory, measured again.
+    fn remeasure(&mut self) {
+        if let Ok(total) = list_segments(&self.dir).and_then(|s| segments_bytes(&s)) {
+            self.total_bytes = total;
+        }
     }
 
     /// Append one line and sync it. A failure marks the segment broken (see
@@ -987,6 +1091,7 @@ impl Writer {
         self.file.sync_data()?;
         self.prev = sha384(&line);
         self.seq += 1;
+        self.records += 1;
         self.segment_bytes += bytes.len() as u64;
         self.total_bytes += bytes.len() as u64;
         Ok(())
@@ -1003,7 +1108,7 @@ fn segments_bytes(segments: &[(u64, PathBuf)]) -> io::Result<u64> {
 }
 
 /// The segment files of `dir`, oldest first.
-fn list_segments(dir: &Path) -> io::Result<Vec<(u64, PathBuf)>> {
+pub(crate) fn list_segments(dir: &Path) -> io::Result<Vec<(u64, PathBuf)>> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         let path = entry?.path();
@@ -1059,6 +1164,15 @@ struct Scan {
     pending: BTreeMap<String, Value>,
     end: PreviousEnd,
     broken_at: Option<u64>,
+    /// The id the newest readable `open` record names.
+    journal_id: Option<String>,
+}
+
+/// A new journal's id: 16 random bytes in hex.
+fn new_journal_id() -> String {
+    let mut id = [0u8; 16];
+    aws_lc_rs::rand::fill(&mut id).expect("the random generator failed");
+    hex(&id)
 }
 
 /// Read the segments from the newest one that starts with a readable `open`
@@ -1074,6 +1188,7 @@ fn scan(segments: &[(u64, PathBuf)]) -> io::Result<Scan> {
             pending: BTreeMap::new(),
             end: PreviousEnd::None,
             broken_at: None,
+            journal_id: None,
         });
     };
     let mut start = 0;
@@ -1085,9 +1200,14 @@ fn scan(segments: &[(u64, PathBuf)]) -> io::Result<Scan> {
     }
     let before = match start.checked_sub(1) {
         Some(i) => last_line_hash(&segments[i].1)?,
-        None => None,
+        // No segment before: the chain starts here, or the segments before
+        // were archived and removed. The `open` record's own `prev` is then
+        // where the local chain starts (the archive's copies carry the rest;
+        // the review tool checks the whole chain).
+        None => first_prev(&segments[start].1)?,
     };
     let mut expected_prev = before.unwrap_or(GENESIS);
+    let mut journal_id = None;
     let mut expected_seq: Option<u64> = None;
     let mut pending: BTreeMap<String, Value> = BTreeMap::new();
     let mut broken_at = None;
@@ -1125,6 +1245,12 @@ fn scan(segments: &[(u64, PathBuf)]) -> io::Result<Scan> {
             let op = record["op"].as_str().map(str::to_string);
             match (kind.as_str(), op) {
                 ("open", _) => {
+                    if let Some(id) = record["note"]["journal_id"]
+                        .as_str()
+                        .filter(|id| !id.is_empty())
+                    {
+                        journal_id = Some(id.to_string());
+                    }
                     for p in record["note"]["pending"].as_array().into_iter().flatten() {
                         if let Some(op) = p["op"].as_str() {
                             pending.insert(op.to_string(), p["event"].clone());
@@ -1166,7 +1292,41 @@ fn scan(segments: &[(u64, PathBuf)]) -> io::Result<Scan> {
         pending,
         end,
         broken_at,
+        journal_id,
     })
+}
+
+/// The `prev` of the first record of `path`, when it is a readable `open`
+/// record.
+fn first_prev(path: &Path) -> io::Result<Option<Digest>> {
+    let data = std::fs::read(path)?;
+    let (lines, _) = complete_lines(&data);
+    let Some(record) = lines
+        .first()
+        .and_then(|l| serde_json::from_slice::<Value>(l).ok())
+    else {
+        return Ok(None);
+    };
+    if record["kind"].as_str() != Some("open") {
+        return Ok(None);
+    }
+    Ok(record["prev"].as_str().and_then(unhex_digest))
+}
+
+/// A SHA-384 digest from its lowercase hex.
+fn unhex_digest(s: &str) -> Option<Digest> {
+    if s.len() != crate::digest::LEN * 2
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    let mut out = [0u8; crate::digest::LEN];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(out)
 }
 
 #[cfg(test)]

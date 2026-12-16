@@ -313,12 +313,12 @@ async fn each_handshake_is_counted_by_class_version_and_group() {
 
 /// #112: every series the service can produce exists from the start, so the
 /// first handshake of each is an increase Prometheus can see: 6 groups under
-/// TLS 1.3 for each of the five classes, and 4 classical ones under TLS 1.2
-/// for the four that may speak it.
+/// TLS 1.3 for each of the six classes, and 4 classical ones under TLS 1.2
+/// for the five that may speak it.
 #[test]
 fn every_series_exists_from_the_start() {
     let base = baseline();
-    assert_eq!(base.len(), 5 * 6 + 4 * 4);
+    assert_eq!(base.len(), 6 * 6 + 5 * 4);
     assert!(base.values().all(|&n| n == 0));
     let counts = key_exchange_counts();
     for key in base.keys() {

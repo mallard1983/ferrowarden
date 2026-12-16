@@ -963,6 +963,7 @@ pub(super) async fn status_page(
             // renewed since is not trusted until a restart.
             stores_unconfirmed: crate::durability::unconfirmed(),
             journal: ui.app.journal.status(),
+            archive: ui.app.archive_status(),
             ssh_targets_disabled: crate::api::ssh_targets::disabled_names(&ui.app).await,
             ca_renewal_due: crate::pki::startup_ca_status()
                 .filter(|c| c.renewal_due)
