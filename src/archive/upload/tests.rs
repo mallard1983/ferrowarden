@@ -47,7 +47,7 @@ async fn setup() -> Setup {
         files: tempfile::tempdir().unwrap(),
         journal: Arc::new(journal),
         log,
-        identity: Identity::from_seed(&crate::test_values::random_bytes::<32>()),
+        identity: Identity::from_seed(&crate::test_values::random_bytes::<32>()).unwrap(),
     }
 }
 
@@ -257,8 +257,8 @@ async fn an_untrusted_store_certificate_is_a_failure_not_an_upload() {
 fn recipients_files_take_comments_and_refuse_bad_lines() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("r.txt");
-    let a = Identity::from_seed(&[1u8; 32]).recipient();
-    let b = Identity::from_seed(&[2u8; 32]).recipient();
+    let a = Identity::from_seed(&[1u8; 32]).unwrap().recipient();
+    let b = Identity::from_seed(&[2u8; 32]).unwrap().recipient();
     std::fs::write(
         &path,
         format!("# ops\n{}\n\n  {}  \n", a.encode(), b.encode()),
@@ -287,6 +287,19 @@ fn recipients_files_take_comments_and_refuse_bad_lines() {
     assert!(read_recipients(&dir.path().join("missing"))
         .unwrap_err()
         .contains("cannot be read"));
+
+    // More recipients than a review can read the header of: refused.
+    let many: String = (0..=MAX_RECIPIENTS)
+        .map(|_| {
+            Identity::from_seed(&crate::test_values::random_bytes::<32>())
+                .unwrap()
+                .recipient()
+                .encode()
+                + "\n"
+        })
+        .collect();
+    std::fs::write(&path, many).unwrap();
+    assert!(read_recipients(&path).unwrap_err().contains("at most"));
 }
 
 #[test]

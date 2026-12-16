@@ -86,6 +86,9 @@ impl std::fmt::Debug for Archive {
 
 /// Read a recipients file: one `age1pq1…` per line, `#` comments and blank
 /// lines allowed, at least one recipient.
+/// The most recipients a segment is encrypted to.
+pub const MAX_RECIPIENTS: usize = 64;
+
 pub fn read_recipients(path: &Path) -> Result<Vec<Recipient>, String> {
     let text = std::fs::read_to_string(path).map_err(|e| {
         format!(
@@ -114,6 +117,16 @@ pub fn read_recipients(path: &Path) -> Result<Vec<Recipient>, String> {
             path.display()
         ));
     }
+    // Each recipient adds about 1.6 KB to every segment's header; the
+    // review reads headers of at most 1 MiB (`age::decrypt`), so a file
+    // with more recipients than this could make segments nobody reads.
+    if out.len() > MAX_RECIPIENTS {
+        return Err(format!(
+            "audit.s3.recipients_file {} holds {} recipients; at most {MAX_RECIPIENTS}",
+            path.display(),
+            out.len()
+        ));
+    }
     Ok(out)
 }
 
@@ -136,21 +149,8 @@ impl Archive {
             .credentials
             .clone()
             .ok_or("the audit archive's credentials were not loaded")?;
-        let mut roots = crate::tls::public_roots();
-        if !cfg.ca_file.trim().is_empty() {
-            let certs =
-                crate::tls::load_pem_certs(Path::new(cfg.ca_file.trim()), "audit.s3.ca_file")?;
-            crate::tls::add_roots(&mut roots, &certs)
-                .map_err(|_| "audit.s3.ca_file holds a certificate that cannot be a CA")?;
-        }
-        let tls = crate::tls::client_config(profile, crate::tls::Class::Archive, roots)?;
-        let http = crate::tls::http_client(&tls)
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(30))
-            .no_proxy()
-            .user_agent(concat!("ferrowarden/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(|_| "cannot build the audit archive's HTTP client".to_string())?;
+        let ca_file = cfg.ca_file.trim();
+        let http = s3::https_client((!ca_file.is_empty()).then(|| Path::new(ca_file)), profile)?;
         Ok(Self {
             client: s3::Client {
                 bucket: s3::Bucket {
@@ -362,7 +362,7 @@ impl Archive {
 }
 
 /// The prefix as the start of a key: empty, or ending with one `/`.
-fn prefix_with_slash(prefix: &str) -> String {
+pub(crate) fn prefix_with_slash(prefix: &str) -> String {
     if prefix.is_empty() || prefix.ends_with('/') {
         prefix.to_string()
     } else {

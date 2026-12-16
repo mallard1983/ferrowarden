@@ -6160,6 +6160,8 @@ async fn test_container_is_healthy_and_hardened() {
 /// containers of the test stack) did: its exit status, stdout and stderr.
 struct ToolRun {
     ok: bool,
+    /// The exit code, when the process exited by itself.
+    code: Option<i32>,
     /// The command was killed because its time ran out: nothing else of the
     /// run means anything then.
     timed_out: bool,
@@ -6218,6 +6220,7 @@ fn run_bounded(
         let _ = child.wait();
         Some(ToolRun {
             ok: false,
+            code: None,
             timed_out: true,
             stdout: Vec::new(),
             stderr: String::new(),
@@ -6248,6 +6251,7 @@ fn run_bounded(
     }
     Some(ToolRun {
         ok: status.success(),
+        code: status.code(),
         timed_out: false,
         stdout: stdout.unwrap_or_default(),
         stderr: String::from_utf8_lossy(&stderr.unwrap_or_default()).into_owned(),
@@ -6257,6 +6261,17 @@ fn run_bounded(
 /// Run `docker compose -f docker-compose.test.yml run --rm -T --no-deps
 /// SERVICE ARGS...` (see [`run_bounded`]). `None` when docker cannot be run.
 fn compose_run(
+    service: &str,
+    args: &[&str],
+    stdin: Option<&[u8]>,
+    limit: std::time::Duration,
+) -> Option<ToolRun> {
+    compose_run_with(&[], service, args, stdin, limit)
+}
+
+/// [`compose_run`] with `options` (such as `-e NAME=value`) before the service.
+fn compose_run_with(
+    options: &[&str],
     service: &str,
     args: &[&str],
     stdin: Option<&[u8]>,
@@ -6274,8 +6289,9 @@ fn compose_run(
             "--rm",
             "-T",
             "--no-deps",
-            service,
         ])
+        .args(options)
+        .arg(service)
         .args(args);
     run_bounded(cmd, stdin, limit)
 }
@@ -6696,6 +6712,221 @@ async fn test_audit_archive_uploads_encrypted_locked_segments() {
     let (cipher_again, _) = archive_object_plaintext_within(&key, TOOL_LIMIT)
         .expect("the object could not be read again in time");
     assert_eq!(cipher, cipher_again, "the archived object changed");
+}
+
+/// The store's container is up, found with a bounded `docker compose ps`;
+/// `false` locally when it is not (the test skips), a failure under CI.
+fn archive_store_available() -> bool {
+    let mut ps = std::process::Command::new("docker");
+    ps.current_dir(env!("CARGO_MANIFEST_DIR")).args([
+        "compose",
+        "-f",
+        "docker-compose.test.yml",
+        "ps",
+        "-q",
+        "seaweedfs",
+    ]);
+    let up = run_bounded(ps, None, std::time::Duration::from_secs(60))
+        .filter(|r| r.ok && !r.timed_out)
+        .is_some_and(|r| !String::from_utf8_lossy(&r.stdout).trim().is_empty());
+    if !up {
+        assert!(
+            std::env::var_os("GITHUB_ACTIONS").is_none(),
+            "the archive's store (seaweedfs) is not running in CI"
+        );
+        eprintln!("SKIP: docker or the archive's store (seaweedfs) is not available to this test");
+    }
+    up
+}
+
+/// `ferrowarden audit ARGS` of the image of this checkout, in a container of
+/// the test network (service `archive-review`): the reader's credentials (or
+/// the writer's, with `as_writer`), the age identity (unless `identity` is
+/// false), the internal CA and the journal directory of the first
+/// Ferrowarden, all mounted by the service. Nothing secret is on the command
+/// line: the credentials are files, named by the environment.
+fn audit_review(
+    args: &[&str],
+    as_writer: bool,
+    identity: bool,
+    limit: std::time::Duration,
+) -> ToolRun {
+    let mut options: Vec<&str> = Vec::new();
+    if as_writer {
+        options.extend([
+            "-e",
+            "FERROWARDEN_AUDIT_READER_ACCESS_KEY_ID_FILE=/secrets/archive_s3_access_key_id",
+            "-e",
+            "FERROWARDEN_AUDIT_READER_SECRET_ACCESS_KEY_FILE=/secrets/archive_s3_secret_access_key",
+        ]);
+    }
+    let mut all: Vec<&str> = args.to_vec();
+    all.extend([
+        "--endpoint",
+        "https://seaweedfs:9000",
+        "--bucket",
+        ARCHIVE_BUCKET,
+        "--prefix",
+        "ferrowarden/",
+        "--ca-file",
+        "/ca-public/ca.crt",
+        "--journal-dir",
+        "/journal",
+    ]);
+    if identity {
+        all.extend(["--identity", "/secrets/archive_age_identity"]);
+    }
+    compose_run_with(&options, "archive-review", &all, None, limit)
+        .expect("docker compose run archive-review could not be started")
+}
+
+/// `ferrowarden audit verify` and `show` (#35 part c, docs/audit-archive.md)
+/// read the archive of a running stack back: with the reader's credentials
+/// and the age identity they list, download and decrypt every segment, join
+/// the host's journal directory and check the whole chain. The report is
+/// clean, names the archived journal, ends `open` (the server is running),
+/// and `show` finds the intent and the outcome of a change made here. The
+/// writer's credentials cannot list the archive (exit 3) and no identity is
+/// a usage error (exit 2).
+///
+/// Skips on the KV stack and when docker or the store is not available (a
+/// failure under CI).
+#[tokio::test]
+async fn test_audit_review_verifies_and_shows_the_archive() {
+    let Some(env) = TestEnv::load() else { return };
+    if !env.require_native("the audit archive is configured on the native stack's first instance") {
+        return;
+    }
+    if !archive_store_available() {
+        return;
+    }
+    let before: std::collections::HashSet<String> = archive_keys_within(TOOL_LIMIT)
+        .expect("the archive could not be listed in time")
+        .into_iter()
+        .collect();
+
+    // An audit-critical change, then wait until the archive holds it.
+    let marker = format!("review-e2e-{}", uuid_like());
+    let (id, _token) = env.create_key(&marker, json!(["*"]), json!(["*"])).await;
+    env.revoke_key(&id).await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    let left = || deadline.saturating_duration_since(std::time::Instant::now());
+    let mut objects: Vec<ArchivedObject> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut pair = None;
+    'wait: loop {
+        let listed = archive_keys_within(left());
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        for key in listed.into_iter().flatten() {
+            if before.contains(&key) || !seen.insert(key.clone()) {
+                continue;
+            }
+            let got = archive_object_plaintext_within(&key, left());
+            if std::time::Instant::now() >= deadline {
+                break 'wait;
+            }
+            let Some((cipher, plain)) = got else {
+                break 'wait;
+            };
+            let records = journal_records(&key, &plain);
+            objects.push(ArchivedObject {
+                key,
+                cipher,
+                records,
+            });
+            pair = change_records(&objects, &marker);
+            if pair.is_some() {
+                break 'wait;
+            }
+        }
+        if left().is_zero() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(3).min(left())).await;
+    }
+    let (at, ..) = pair.expect("the key creation is not archived within 90 seconds");
+    // The journal id is the path element after the prefix.
+    let archived_journal = objects[at]
+        .key
+        .strip_prefix(ARCHIVE_PREFIX)
+        .and_then(|rest| rest.split('/').next())
+        .expect("a journal id in the object key")
+        .to_string();
+
+    // verify --json: clean, this journal, still open, with records.
+    let verify = audit_review(&["verify", "--json"], false, true, TOOL_LIMIT);
+    assert!(!verify.timed_out, "audit verify did not finish");
+    assert_eq!(
+        verify.code,
+        Some(0),
+        "audit verify: {}",
+        verify.stderr.lines().last().unwrap_or("")
+    );
+    let report: Value =
+        serde_json::from_slice(&verify.stdout).expect("audit verify --json prints JSON");
+    assert_eq!(report["ok"], true, "the report is clean");
+    let journal = report["journals"]
+        .as_array()
+        .expect("journals")
+        .iter()
+        .find(|j| j["journal_id"] == archived_journal.as_str())
+        .expect("the archived journal is in the report");
+    assert_eq!(journal["ok"], true);
+    assert_eq!(journal["end"], "open", "the server is running");
+    assert!(
+        journal["problems"].as_array().is_some_and(|p| p.is_empty()),
+        "no problems: {}",
+        journal["problems"]
+    );
+    assert!(
+        journal["records"].as_u64().is_some_and(|n| n > 0),
+        "the journal has records"
+    );
+    assert!(journal["segments"].as_u64().is_some_and(|n| n > 0));
+
+    // show: the change's intent and outcome, one operation.
+    let show = audit_review(
+        &["show", "--format", "jsonl", "--action", "key_create"],
+        false,
+        true,
+        TOOL_LIMIT,
+    );
+    assert!(!show.timed_out, "audit show did not finish");
+    assert_eq!(
+        show.code,
+        Some(0),
+        "audit show: {}",
+        show.stderr.lines().last().unwrap_or("")
+    );
+    let shown: Vec<Value> = String::from_utf8_lossy(&show.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("show prints JSON lines"))
+        .collect();
+    let of_marker: Vec<&Value> = shown
+        .iter()
+        .filter(|r| r.to_string().contains(&marker))
+        .collect();
+    let intent = of_marker
+        .iter()
+        .find(|r| r["kind"] == "intent")
+        .expect("show prints the intent");
+    let outcome = of_marker
+        .iter()
+        .find(|r| r["kind"] == "outcome")
+        .expect("show prints the outcome");
+    assert!(is_op_id(&intent["op"]));
+    assert_eq!(intent["op"], outcome["op"], "one operation");
+
+    // The writer's credentials cannot list the archive: unreadable (3).
+    let writer = audit_review(&["verify"], true, true, TOOL_LIMIT);
+    assert!(!writer.timed_out);
+    assert_eq!(writer.code, Some(3), "the writer cannot list the archive");
+    // No identity: a usage error (2).
+    let none = audit_review(&["verify"], false, false, TOOL_LIMIT);
+    assert!(!none.timed_out);
+    assert_eq!(none.code, Some(2), "no identity is a usage error");
 }
 
 /// A short unique suffix for names made by a test run.

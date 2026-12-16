@@ -1,6 +1,7 @@
-//! The one S3 call the archive makes: `PutObject` of a new object, signed
-//! with AWS Signature Version 4 in the `Authorization` header. Written here
-//! (some 150 lines, checked against AWS's signing test suite) rather than
+//! The S3 calls the archive makes: `PutObject` of a new object (the writer),
+//! and `ListObjectsV2` and `GetObject` (the review tool, with the reader's own
+//! credentials), signed with AWS Signature Version 4 in the `Authorization`
+//! header. Written here (checked against AWS's signing test suite) rather than
 //! taken from an SDK, to keep the dependencies small (issue #35).
 //!
 //! The upload can only add: `If-None-Match: *` makes the store refuse a key
@@ -15,7 +16,9 @@ use base64::Engine as _;
 use chrono::{DateTime, SecondsFormat, Utc};
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest as _, Sha256};
+use std::collections::HashSet;
 use std::fmt;
+use std::path::Path;
 use std::time::Duration;
 use zeroize::Zeroizing;
 
@@ -137,6 +140,39 @@ pub fn encode_path(path: &str) -> String {
     out
 }
 
+/// SigV4's URI encoding of a query name or value: every byte but the
+/// unreserved ones as `%XX` (so `/` is `%2F`, unlike in a path).
+pub fn encode_query_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// The canonical query string of `pairs`: names and values encoded, sorted by
+/// name and then value. The URL sent carries exactly this string, so what is
+/// signed is what the store reads.
+pub fn canonical_query(pairs: &[(&str, &str)]) -> String {
+    let mut encoded: Vec<(String, String)> = pairs
+        .iter()
+        .map(|(k, v)| (encode_query_component(k), encode_query_component(v)))
+        .collect();
+    encoded.sort();
+    encoded
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// The hex SHA-256 of nothing, the payload hash of a request with no body.
+const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
 /// Where the bucket is and how to sign for it.
 #[derive(Debug, Clone)]
 pub struct Bucket {
@@ -161,13 +197,50 @@ pub enum Put {
 /// Why an upload failed. Carries the status and S3's error code, never a
 /// header or the body sent.
 #[derive(Debug)]
-pub struct PutError(pub String);
+pub struct StoreError(pub String);
 
-impl fmt::Display for PutError {
+impl fmt::Display for StoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
 }
+
+/// The HTTPS client for the store: trusts the public roots and, if given,
+/// the CA in `ca_file`; no redirects, no proxy; TLS settings of the
+/// archive's class under `profile`. The store's certificate is always
+/// verified.
+pub fn https_client(
+    ca_file: Option<&Path>,
+    profile: crate::tls::Profile,
+) -> Result<reqwest::Client, String> {
+    let mut roots = crate::tls::public_roots();
+    if let Some(ca) = ca_file {
+        let certs = crate::tls::load_pem_certs(ca, "audit.s3.ca_file")?;
+        crate::tls::add_roots(&mut roots, &certs)
+            .map_err(|_| "audit.s3.ca_file holds a certificate that cannot be a CA")?;
+    }
+    let tls = crate::tls::client_config(profile, crate::tls::Class::Archive, roots)?;
+    crate::tls::http_client(&tls)
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(30))
+        .no_proxy()
+        .user_agent(concat!("ferrowarden/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|_| "cannot build the audit archive's HTTP client".to_string())
+}
+
+/// One object in a listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Object {
+    pub key: String,
+    pub size: u64,
+}
+
+/// The most of one listing page that is read.
+const LIST_PAGE_LIMIT: usize = 8 * 1024 * 1024;
+/// The most pages and objects one listing follows.
+const LIST_MAX_PAGES: usize = 100_000;
+const LIST_MAX_OBJECTS: usize = 5_000_000;
 
 /// The client: a bucket, credentials, and an HTTPS client that verifies the
 /// store's certificate.
@@ -191,7 +264,7 @@ impl Client {
         body: Vec<u8>,
         retention: Option<Retention>,
         timeout: Duration,
-    ) -> Result<Put, PutError> {
+    ) -> Result<Put, StoreError> {
         let (url, host, path) = self.locate(key)?;
         let at = Utc::now();
         let sha = Sha256::digest(&body);
@@ -240,7 +313,7 @@ impl Client {
             .header("authorization", auth)
             .send()
             .await
-            .map_err(|e| PutError(describe_send_error(&e)))?;
+            .map_err(|e| StoreError(describe_send_error(&e)))?;
         let status = resp.status();
         if status.is_success() {
             return Ok(Put::Stored);
@@ -252,16 +325,143 @@ impl Client {
         // message may echo request details).
         let text = read_capped(resp, ERROR_BODY_LIMIT).await;
         let code = xml_code(&text).unwrap_or("no error code");
-        Err(PutError(format!("the store answered {status} ({code})")))
+        Err(StoreError(format!("the store answered {status} ({code})")))
+    }
+
+    /// Every object under `prefix` (`ListObjectsV2`, following the
+    /// continuation tokens). A page that says it is cut short without giving
+    /// a token, or a token seen before, is an error, so a misbehaving store
+    /// cannot make this loop or return a listing it did not finish.
+    pub async fn list(&self, prefix: &str, timeout: Duration) -> Result<Vec<Object>, StoreError> {
+        let mut out = Vec::new();
+        let mut token: Option<String> = None;
+        let mut seen: HashSet<String> = HashSet::new();
+        for _ in 0..LIST_MAX_PAGES {
+            let mut pairs = vec![("list-type", "2"), ("prefix", prefix)];
+            if let Some(t) = &token {
+                pairs.push(("continuation-token", t.as_str()));
+            }
+            let resp = self
+                .signed_get("", &canonical_query(&pairs), &[], timeout)
+                .await?;
+            let body = read_ok_body(resp, LIST_PAGE_LIMIT).await?;
+            let page = parse_list(&body)?;
+            out.extend(page.objects);
+            if out.len() > LIST_MAX_OBJECTS {
+                return Err(StoreError("the listing holds too many objects".to_string()));
+            }
+            if !page.truncated {
+                return Ok(out);
+            }
+            let next = page.next.filter(|t| !t.is_empty()).ok_or_else(|| {
+                StoreError("the listing is cut short but gives no continuation token".to_string())
+            })?;
+            if !seen.insert(next.clone()) {
+                return Err(StoreError(
+                    "the listing repeats a continuation token".to_string(),
+                ));
+            }
+            token = Some(next);
+        }
+        Err(StoreError("the listing has too many pages".to_string()))
+    }
+
+    /// The object under `key`, at most `max_bytes` long (a longer one is an
+    /// error, not cut short). If the store gives a SHA-256 checksum with it,
+    /// the body must match.
+    pub async fn get(
+        &self,
+        key: &str,
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, StoreError> {
+        let resp = self
+            .signed_get(
+                key,
+                "",
+                &[("x-amz-checksum-mode".to_string(), "ENABLED".to_string())],
+                timeout,
+            )
+            .await?;
+        let checksum = resp
+            .headers()
+            .get("x-amz-checksum-sha256")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        // A multipart object's checksum covers its parts, not the whole.
+        let composite = resp
+            .headers()
+            .get("x-amz-checksum-type")
+            .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"COMPOSITE"));
+        let body = read_ok_body_bytes(resp, max_bytes).await?;
+        if let Some(want) = checksum.filter(|_| !composite) {
+            if STANDARD.encode(Sha256::digest(&body)) != want {
+                return Err(StoreError(
+                    "the object does not match the checksum the store gave".to_string(),
+                ));
+            }
+        }
+        Ok(body)
+    }
+
+    /// A signed `GET` of `key` (empty: the bucket) with the canonical
+    /// `query`, answered 2xx; any other status is an error with the code.
+    async fn signed_get(
+        &self,
+        key: &str,
+        query: &str,
+        extra: &[(String, String)],
+        timeout: Duration,
+    ) -> Result<reqwest::Response, StoreError> {
+        let (mut url, host, path) = self.locate(key)?;
+        if !query.is_empty() {
+            url.set_query(Some(query));
+        }
+        let at = Utc::now();
+        let mut headers: Vec<(String, String)> = vec![
+            ("host".into(), host),
+            ("x-amz-date".into(), amz_date(at)),
+            ("x-amz-content-sha256".into(), EMPTY_SHA256.into()),
+        ];
+        headers.extend(extra.iter().cloned());
+        let auth = authorization(
+            &Request {
+                method: "GET",
+                path: &path,
+                query,
+                headers: &headers,
+                payload_hash: EMPTY_SHA256,
+            },
+            &self.credentials,
+            &self.bucket.region,
+            "s3",
+            at,
+        );
+        let mut req = self.http.get(url).timeout(timeout);
+        for (k, v) in headers.iter().filter(|(k, _)| k != "host") {
+            req = req.header(k.as_str(), v.as_str());
+        }
+        let resp = req
+            .header("authorization", auth)
+            .send()
+            .await
+            .map_err(|e| StoreError(describe_send_error(&e)))?;
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(resp);
+        }
+        let text = read_capped(resp, ERROR_BODY_LIMIT).await;
+        let code = xml_code(&text).unwrap_or("no error code");
+        Err(StoreError(format!("the store answered {status} ({code})")))
     }
 
     /// The URL, the `host` header and the canonical path of `key`.
-    fn locate(&self, key: &str) -> Result<(reqwest::Url, String, String), PutError> {
+    fn locate(&self, key: &str) -> Result<(reqwest::Url, String, String), StoreError> {
         let b = &self.bucket;
         let host = b
             .endpoint
             .host_str()
-            .ok_or_else(|| PutError("the endpoint has no host".to_string()))?;
+            .ok_or_else(|| StoreError("the endpoint has no host".to_string()))?;
         let host = match b.endpoint.port() {
             Some(port) => format!("{host}:{port}"),
             None => host.to_string(),
@@ -273,7 +473,7 @@ impl Client {
         };
         let path = encode_path(&path);
         let url = reqwest::Url::parse(&format!("https://{host}{path}"))
-            .map_err(|_| PutError("the object URL could not be formed".to_string()))?;
+            .map_err(|_| StoreError("the object URL could not be formed".to_string()))?;
         Ok((url, host, path))
     }
 }
@@ -297,9 +497,9 @@ fn describe_send_error(e: &reqwest::Error) -> String {
         source = s.source();
     }
     if detail.is_empty() {
-        format!("the upload {kind}")
+        format!("the request {kind}")
     } else {
-        format!("the upload {kind}: {detail}")
+        format!("the request {kind}: {detail}")
     }
 }
 
@@ -332,4 +532,137 @@ async fn read_capped(mut resp: reqwest::Response, limit: usize) -> String {
         }
     }
     String::from_utf8_lossy(&body).into_owned()
+}
+
+/// The body of a 2xx answer, at most `limit` bytes; a longer one is an error
+/// (never a cut-short body).
+async fn read_ok_body_bytes(
+    mut resp: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, StoreError> {
+    let too_big = || {
+        StoreError(format!(
+            "the answer is longer than the {limit} bytes allowed"
+        ))
+    };
+    if resp.content_length().is_some_and(|n| n > limit as u64) {
+        return Err(too_big());
+    }
+    let mut body = Vec::new();
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if body.len() + chunk.len() > limit {
+                    return Err(too_big());
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(None) => return Ok(body),
+            Err(e) => return Err(StoreError(describe_send_error(&e))),
+        }
+    }
+}
+
+async fn read_ok_body(resp: reqwest::Response, limit: usize) -> Result<String, StoreError> {
+    String::from_utf8(read_ok_body_bytes(resp, limit).await?)
+        .map_err(|_| StoreError("the listing is not UTF-8".to_string()))
+}
+
+/// One page of a `ListObjectsV2` answer.
+struct Page {
+    objects: Vec<Object>,
+    truncated: bool,
+    next: Option<String>,
+}
+
+/// The longest text kept for one element (a key is at most 1024 bytes).
+const XML_TEXT_LIMIT: usize = 8 * 1024;
+
+/// Read a `ListBucketResult`: the `Contents` (`Key`, `Size`), `IsTruncated`
+/// and `NextContinuationToken`. Entities in keys are resolved by the parser;
+/// anything it cannot resolve is an error.
+fn parse_list(xml: &str) -> Result<Page, StoreError> {
+    use quick_xml::events::Event;
+    let bad = |what: &str| StoreError(format!("the listing could not be read ({what})"));
+    let mut reader = quick_xml::Reader::from_str(xml);
+    let mut path: Vec<String> = Vec::new();
+    let mut text = String::new();
+    let mut page = Page {
+        objects: Vec::new(),
+        truncated: false,
+        next: None,
+    };
+    let (mut key, mut size): (Option<String>, Option<u64>) = (None, None);
+    // `IsTruncated` decides whether to go on: it must be there, once.
+    let mut truncated: Option<bool> = None;
+    loop {
+        match reader.read_event().map_err(|_| bad("not valid XML"))? {
+            Event::Start(e) => {
+                if path.len() >= 6 {
+                    return Err(bad("nested too deep"));
+                }
+                path.push(e.local_name().as_ref().to_string());
+                if path[0] != "ListBucketResult" {
+                    return Err(bad("not a listing"));
+                }
+                text.clear();
+            }
+            Event::Text(t) => {
+                text.push_str(&t.xml10_content());
+            }
+            Event::CData(t) => {
+                text.push_str(&t);
+            }
+            Event::GeneralRef(r) => match r.resolve_char_ref().map_err(|_| bad("bad reference"))? {
+                Some(c) => text.push(c),
+                None => text.push(match &*r {
+                    "amp" => '&',
+                    "lt" => '<',
+                    "gt" => '>',
+                    "quot" => '"',
+                    "apos" => '\'',
+                    _ => return Err(bad("unknown entity")),
+                }),
+            },
+            Event::End(_) => {
+                let names: Vec<&str> = path.iter().map(String::as_str).collect();
+                match names.as_slice() {
+                    ["ListBucketResult", "Contents", "Key"] => key = Some(text.clone()),
+                    ["ListBucketResult", "Contents", "Size"] => {
+                        size = Some(text.trim().parse().map_err(|_| bad("bad size"))?);
+                    }
+                    ["ListBucketResult", "Contents"] => {
+                        let (Some(key), Some(size)) = (key.take(), size.take()) else {
+                            return Err(bad("an entry lacks its key or size"));
+                        };
+                        page.objects.push(Object { key, size });
+                    }
+                    ["ListBucketResult", "IsTruncated"] => {
+                        let value = match text.trim() {
+                            "true" => true,
+                            "false" => false,
+                            _ => return Err(bad("bad IsTruncated")),
+                        };
+                        if truncated.replace(value).is_some() {
+                            return Err(bad("IsTruncated given twice"));
+                        }
+                    }
+                    ["ListBucketResult", "NextContinuationToken"] => page.next = Some(text.clone()),
+                    _ => {}
+                }
+                path.pop();
+                text.clear();
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+        if text.len() > XML_TEXT_LIMIT {
+            return Err(bad("text too long"));
+        }
+    }
+    if !path.is_empty() || reader.buffer_position() == 0 {
+        return Err(bad("incomplete"));
+    }
+    page.truncated = truncated.ok_or_else(|| bad("no IsTruncated"))?;
+    Ok(page)
 }

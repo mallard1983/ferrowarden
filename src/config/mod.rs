@@ -576,6 +576,25 @@ impl ArchiveConfig {
                 "audit.s3.endpoint is set but there is no audit journal to archive: set audit.journal_dir or keys_file".to_string(),
             ));
         }
+        self.validate_location()?;
+        if self.recipients_file.is_none() {
+            return bad(
+                "recipients_file must be set: the age recipients the segments are encrypted to",
+            );
+        }
+        if !(10..=86_400).contains(&self.upload_interval_secs) {
+            return bad("upload_interval_secs must be 10 to 86400");
+        }
+        if !(1..=36_500).contains(&self.retention_days) {
+            return bad("retention_days must be 1 to 36500");
+        }
+        Ok(())
+    }
+
+    /// Where the archive is: the endpoint, region, bucket and prefix rules,
+    /// which the review (`ferrowarden audit`) checks the same way.
+    pub fn validate_location(&self) -> FerroResult<()> {
+        let bad = |m: &str| Err(FerroError::Config(format!("audit.s3.{m}")));
         self.endpoint_url()?;
         if self.region.trim().is_empty()
             || !self
@@ -606,17 +625,6 @@ impl ArchiveConfig {
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b'/'))
         {
             return bad("prefix must be letters, digits, `-`, `_`, `.` and `/`, at most 256, not starting with `/`");
-        }
-        if self.recipients_file.is_none() {
-            return bad(
-                "recipients_file must be set: the age recipients the segments are encrypted to",
-            );
-        }
-        if !(10..=86_400).contains(&self.upload_interval_secs) {
-            return bad("upload_interval_secs must be 10 to 86400");
-        }
-        if !(1..=36_500).contains(&self.retention_days) {
-            return bad("retention_days must be 1 to 36500");
         }
         Ok(())
     }

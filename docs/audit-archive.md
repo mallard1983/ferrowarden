@@ -51,7 +51,7 @@ The archive is **off** unless `audit.s3.endpoint` is set. It needs the journal (
 | `prefix` | `FERROWARDEN_AUDIT__S3__PREFIX` | `ferrowarden/` | The start of every object key: letters, digits, `-`, `_`, `.` and `/`, at most 256, not starting with `/`. Include the trailing `/` |
 | `path_style` | `FERROWARDEN_AUDIT__S3__PATH_STYLE` | `true` | `true`: `https://host/bucket/key`, which every store takes. `false`: `https://bucket.host/key` |
 | `ca_file` | `FERROWARDEN_AUDIT__S3__CA_FILE` | empty | A PEM file of extra CA certificates for the store (a private CA). The public roots are trusted as well |
-| `recipients_file` | `FERROWARDEN_AUDIT__S3__RECIPIENTS_FILE` | none, required | The age recipients file |
+| `recipients_file` | `FERROWARDEN_AUDIT__S3__RECIPIENTS_FILE` | none, required | The age recipients file: post-quantum recipients only, 1 to 64 (each adds about 1.6 KB to every segment's header) |
 | `upload_interval_secs` | `FERROWARDEN_AUDIT__S3__UPLOAD_INTERVAL_SECS` | `300` | How often the live segment is ended and everything complete is uploaded. 10 to 86400 |
 | `object_lock` | `FERROWARDEN_AUDIT__S3__OBJECT_LOCK` | `true` | Upload under Object Lock in compliance mode. `false` is for stores that have none (see [Object Lock](#object-lock)) |
 | `retention_days` | `FERROWARDEN_AUDIT__S3__RETENTION_DAYS` | `90` | Days each object is locked against deletion, counted from its upload: the least time it is kept, not when it is deleted (that takes a lifecycle rule on the bucket). 1 to 36500. Not used with `object_lock = false` |
@@ -162,7 +162,7 @@ MinIO (untested; an IAM policy attached to a user or service account used as the
 }
 ```
 
-**The reader** (the review tool, or a person fetching a segment) needs to list and read:
+**The reader** (`ferrowarden audit`, or a person fetching a segment) needs to list and read:
 
 ```json
 {
@@ -185,7 +185,37 @@ MinIO (untested; an IAM policy attached to a user or service account used as the
 
 Give the reader no write or delete right either.
 
-## Reading an archived segment
+## Reviewing the archive: `ferrowarden audit`
+
+`ferrowarden audit verify` reads the archive back, decrypts every segment, joins the segments still on the host, and checks the **whole** hash chain, which the server's start does not (see below). `ferrowarden audit show` prints the checked records. Run it where the identity is kept, a reviewer's workstation, not on the Ferrowarden host: it reads no `ferrowarden.toml`, needs no vault, and is in every release build (Linux, macOS, Windows).
+
+```sh
+export FERROWARDEN_AUDIT_READER_ACCESS_KEY_ID_FILE=~/audit/reader-id
+export FERROWARDEN_AUDIT_READER_SECRET_ACCESS_KEY_FILE=~/audit/reader-secret
+ferrowarden audit verify \
+  --endpoint https://s3.example.net --bucket ferrowarden-audit \
+  --identity ~/audit/key.txt \
+  --journal-dir ./copy-of-the-journal-dir
+```
+
+- **Sources.** `--endpoint`, `--bucket` (and `--prefix`, `--region`, `--path-style`, `--ca-file`, `--tls-profile`, with the server's defaults; each can also come from the server's `FERROWARDEN_AUDIT__S3__*` variable) name the archive; `--identity` is the age identity file. `--journal-dir` adds the segments that are still on the host: give it the journal directory, or a copy of it. Either source alone works; together they make one chain.
+- **Credentials.** The **reader's**, never the writer's: `FERROWARDEN_AUDIT_READER_ACCESS_KEY_ID` and `FERROWARDEN_AUDIT_READER_SECRET_ACCESS_KEY`, or their `_FILE` forms. Never an argument, which other users of the machine could see. The reader needs `ListBucket` on the prefix and `GetObject` (the policies above). The store's certificate is always verified.
+- **Journals.** Every start of an install continues one journal, named by its id (`journal_id`, in the object keys). The tool checks every journal it finds; `--journal ID` picks one.
+
+`verify` prints, for each journal, how many segments and records there are, the time span, how the journal ends, and then:
+
+- **Problems** (the journal cannot be trusted as it is; exit status 1): a record that does not link to the one before it (changed, removed or inserted); records missing between two segments; a segment whose name, journal or first record does not fit; a line that is not a record; a cut-off line that no later start reported; an outcome with no intent before it; an archived copy that differs from the local one; an object that cannot be decrypted with the identity, or that sits under another day than its first record; an object under `journal/` that is not an archived segment.
+- **Notes**: where the chain is checked from when the oldest segments are gone (removed after their retention by a lifecycle rule, or missing: the tool cannot tell which, so look at the date); a segment both archived and still local (an upload whose local delete did not happen; the copies must match); a cut-off line the next start reported (the process stopped during a write).
+- **Outcome unknown**: the changes whose intent was written but whose outcome was not, because the process stopped in between; the next start closed each with an `unknown` record. The change may or may not have been made: check it.
+- **Still open at the end**: intents with no outcome yet, in the newest segment. On a running server these are changes in progress; on a stopped one, the next start will close them as unknown.
+
+`--json` prints the same as one JSON object (`ok`, and per journal `journal_id`, `ok`, `segments`, `records`, `first_seq`, `last_seq`, `first_ts`, `last_ts`, `end`, `problems`, `notices`, `outcome_unknown`, `open_at_end`). Exit status: 0 no problem, 1 a problem, 2 a usage or configuration error, 3 a source that could not be read (the listing or an object refused, a store that does not answer).
+
+`show` takes the same sources and prints the records after the same check, oldest first: a table (sequence, time, kind, action, outcome, key, target, verified), or with `--format jsonl` the records exactly as written. A problem is reported on standard error and the exit status is 1; every record from the first break on is marked unverified (`VERIFIED NO`, or `"unverified": true` in JSON lines), since what follows a break cannot be told apart from something written in its place. Filters: `--since` and `--until` (an RFC 3339 time, or a `YYYY-MM-DD` day, UTC; `--until` a day includes it), `--action` (repeatable, e.g. `key_create`), `--key` (the agent key's id or name), `--target` (the target's name), `--kind` (`intent`, `outcome`, `unknown`, `event`, `open`, `seal`; repeatable; by default all but `open` and `seal`).
+
+The tool cannot prove that the newest records have not been held back: a host that stopped uploading, or a journal directory copied before its last records, looks like a shorter journal. Compare `last_ts` with when the server last ran, and watch `audit_upload_failed` and `ferrowarden_archive_pending_segments`.
+
+## Reading an archived segment by hand
 
 Download the object with your S3 tool, then decrypt it with the identity:
 
@@ -193,9 +223,9 @@ Download the object with your S3 tool, then decrypt it with the identity:
 age -d -i key.txt segment-00000000000000000001.jsonl.age > segment-00000000000000000001.jsonl
 ```
 
-The result is the JSON-lines segment described in [events.md](events.md#the-audit-journal): one record per line (`v`, `seq`, `ts`, `prev`, `kind`, `op`, `event`, `note`). Each record's `prev` is the SHA-384 of the line before it, across segments, so a missing or changed segment breaks the chain. Verifying the chain across the objects (and finding a gap) is the job of the review tool, a later part of the same work, **which is not released yet**: until then it is by hand.
+The result is the JSON-lines segment described in [events.md](events.md#the-audit-journal): one record per line (`v`, `seq`, `ts`, `prev`, `kind`, `op`, `event`, `note`). Each record's `prev` is the SHA-384 of the line before it, across segments, so a missing or changed segment breaks the chain. `ferrowarden audit verify` checks that across every object and the local segments.
 
-After segments have been archived, the **local** chain no longer starts at the first record ever written. The start does not check every segment still on the disk: it checks from the newest segment that begins with an `open` record (the last start), linked to the last line of the segment before it, or, when no segment is left before it, to that `open` record's own `prev` (segment 0 is always linked to the fixed start of the chain). A change in an older local segment, for example one of several left by an upload outage, is not found at the start. Checking the complete chain, the archive plus what is local, is the review tool's job.
+After segments have been archived, the **local** chain no longer starts at the first record ever written. The start does not check every segment still on the disk: it checks from the newest segment that begins with an `open` record (the last start), linked to the last line of the segment before it, or, when no segment is left before it, to that `open` record's own `prev` (segment 0 is always linked to the fixed start of the chain). A change in an older local segment, for example one of several left by an upload outage, is not found at the start. Checking the complete chain, the archive plus what is local, is what `ferrowarden audit verify` does.
 
 ## When it fails
 

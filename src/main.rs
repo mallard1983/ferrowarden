@@ -176,7 +176,7 @@ fn with_kv_flavour(event: SecurityEvent, flavour: Option<&str>) -> SecurityEvent
 /// What the command line asks for. Ferrowarden takes no options: configuration
 /// comes from `ferrowarden.toml` and `FERROWARDEN_*` environment variables.
 /// The subcommands are `healthcheck`, `internal-certs`, `approver`,
-/// `ui-account`, `keys` and `ssh-targets`.
+/// `ui-account`, `keys`, `ssh-targets` and `audit`.
 #[derive(Debug, PartialEq, Eq)]
 enum Cli {
     /// No arguments: run the proxy.
@@ -204,6 +204,10 @@ enum Cli {
     /// configuration as it is now, and remove one the store refuses
     /// (docs/operations.md). The arguments after `ssh-targets`.
     SshTargets(Vec<String>),
+    /// `audit verify | show ...`: read the audit archive and the journal
+    /// back and check the whole chain (docs/audit-archive.md). The arguments
+    /// after `audit`.
+    Audit(Vec<String>),
     /// An argument that is not recognised.
     Unknown(String),
 }
@@ -230,6 +234,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Cli {
         Some("ui-account") => Cli::UiLocal(args.collect()),
         Some("keys") => Cli::Keys(args.collect()),
         Some("ssh-targets") => Cli::SshTargets(args.collect()),
+        Some("audit") => Cli::Audit(args.collect()),
         Some(other) => Cli::Unknown(other.to_string()),
     }
 }
@@ -237,7 +242,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Cli {
 const USAGE: &str = "\
 Ferrowarden \u{2014} proxy authenticated API calls for agents using named vault credentials.
 
-Usage: ferrowarden [healthcheck | internal-certs | approver ... | ui-account ... | keys ... | ssh-targets ... | --help | --version]
+Usage: ferrowarden [healthcheck | internal-certs | approver ... | ui-account ... | keys ... | ssh-targets ... | audit ... | --help | --version]
 
 Ferrowarden takes no other options. Configuration comes from ferrowarden.toml
 and FERROWARDEN_* environment variables; see docs/setup.md for the full list.
@@ -312,6 +317,15 @@ Commands:
                                             (the key is made at the first
                                             start)
                  See docs/operations.md.
+  audit          Read the audit journal back and check its whole hash chain:
+                 the archive (with the reader's credentials and the age
+                 identity) and the host's journal directory. Runs on the
+                 reviewer's machine and reads no ferrowarden.toml:
+                   audit verify ...  Report problems, unknown outcomes and
+                                     open changes; exit 1 on a problem
+                   audit show ...    Print the checked records, filtered by
+                                     time, action, key or target
+                 See ferrowarden audit --help and docs/audit-archive.md.
 
 Options:
   -h, --help     Print this help and exit
@@ -336,6 +350,7 @@ async fn main() -> anyhow::Result<()> {
         Cli::UiLocal(args) => std::process::exit(ui::local_accounts::run_cli(&args)),
         Cli::Keys(args) => std::process::exit(keys::run_cli(&args)),
         Cli::SshTargets(args) => std::process::exit(ssh::targets::run_cli(&args)),
+        Cli::Audit(args) => std::process::exit(archive::review_cli::run_cli(&args).await),
         Cli::Unknown(arg) => {
             eprintln!("ferrowarden: unrecognized argument {arg:?}\n\n{USAGE}");
             std::process::exit(2);

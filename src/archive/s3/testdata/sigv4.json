@@ -55,7 +55,17 @@
     ]
    ],
    "payload_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-   "signature": "b97d918cfa904a5beff61c982a1b6f458b799221646efd99d3219ec94cdf2500"
+   "signature": "b97d918cfa904a5beff61c982a1b6f458b799221646efd99d3219ec94cdf2500",
+   "pairs": [
+    [
+     "Param2",
+     "value2"
+    ],
+    [
+     "Param1",
+     "value1"
+    ]
+   ]
   },
   {
    "name": "post-header-key-sort",
@@ -88,6 +98,46 @@
    ],
    "payload_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
    "signature": "5da7c1a2acd57cee7505fc6676e4e544621c30862966e37dddb68e92efbe5d6b"
+  },
+  {
+   "name": "get-vanilla-query-unreserved",
+   "method": "GET",
+   "path": "/",
+   "query": "-._~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz=-._~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+   "pairs": [
+    [
+     "-._~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+     "-._~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+    ]
+   ],
+   "headers": [
+    [
+     "Host",
+     "example.amazonaws.com"
+    ]
+   ],
+   "payload_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+   "signature": "9c3e54bfcdf0b19771a7f523ee5669cdf59bc7cc0884027167c21bb143a40197"
+  },
+  {
+   "name": "get-vanilla-utf8-query",
+   "method": "GET",
+   "path": "/",
+   "query": "%E1%88%B4=bar",
+   "pairs": [
+    [
+     "ሴ",
+     "bar"
+    ]
+   ],
+   "headers": [
+    [
+     "Host",
+     "example.amazonaws.com"
+    ]
+   ],
+   "payload_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+   "signature": "2cdec8eed098649ff3a119c94853b13c643bcf08f8b0a1d91e12c9027818dd04"
   }
  ],
  "access_key_id": "AKIDEXAMPLE",

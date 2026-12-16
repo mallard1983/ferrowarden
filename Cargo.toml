@@ -184,9 +184,18 @@ rustls-webpki = { version = "0.103.17", default-features = false, features = ["a
 # one back from disk, so src/pki loads those through aws-lc-rs's PqdsaKeyPair.
 # Only the features the tree already builds; nothing new is compiled.
 aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
+# The audit review (`ferrowarden audit`) decrypts archived segments with an
+# age mlkem768x25519 identity: ML-KEM-768 from its seed, which aws-lc-rs
+# cannot make, and SHAKE256 to expand the seed. Both are already built for
+# russh's key exchange.
+ml-kem = "0.3.4"
+shake = "0.1"
 # Calendar arithmetic for certificate validity (already in the tree through rcgen).
 time = { version = "0.3", default-features = false }
 russh = { version = "0.66.1", default-features = false, features = ["aws-lc-rs", "cipher-aes-gcm", "kex-ecdh", "kex-mlkem", "kex-mlkem-nistp", "kex-sntrup", "key-ecdsa", "key-mldsa", "key-rsa"] }
+# XML parser for the audit archive's S3 ListObjectsV2 answers (a real parser, not
+# string searching: keys come back entity-escaped). MIT; no features needed.
+quick-xml = { version = "0.42", default-features = false }
 
 # Process hardening of the native vault backend (PR_SET_DUMPABLE, RLIMIT_CORE).
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -203,10 +212,6 @@ libc = "0.2"
 # in-memory stream (client side is not compiled into the release binary).
 rmcp = { version = "3.11", default-features = false, features = ["server", "client", "transport-io"] }
 tempfile = "3"
-# The age encryption's tests decrypt with a test-only identity: ML-KEM-768
-# from its seed and SHAKE256 (both already built for russh's key exchange).
-ml-kem = "0.3.4"
-shake = "0.1"
 # Paused time in tests: the audit journal's bounded waits end at once
 # instead of after their real seconds.
 tokio = { version = "1", features = ["test-util"] }
