@@ -197,6 +197,26 @@ impl Docker {
         Ok(info.driver)
     }
 
+    /// Whether Docker has a network that Compose made for the project.
+    pub(crate) fn has_networks(&self, project: &str) -> Result<bool, Refusal> {
+        #[derive(serde::Deserialize)]
+        struct Network {
+            #[serde(rename = "Labels", default)]
+            labels: Option<std::collections::BTreeMap<String, String>>,
+        }
+        let body = self
+            .get("/networks")?
+            .ok_or(Refusal(reason::DOCKER_UNAVAILABLE))?;
+        let all: Vec<Network> =
+            serde_json::from_slice(&body).or(refuse(reason::DOCKER_UNAVAILABLE))?;
+        Ok(all.iter().any(|n| {
+            n.labels
+                .as_ref()
+                .and_then(|l| l.get("com.docker.compose.project"))
+                .is_some_and(|p| p == project)
+        }))
+    }
+
     /// Whether Docker has a volume of this name. One with a name that does not
     /// go into a request as it is counts as there.
     pub(crate) fn has_volume(&self, name: &str) -> Result<bool, Refusal> {

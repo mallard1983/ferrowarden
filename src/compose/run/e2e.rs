@@ -562,6 +562,24 @@ fn e2e_down_removes_the_networks_of_older_generations() {
 
 #[test]
 #[ignore = "needs the host of scripts/compose-helper-test.sh"]
+fn e2e_down_can_be_finished_later() {
+    let lab = Lab::new();
+    assert_eq!(lab.call(Action::Up), Ok(strings(&BOTH_RUN)));
+    sh(&format!(
+        "docker run -d --name other --network app_default {IMAGE} sleep 600"
+    ));
+    let networks = || sh("docker network ls --format '{{.Name}}' --filter name=app_");
+    assert_eq!(lab.call(Action::Down), Ok(vec![]));
+    assert_eq!(networks(), "app_default");
+    sh("docker rm -f other");
+    assert_eq!(lab.call(Action::Down), Ok(vec![]));
+    assert_eq!(networks(), "");
+    assert_eq!(sh("ls /var/lib/ferrowarden-compose/generations/app"), "");
+    assert_eq!(lab.call(Action::Down), Err(reason::NOT_UP));
+}
+
+#[test]
+#[ignore = "needs the host of scripts/compose-helper-test.sh"]
 fn e2e_a_volume_of_an_older_generation_in_use_counts() {
     let lab = Lab::new();
     assert_eq!(lab.call(Action::Up), Ok(strings(&BOTH_RUN)));

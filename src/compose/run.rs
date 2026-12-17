@@ -705,8 +705,8 @@ impl<'a> Helper<'a> {
                 let mut g = in_use.pop();
                 let mut others = Vec::new();
                 if action == Action::Down {
-                    // The sweep after it forgets every generation, so the
-                    // networks of each go now, those of the one in use first.
+                    // The networks of every generation go, those of the one
+                    // in use first.
                     others = generation::list(&self.base(), project)?;
                     g = g.or_else(|| others.last().cloned());
                 }
@@ -725,7 +725,14 @@ impl<'a> Helper<'a> {
                 let done = std::iter::once(&g)
                     .chain(&others)
                     .try_for_each(|g| self.docker.compose(project, &g.rendered(), args));
-                self.sweep(project)?;
+                // A network that something else is attached to stays. Then, and
+                // when Compose failed, another `down` needs the generations to
+                // finish.
+                let unfinished = action == Action::Down
+                    && (done.is_err() || self.docker.has_networks(project)?);
+                if !unfinished {
+                    self.sweep(project)?;
+                }
                 done?;
             }
             Action::Recheck => return refuse(reason::INTERNAL),
