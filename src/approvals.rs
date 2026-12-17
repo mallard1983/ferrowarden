@@ -1604,6 +1604,9 @@ pub struct Cleared {
     pub grants: Vec<GrantView>,
     /// Approvals that were approved for one operation and not used yet.
     pub approved: Vec<PendingView>,
+    /// When they were removed, read under the store's lock: a grant whose
+    /// minutes had run out by then had expired. `None`: nothing was.
+    pub at: Option<DateTime<Utc>>,
 }
 
 /// What a sweep removed.
@@ -2791,7 +2794,10 @@ impl ApprovalStore {
             })
             .map(|(id, _)| id.clone())
             .collect();
-        let mut cleared = Cleared::default();
+        let mut cleared = Cleared {
+            at: Some(Utc::now()),
+            ..Cleared::default()
+        };
         for id in ids {
             if let Some(p) = inner.pending.remove(&id) {
                 let _ = p.tx.send(wake);
@@ -3161,6 +3167,9 @@ pub struct GateTrace {
     /// How many redaction rules (`ferrowarden_redact`) applied to the answer:
     /// a number, never a rule.
     pub redact_rules: usize,
+    /// The request was about to go out with a credential or a session in it:
+    /// its event goes in the audit journal, whatever the target answered.
+    pub credential_sent: bool,
 }
 
 /// The `approval` detail of a `forward` event that was stopped by the gate, or
@@ -3888,9 +3897,11 @@ fn announce(state: &AppState, ctx: &RequestContext, view: &PendingView, token: &
         state.approvals.note_no_notifier_once();
     }
     let link = state.config.ui.approval_link(&view.id, token.as_str());
-    state
-        .events
-        .emit_with_link(requested_event(ctx, view), link);
+    let event = requested_event(ctx, view);
+    // The journal's record, like every sink's, is without the link. A note
+    // never logs, so it may be made under the lock.
+    state.journal.note(&event);
+    state.events.emit_with_link(event, link);
 }
 
 // ── Events ────────────────────────────────────────────────────────────────────
@@ -4046,25 +4057,39 @@ impl ClearCause {
     }
 }
 
+fn grant_event(action: Action, g: &GrantView) -> SecurityEvent {
+    SecurityEvent::new(action)
+        .key_named(&g.key_id, &g.key_name)
+        .credentials(&g.items)
+        .detail("grant_id", g.id.as_str())
+        .detail("approval_id", g.approval_id.as_str())
+        .detail("host", g.host.as_str())
+}
+
+/// What ended a grant that a clear removed: the clear, unless its minutes
+/// had run out before and the sweep had not come by yet.
+fn cleared_grant_event(
+    g: &GrantView,
+    cause: ClearCause,
+    removed: Option<DateTime<Utc>>,
+) -> SecurityEvent {
+    if removed.is_some_and(|at| g.expires <= at) {
+        return grant_event(Action::GrantExpired, g);
+    }
+    grant_event(Action::GrantRevoked, g).detail("cause", cause.as_str())
+}
+
 fn record_cleared(state: &AppState, cleared: Cleared, cause: ClearCause) {
     for v in &cleared.pending {
-        state.events.emit(expired_event(v, cause.as_str()));
+        state.emit_noted(expired_event(v, cause.as_str()));
     }
     // An approved one-shot nobody used: its removal is recorded like a
     // pending approval's, so that every approval can be followed to its end.
     for v in &cleared.approved {
-        state.events.emit(expired_event(v, cause.as_str()));
+        state.emit_noted(expired_event(v, cause.as_str()));
     }
     for g in &cleared.grants {
-        state.events.emit(
-            SecurityEvent::new(Action::GrantRevoked)
-                .key_named(&g.key_id, &g.key_name)
-                .credentials(&g.items)
-                .detail("grant_id", g.id.as_str())
-                .detail("approval_id", g.approval_id.as_str())
-                .detail("host", g.host.as_str())
-                .detail("cause", cause.as_str()),
-        );
+        state.emit_noted(cleared_grant_event(g, cause, cleared.at));
     }
 }
 
@@ -4102,17 +4127,10 @@ pub fn clear_all(state: &AppState, cause: ClearCause) {
 pub fn sweep_once(state: &AppState, now: DateTime<Utc>) {
     let swept = state.approvals.sweep(now);
     for v in swept.expired.iter().chain(&swept.approved) {
-        state.events.emit(expired_event(v, "timeout"));
+        state.emit_noted(expired_event(v, "timeout"));
     }
     for g in &swept.grants {
-        state.events.emit(
-            SecurityEvent::new(Action::GrantExpired)
-                .key_named(&g.key_id, &g.key_name)
-                .credentials(&g.items)
-                .detail("grant_id", g.id.as_str())
-                .detail("approval_id", g.approval_id.as_str())
-                .detail("host", g.host.as_str()),
-        );
+        state.emit_noted(grant_event(Action::GrantExpired, g));
     }
 }
 

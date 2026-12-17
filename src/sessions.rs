@@ -692,6 +692,9 @@ pub struct Removed {
     pub key_id: String,
     pub key_name: String,
     pub name: String,
+    /// Its lifetime had run out before it was removed: whatever removed it,
+    /// it ended by expiring.
+    pub expired: bool,
 }
 
 /// The captured sessions of every agent key. In memory only: nothing is
@@ -777,6 +780,7 @@ impl SessionStore {
                     key_id: slot.0.clone(),
                     key_name: old.key_name.clone(),
                     name: slot.1.clone(),
+                    expired: true,
                 });
         }
         map.insert(
@@ -903,6 +907,7 @@ impl SessionStore {
             key_id: slot.0,
             key_name: e.key_name.clone(),
             name: slot.1,
+            expired: false,
         })
     }
 
@@ -948,19 +953,19 @@ impl SessionStore {
     }
 
     /// Remove every session of the key.
-    pub fn clear_key(&self, key_id: &str) -> Vec<Removed> {
-        self.drain(|(key, _), _| key == key_id)
+    pub fn clear_key(&self, key_id: &str, now: DateTime<Utc>) -> Vec<Removed> {
+        self.drain(|(key, _), _| key == key_id, false, now)
     }
 
     /// Remove every session of every key, and start a new generation: a
     /// capture still in flight from before is not stored.
-    pub fn clear_all(&self) -> Vec<Removed> {
-        self.drain_and(|_, _| true, true)
+    pub fn clear_all(&self, now: DateTime<Utc>) -> Vec<Removed> {
+        self.drain(|_, _| true, true, now)
     }
 
     /// Remove the sessions that have expired.
     pub fn sweep(&self, now: DateTime<Utc>) -> Vec<Removed> {
-        let mut removed = self.drain(|_, e| e.expires <= now);
+        let mut removed = self.drain(|_, e| e.expires <= now, false, now);
         let _map = self.lock();
         removed.append(
             &mut self
@@ -971,14 +976,11 @@ impl SessionStore {
         removed
     }
 
-    fn drain(&self, pick: impl FnMut(&(String, String), &Entry) -> bool) -> Vec<Removed> {
-        self.drain_and(pick, false)
-    }
-
-    fn drain_and(
+    fn drain(
         &self,
         mut pick: impl FnMut(&(String, String), &Entry) -> bool,
         new_generation: bool,
+        now: DateTime<Utc>,
     ) -> Vec<Removed> {
         let mut map = self.lock();
         if new_generation {
@@ -997,6 +999,7 @@ impl SessionStore {
                     key_id: slot.0,
                     key_name: e.key_name.clone(),
                     name: slot.1,
+                    expired: e.expires <= now,
                 })
             })
             .collect();
@@ -1041,9 +1044,15 @@ impl DeleteCause {
 }
 
 /// Record one removed session: a `session_delete` event with the key, the
-/// session name and the cause. One event per session, never the value.
+/// session name and the cause. One event per session, never the value. One
+/// that had expired and was not swept yet ended by expiring, whatever removed
+/// it, and is recorded as that.
 pub fn emit_deleted(state: &AppState, removed: &Removed, cause: DeleteCause) {
-    state.events.emit(
+    if removed.expired {
+        emit_expired(state, removed);
+        return;
+    }
+    state.emit_noted(
         SecurityEvent::new(Action::SessionDelete)
             .key_named(&removed.key_id, &removed.key_name)
             .detail_str("session", &removed.name)
@@ -1051,10 +1060,18 @@ pub fn emit_deleted(state: &AppState, removed: &Removed, cause: DeleteCause) {
     );
 }
 
+fn emit_expired(state: &AppState, removed: &Removed) {
+    state.emit_noted(
+        SecurityEvent::new(Action::SessionExpire)
+            .key_named(&removed.key_id, &removed.key_name)
+            .detail_str("session", &removed.name),
+    );
+}
+
 /// Remove every session of a key (revoked, or its policy changed) and record
 /// each removal.
 pub fn clear_key(state: &AppState, key_id: &str, cause: DeleteCause) {
-    for removed in state.sessions.clear_key(key_id) {
+    for removed in state.sessions.clear_key(key_id, Utc::now()) {
         emit_deleted(state, &removed, cause);
     }
 }
@@ -1062,7 +1079,7 @@ pub fn clear_key(state: &AppState, key_id: &str, cause: DeleteCause) {
 /// Remove every session of every key (the vault was locked) and record each
 /// removal.
 pub fn clear_all(state: &AppState, cause: DeleteCause) {
-    for removed in state.sessions.clear_all() {
+    for removed in state.sessions.clear_all(Utc::now()) {
         emit_deleted(state, &removed, cause);
     }
 }
@@ -1070,11 +1087,7 @@ pub fn clear_all(state: &AppState, cause: DeleteCause) {
 /// Remove the expired sessions and record each as `session_expire`.
 pub fn sweep_once(state: &AppState, now: DateTime<Utc>) {
     for removed in state.sessions.sweep(now) {
-        state.events.emit(
-            SecurityEvent::new(Action::SessionExpire)
-                .key_named(&removed.key_id, &removed.key_name)
-                .detail_str("session", &removed.name),
-        );
+        emit_expired(state, &removed);
     }
 }
 

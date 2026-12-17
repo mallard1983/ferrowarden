@@ -41,7 +41,7 @@ struct Setup {
 async fn setup() -> Setup {
     let dir = tempfile::tempdir().unwrap();
     let log = Arc::new(EventLog::buffer_only(100));
-    let (journal, _) = Journal::open(dir.path(), 1 << 30, log.clone()).unwrap();
+    let (journal, _) = crate::journal::test_util::open(dir.path(), 1 << 30, log.clone()).unwrap();
     Setup {
         dir,
         files: tempfile::tempdir().unwrap(),

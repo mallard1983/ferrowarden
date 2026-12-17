@@ -287,7 +287,13 @@ impl UiState {
         if let Some(account) = account {
             event = event.detail("account", account);
         }
-        self.app.events.emit(event);
+        // A sign-in goes in the audit journal; a refused one does not, or
+        // anybody who can reach the login page could fill it.
+        if outcome == Outcome::Success {
+            self.app.emit_noted(event);
+        } else {
+            self.app.events.emit(event);
+        }
     }
 
     fn locked_event(&self, ctx: &RequestContext, by: LockedBy, provider: Option<Provider>) {
@@ -2357,7 +2363,7 @@ pub async fn logout_post(
     if let Some(own) = cookie_value(headers, PENDING_COOKIE) {
         lock(&ui.pending).clear_if(own);
     }
-    ui.app.events.emit(
+    ui.app.emit_noted(
         SecurityEvent::new(Action::UiLogout)
             .request(&ctx)
             .status(StatusCode::SEE_OTHER.as_u16()),

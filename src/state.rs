@@ -398,6 +398,16 @@ impl AppState {
         }
     }
 
+    /// Emit an event that also gets a record of its own in the audit journal
+    /// ([`Journal::note`](crate::journal::Journal::note)): the changes of
+    /// state nobody waits for an answer to, and the sign-ins. Which events
+    /// those are is in docs/events.md, "Event by event". Never blocks, never
+    /// logs, refuses nothing.
+    pub fn emit_noted(&self, event: SecurityEvent) {
+        self.journal.note(&event);
+        self.events.emit(event);
+    }
+
     /// Validate a bearer token and return the matching key entry if found.
     /// Hashes the token before lookup — never does a plaintext comparison.
     /// Both hashes are computed every time, so the time does not say whether

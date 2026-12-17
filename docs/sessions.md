@@ -237,7 +237,7 @@ Scrubbing is exact-value matching, plus a structural pass for JSON bodies that e
 | The key's policy was changed with `PATCH /v1/admin/keys/{id}` (or in the admin UI) | `key_policy_change` |
 | The vault locked, for any reason | `vault_lock` |
 | **Any** credential the session was captured with (the login used it, approval or not) is gone from the vault, replaced by another item of the same name, no longer bound to the session's host (its URIs changed), hidden from the key by its policy, or set to ask for the master password again. Found at the next vault sync, or, for an item that needed approval, when the session is used | `source_changed` |
-| The lifetime ran out | `session_expire` event, from the sweep |
+| The lifetime ran out | `session_expire` event, from the sweep, or from the key change or vault lock that removed it first |
 | Ferrowarden restarted | nothing: sessions are kept in memory only and never written to disk |
 
 A bulk removal records **one `session_delete` event per session**.
@@ -273,7 +273,7 @@ Events carry the session **name** and outcomes, never a value. See [events.md](e
 |---|---|
 | `session_capture` | One per `capture` entry: key, name, target host, `success` or `failure`, and on failure the status (`details.status`, reason `capture_failed`). |
 | `session_use` | One per forward that used a session: key, names, host, outcome. Also on `unknown_session` and `session_host_not_allowed`. |
-| `session_expire` | A session removed by the sweep. |
+| `session_expire` | A session whose lifetime ran out was removed. |
 | `session_delete` | A session removed by the agent, a key revoke, a policy change or the vault locking, with the `cause`. |
 
 The `forward` event also lists the session names in `ferrowarden.sessions`, apart from the vault credentials in `ferrowarden.credentials`.

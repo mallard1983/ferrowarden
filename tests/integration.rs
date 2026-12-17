@@ -6919,6 +6919,34 @@ async fn test_audit_review_verifies_and_shows_the_archive() {
     assert!(is_op_id(&intent["op"]));
     assert_eq!(intent["op"], outcome["op"], "one operation");
 
+    // A forward that sends a credential is in the journal when it is answered
+    // (#136); one with none is not.
+    let used = format!("/api/data/used-{marker}");
+    let resp = env
+        .forward(
+            "GET",
+            &used,
+            json!({ "Authorization": "Bearer {{vault:test_bearer}}" }),
+            None,
+        )
+        .await;
+    assert_eq!(resp.status(), 200, "the forward with a credential");
+    let plain = format!("/api/data/plain-{marker}");
+    let resp = env.forward("GET", &plain, json!({}), None).await;
+    assert_eq!(resp.status(), 200, "the forward without one");
+    let show = audit_review(
+        &["show", "--format", "jsonl", "--action", "forward"],
+        false,
+        true,
+        TOOL_LIMIT,
+    );
+    assert!(!show.timed_out, "audit show did not finish");
+    assert_eq!(show.code, Some(0), "audit show of the forwards");
+    let shown = String::from_utf8_lossy(&show.stdout);
+    let of_marker: Vec<&str> = shown.lines().filter(|l| l.contains(&marker)).collect();
+    assert_eq!(of_marker.len(), 1, "one of the two forwards is recorded");
+    assert!(of_marker[0].contains(&format!("used-{marker}")));
+
     // The writer's credentials cannot list the archive: unreadable (3).
     let writer = audit_review(&["verify"], true, true, TOOL_LIMIT);
     assert!(!writer.timed_out);

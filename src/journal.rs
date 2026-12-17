@@ -34,6 +34,19 @@
 //! Every failure is counted, logged, reported as `journal_failed` and shown in
 //! the status until a write works again.
 //!
+//! **Notes.** What is not a change somebody asks for, or must never be held up
+//! (a forward that sent a credential, an expiry, a sign-in), gets one record
+//! with no intent ([`Journal::note`], [`Journal::note_forward`]). A note
+//! refuses nothing: one that cannot be written is counted and alarmed. Notes
+//! may take at most [`NOTE_QUEUE`] places of the queue, so they never crowd
+//! out a change, and they are in the queue's order: a change whose outcome is
+//! on the disk has every note queued before it on the disk too, or its failure
+//! was alarmed.
+//!
+//! **Batches.** The writer takes the records that wait together (at most
+//! [`BATCH_MAX`]), writes them and syncs once. Each caller is answered after
+//! the sync; a batch that fails fails for every record in it.
+//!
 //! **The chain.** Each record is one JSON line holding the SHA-384 of the line
 //! before it (`prev`), across segment files, from the first record ever
 //! written (whose `prev` is 48 zero bytes). A line that was changed, removed
@@ -60,7 +73,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -93,6 +106,21 @@ pub const WRITE_WAIT: Duration = Duration::from_secs(10);
 /// How many records may wait for the writer thread; past that the journal
 /// counts as failing.
 const QUEUE_LEN: usize = 1024;
+
+/// How many of the [`QUEUE_LEN`] places notes may take: the rest is kept for
+/// the changes, which are refused when their intent finds no place.
+const NOTE_QUEUE: usize = QUEUE_LEN / 2;
+
+/// How long a forward waits for its note before it is answered anyway.
+const NOTE_WAIT: Duration = Duration::from_secs(2);
+
+/// The most records written with one sync.
+const BATCH_MAX: usize = 256;
+
+/// A batch takes no more records once their events are this many bytes
+/// together. A segment is only ended between batches, so this bounds how far
+/// one passes [`SEGMENT_MAX_BYTES`]: the review tool refuses one much larger.
+const BATCH_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 /// The lock file in the journal directory.
 pub const LOCK_FILE: &str = "journal.lock";
@@ -176,16 +204,95 @@ struct Health {
     /// The number in the name of the segment being written: every segment
     /// numbered below it is complete, and can be archived.
     live: AtomicU64,
+    /// Notes in the queue.
+    notes: AtomicUsize,
+}
+
+/// What a failed write raises: a count, and at most once a minute a log line
+/// and a `journal_failed` event. Shared with the writer thread, which raises
+/// it for the records nobody waits for.
+struct Alarm {
+    events: Arc<EventLog>,
+    failures: AtomicU64,
+    last: Mutex<Option<Instant>>,
+    /// The action of a note that found no place in the queue, to be reported
+    /// by the writer thread (a note may be made under a lock, where nothing
+    /// may be logged).
+    lost_note: Mutex<Option<Action>>,
+}
+
+impl Alarm {
+    fn new(events: Arc<EventLog>) -> Self {
+        Self {
+            events,
+            failures: AtomicU64::new(0),
+            last: Mutex::new(None),
+            lost_note: Mutex::new(None),
+        }
+    }
+
+    /// A write failed. The error text is the operating system's and names no
+    /// value.
+    fn raise(&self, action: Action, error: &io::Error) {
+        self.failures.fetch_add(1, Ordering::Relaxed);
+        self.report(action, error);
+    }
+
+    fn report(&self, action: Action, error: &io::Error) {
+        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        if last.is_some_and(|t| t.elapsed() < ALARM_INTERVAL) {
+            return;
+        }
+        *last = Some(Instant::now());
+        drop(last);
+        tracing::error!(
+            action = action.as_str(),
+            "the audit journal could not be written ({error}): changes that widen access are refused until it can"
+        );
+        self.events.emit(
+            SecurityEvent::new(Action::JournalFailed)
+                .outcome(Outcome::Failure)
+                .detail("for_action", action.as_str())
+                .detail("failures", self.failures.load(Ordering::Relaxed)),
+        );
+    }
+
+    /// A note found no place: counted now, reported by the writer thread.
+    fn note_lost(&self, action: Action) {
+        self.failures.fetch_add(1, Ordering::Relaxed);
+        *self
+            .lost_note
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(action);
+    }
+
+    fn report_lost_note(&self) {
+        let lost = self
+            .lost_note
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(action) = lost {
+            self.report(action, &io::Error::other("the journal's queue is full"));
+        }
+    }
+}
+
+/// A record for the writer thread.
+struct Append {
+    kind: Kind,
+    op: Option<String>,
+    action: Action,
+    value: Value,
+    /// It counts against [`NOTE_QUEUE`].
+    note: bool,
+    /// None: nobody waits, the writer thread raises the alarm itself.
+    reply: Option<oneshot::Sender<io::Result<()>>>,
 }
 
 /// One piece of work for the writer thread.
 enum Job {
-    Append {
-        kind: Kind,
-        op: Option<String>,
-        value: Value,
-        reply: Option<oneshot::Sender<io::Result<()>>>,
-    },
+    Append(Append),
     Seal {
         reply: oneshot::Sender<io::Result<()>>,
     },
@@ -219,13 +326,11 @@ pub struct Journal {
     /// journals never share a key.
     journal_id: String,
     health: Arc<Health>,
-    events: Arc<EventLog>,
+    alarm: Arc<Alarm>,
     warn_bytes: u64,
-    failures: AtomicU64,
     /// The size warning was logged and the size has not dropped under the
     /// limit since.
     size_warned: AtomicBool,
-    last_alarm: Mutex<Option<Instant>>,
     /// The directory's lock, held for the life of the process: no second
     /// process writes the same journal.
     _dir_lock: Option<File>,
@@ -260,11 +365,9 @@ impl Journal {
             dir: None,
             journal_id: String::new(),
             health: Arc::new(Health::default()),
-            events,
+            alarm: Arc::new(Alarm::new(events)),
             warn_bytes: u64::MAX,
-            failures: AtomicU64::new(0),
             size_warned: AtomicBool::new(false),
-            last_alarm: Mutex::new(None),
             _dir_lock: None,
         }
     }
@@ -291,11 +394,12 @@ impl Journal {
         let journal_id = writer.journal_id.clone();
         let writer = Arc::new(Mutex::new(writer));
         let (queue, jobs) = std::sync::mpsc::sync_channel(QUEUE_LEN);
+        let alarm = Arc::new(Alarm::new(events));
         {
-            let (writer, health) = (writer.clone(), health.clone());
+            let (writer, health, alarm) = (writer.clone(), health.clone(), alarm.clone());
             std::thread::Builder::new()
                 .name("audit-journal".to_string())
-                .spawn(move || run_writer(&writer, &health, &jobs))?;
+                .spawn(move || run_writer(&writer, &health, &alarm, &jobs))?;
         }
         let journal = Self {
             queue: Some(queue),
@@ -303,11 +407,9 @@ impl Journal {
             dir: Some(dir.to_path_buf()),
             journal_id,
             health,
-            events,
+            alarm,
             warn_bytes,
-            failures: AtomicU64::new(0),
             size_warned: AtomicBool::new(false),
-            last_alarm: Mutex::new(None),
             _dir_lock: Some(dir_lock),
         };
         journal.warn_if_over_limit();
@@ -325,7 +427,7 @@ impl Journal {
         }
         let weak = Arc::downgrade(self);
         let busy = Arc::new(AtomicBool::new(false));
-        self.events.attach_tap(Box::new(move |event| {
+        self.alarm.events.attach_tap(Box::new(move |event| {
             let Some(journal) = weak.upgrade() else {
                 return;
             };
@@ -356,7 +458,7 @@ impl Journal {
 
     /// How many writes failed (or did not finish in time) since the start.
     pub fn failures(&self) -> u64 {
-        self.failures.load(Ordering::Relaxed)
+        self.alarm.failures.load(Ordering::Relaxed)
     }
 
     /// Whether the last write failed, or one is stalled.
@@ -539,6 +641,70 @@ impl Journal {
         }
     }
 
+    /// Write one record of something that is refused and held up by nothing:
+    /// an expiry, a revocation that followed from another change, a sign-in.
+    /// It is queued, in order, and not waited for. Never blocks and never
+    /// logs, so it may be called under a lock; a note that cannot be written
+    /// is counted and alarmed by the writer thread.
+    pub fn note(&self, event: &SecurityEvent) {
+        self.queue_note(event, None);
+    }
+
+    /// [`note`](Self::note) for a forward that sent a credential: waited for,
+    /// so that the answer comes after the record, but for at most
+    /// [`NOTE_WAIT`], and not at all while the journal is failing. The forward
+    /// is answered either way: the credential has been used.
+    pub async fn note_forward(&self, event: &SecurityEvent) {
+        if !self.is_on() {
+            return;
+        }
+        if self.is_failing() {
+            self.note(event);
+            return;
+        }
+        let (reply, answer) = oneshot::channel();
+        if !self.queue_note(event, Some(reply)) {
+            return;
+        }
+        match self.wait_for(answer, NOTE_WAIT).await {
+            Ok(()) => self.warn_if_over_limit(),
+            Err(e) => self.alarm(event.event.action, &e),
+        }
+    }
+
+    /// Queue a note, if there is a place for it.
+    fn queue_note(
+        &self,
+        event: &SecurityEvent,
+        reply: Option<oneshot::Sender<io::Result<()>>>,
+    ) -> bool {
+        let Some(queue) = &self.queue else {
+            return false;
+        };
+        let action = event.event.action;
+        let Ok(value) = to_value(event) else {
+            self.alarm.note_lost(action);
+            return false;
+        };
+        let placed = self.health.notes.fetch_add(1, Ordering::AcqRel) < NOTE_QUEUE
+            && queue
+                .try_send(Job::Append(Append {
+                    kind: Kind::Event,
+                    op: None,
+                    action,
+                    value,
+                    note: true,
+                    reply,
+                }))
+                .is_ok();
+        if !placed {
+            self.health.notes.fetch_sub(1, Ordering::AcqRel);
+            self.health.failing.store(true, Ordering::Relaxed);
+            self.alarm.note_lost(action);
+        }
+        placed
+    }
+
     /// End the current segment with a `seal` record: the clean stop. Waits
     /// at most [`WRITE_WAIT`]; a failure is alarmed like any other write.
     pub async fn seal(&self) -> io::Result<()> {
@@ -616,12 +782,14 @@ impl Journal {
         };
         let value = to_value(event)?;
         let (reply, answer) = oneshot::channel();
-        let job = Job::Append {
+        let job = Job::Append(Append {
             kind,
             op,
+            action: event.event.action,
             value,
+            note: false,
             reply: Some(reply),
-        };
+        });
         let result = match queue.try_send(job) {
             Ok(()) => self.wait_for(answer, wait).await,
             Err(e) => Err(self.not_queued(&e)),
@@ -640,12 +808,14 @@ impl Journal {
         let Ok(value) = to_value(event) else {
             return;
         };
-        let job = Job::Append {
+        let job = Job::Append(Append {
             kind,
             op,
+            action: event.event.action,
             value,
+            note: false,
             reply: None,
-        };
+        });
         if let Err(e) = queue.try_send(job) {
             let e = self.not_queued(&e);
             self.alarm(event.event.action, &e);
@@ -684,45 +854,52 @@ impl Journal {
 
     /// A write failed: counted, and (at most once a minute) logged and
     /// reported as `journal_failed`. The writer (or the wait) marks the
-    /// journal failing. The error text is the operating system's and names no
-    /// value.
+    /// journal failing.
     fn alarm(&self, action: Action, error: &io::Error) {
-        self.failures.fetch_add(1, Ordering::Relaxed);
-        let mut last = self
-            .last_alarm
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if last.is_some_and(|t| t.elapsed() < ALARM_INTERVAL) {
-            return;
-        }
-        *last = Some(Instant::now());
-        drop(last);
-        tracing::error!(
-            action = action.as_str(),
-            "the audit journal could not be written ({error}): changes that widen access are refused until it can"
-        );
-        self.events.emit(
-            SecurityEvent::new(Action::JournalFailed)
-                .outcome(Outcome::Failure)
-                .detail("for_action", action.as_str())
-                .detail("failures", self.failures()),
-        );
+        self.alarm.raise(action, error);
     }
 }
 
-/// The writer thread: one job at a time, in the order they were queued, until
-/// the journal is dropped. The health is set after each job, so it follows
-/// the order of the writes.
-fn run_writer(writer: &Mutex<Writer>, health: &Health, jobs: &Receiver<Job>) {
-    while let Ok(job) = jobs.recv() {
+/// `first` and the records that wait behind it, up to [`BATCH_MAX`] and
+/// [`BATCH_MAX_BYTES`]. A job that is not a record ends the batch and is put
+/// in `next`.
+fn gather(first: Append, jobs: &Receiver<Job>, next: &mut Option<Job>) -> Vec<Append> {
+    let mut bytes = encoded_len(&first.value);
+    let mut batch = vec![first];
+    while batch.len() < BATCH_MAX && bytes < BATCH_MAX_BYTES {
+        match jobs.try_recv() {
+            Ok(Job::Append(more)) => {
+                bytes += encoded_len(&more.value);
+                batch.push(more);
+            }
+            Ok(other) => {
+                *next = Some(other);
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    batch
+}
+
+/// The writer thread: the jobs in the order they were queued, until the
+/// journal is dropped. The records that wait together are written with one
+/// sync. The health is set after each write, so it follows the order of the
+/// writes, and before anybody is answered.
+fn run_writer(writer: &Mutex<Writer>, health: &Health, alarm: &Alarm, jobs: &Receiver<Job>) {
+    // What was taken from the queue while a batch was gathered and is not a
+    // record: it comes after that batch.
+    let mut next: Option<Job> = None;
+    while let Some(job) = next.take().or_else(|| jobs.recv().ok()) {
         let mut w = lock(writer);
+        let mut batch = Vec::new();
         let (result, reply) = match job {
-            Job::Append {
-                kind,
-                op,
-                value,
-                reply,
-            } => (w.append(kind, op.as_deref(), value), reply),
+            Job::Append(first) => {
+                batch = gather(first, jobs, &mut next);
+                let notes = batch.iter().filter(|a| a.note).count();
+                health.notes.fetch_sub(notes, Ordering::AcqRel);
+                (w.append(&batch), None)
+            }
             Job::Seal { reply } => (w.seal(), Some(reply)),
             Job::Rotate { reply } => (w.rotate(), Some(reply)),
             Job::Remeasure => {
@@ -743,9 +920,44 @@ fn run_writer(writer: &Mutex<Writer>, health: &Health, jobs: &Receiver<Job>) {
             Err(_) => health.failing.store(true, Ordering::Relaxed),
         }
         drop(w);
+        for record in batch {
+            let one = match &result {
+                Ok(()) => Ok(()),
+                Err(e) => Err(io::Error::new(e.kind(), e.to_string())),
+            };
+            match (record.reply, one) {
+                (Some(reply), one) => {
+                    let _ = reply.send(one);
+                }
+                (None, Err(e)) => alarm.raise(record.action, &e),
+                (None, Ok(())) => {}
+            }
+        }
         if let Some(reply) = reply {
             let _ = reply.send(result);
         }
+        alarm.report_lost_note();
+    }
+}
+
+/// How many bytes `value` is as JSON, without writing it anywhere.
+fn encoded_len(value: &Value) -> usize {
+    struct Count(usize);
+    impl Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    // A value that cannot be written ends the batch: the write itself will
+    // say what is wrong with it.
+    match serde_json::to_writer(&mut count, value) {
+        Ok(()) => count.0,
+        Err(_) => BATCH_MAX_BYTES,
     }
 }
 
@@ -984,7 +1196,9 @@ impl Writer {
         self.write_open(note)
     }
 
-    fn append(&mut self, kind: Kind, op: Option<&str>, event: Value) -> io::Result<()> {
+    /// Append `batch` with one sync: all of it is on the disk, or none of it
+    /// counts (the segment is cut back to its last synced record).
+    fn append(&mut self, batch: &[Append]) -> io::Result<()> {
         if self.broken {
             self.roll("broken")?;
         } else if self.sealed {
@@ -992,11 +1206,21 @@ impl Writer {
         } else if self.segment_bytes >= SEGMENT_MAX_BYTES {
             self.roll("full")?;
         }
-        self.write_record(kind, op, Some(event.clone()), None)?;
-        if let Some(op) = op {
-            match kind {
+        let records: Vec<Record<'_>> = batch
+            .iter()
+            .map(|a| Record {
+                kind: a.kind,
+                op: a.op.as_deref(),
+                event: Some(&a.value),
+                note: None,
+            })
+            .collect();
+        self.write_records(&records)?;
+        for a in batch {
+            let Some(op) = &a.op else { continue };
+            match a.kind {
                 Kind::Intent => {
-                    self.pending.insert(op.to_string(), event);
+                    self.pending.insert(op.clone(), a.value.clone());
                 }
                 Kind::Outcome | Kind::Unknown => {
                     self.pending.remove(op);
@@ -1046,8 +1270,7 @@ impl Writer {
         }
     }
 
-    /// Append one line and sync it. A failure marks the segment broken (see
-    /// [`roll`](Self::roll)); the writer thread marks the journal failing.
+    /// Append one record and sync it.
     fn write_record(
         &mut self,
         kind: Kind,
@@ -1055,55 +1278,76 @@ impl Writer {
         event: Option<Value>,
         note: Option<Value>,
     ) -> io::Result<()> {
-        let result = self.write_line(kind, op, event, note);
+        self.write_records(&[Record {
+            kind,
+            op,
+            event: event.as_ref(),
+            note: note.as_ref(),
+        }])
+    }
+
+    /// Append `records` and sync once. A failure marks the segment broken (see
+    /// [`roll`](Self::roll)); the writer thread marks the journal failing.
+    fn write_records(&mut self, records: &[Record<'_>]) -> io::Result<()> {
+        let result = self.write_lines(records);
         if result.is_err() {
             self.broken = true;
         }
         result
     }
 
-    fn write_line(
-        &mut self,
-        kind: Kind,
-        op: Option<&str>,
-        event: Option<Value>,
-        note: Option<Value>,
-    ) -> io::Result<()> {
+    /// The state moves on only after the sync: until then the last synced
+    /// record is the chain's end.
+    fn write_lines(&mut self, records: &[Record<'_>]) -> io::Result<()> {
         if self.fail {
             return Err(io::Error::other("a test made this write fail"));
         }
-        let mut record = serde_json::Map::new();
-        record.insert("v".into(), json!(VERSION));
-        record.insert("seq".into(), json!(self.seq));
-        record.insert(
-            "ts".into(),
-            json!(Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)),
-        );
-        record.insert("prev".into(), json!(hex(&self.prev)));
-        record.insert("kind".into(), json!(kind.as_str()));
-        if let Some(op) = op {
-            record.insert("op".into(), json!(op));
+        let (mut seq, mut prev) = (self.seq, self.prev);
+        let mut bytes = Vec::new();
+        for r in records {
+            let mut record = serde_json::Map::new();
+            record.insert("v".into(), json!(VERSION));
+            record.insert("seq".into(), json!(seq));
+            record.insert(
+                "ts".into(),
+                json!(Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)),
+            );
+            record.insert("prev".into(), json!(hex(&prev)));
+            record.insert("kind".into(), json!(r.kind.as_str()));
+            if let Some(op) = r.op {
+                record.insert("op".into(), json!(op));
+            }
+            if let Some(event) = r.event {
+                record.insert("event".into(), event.clone());
+            }
+            if let Some(note) = r.note {
+                record.insert("note".into(), note.clone());
+            }
+            let line = serde_json::to_vec(&Value::Object(record)).map_err(|e| {
+                io::Error::other(format!("a journal record could not be serialized: {e}"))
+            })?;
+            prev = sha384(&line);
+            seq += 1;
+            bytes.extend_from_slice(&line);
+            bytes.push(b'\n');
         }
-        if let Some(event) = event {
-            record.insert("event".into(), event);
-        }
-        if let Some(note) = note {
-            record.insert("note".into(), note);
-        }
-        let line = serde_json::to_vec(&Value::Object(record)).map_err(|e| {
-            io::Error::other(format!("a journal record could not be serialized: {e}"))
-        })?;
-        let mut bytes = line.clone();
-        bytes.push(b'\n');
         self.file.write_all(&bytes)?;
         self.file.sync_data()?;
-        self.prev = sha384(&line);
-        self.seq += 1;
-        self.records += 1;
+        self.records += seq - self.seq;
+        self.prev = prev;
+        self.seq = seq;
         self.segment_bytes += bytes.len() as u64;
         self.total_bytes += bytes.len() as u64;
         Ok(())
     }
+}
+
+/// What one line of the journal holds, besides its place in the chain.
+struct Record<'a> {
+    kind: Kind,
+    op: Option<&'a str>,
+    event: Option<&'a Value>,
+    note: Option<&'a Value>,
 }
 
 /// The size of `segments` together.
@@ -1338,6 +1582,32 @@ fn unhex_digest(s: &str) -> Option<Digest> {
         *byte = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
     }
     Some(out)
+}
+
+#[cfg(test)]
+pub(crate) mod test_util {
+    use super::*;
+
+    /// [`Journal::open`] for a test that may open a directory again. The
+    /// tests that kill a process start one, and between its fork and its exec
+    /// that process has a copy of every file this one has open, the lock of a
+    /// journal another test is just closing among them. So a lock that is
+    /// held is waited for, for a bounded time. The server starts no process.
+    pub(crate) fn open(
+        dir: &Path,
+        warn_bytes: u64,
+        events: Arc<EventLog>,
+    ) -> io::Result<(Journal, Recovery)> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match Journal::open(dir, warn_bytes, events.clone()) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                done => return done,
+            }
+        }
+    }
 }
 
 #[cfg(test)]

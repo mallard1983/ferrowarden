@@ -3,7 +3,6 @@
 
 use super::*;
 use crate::events::{Action, EventLog, SecurityEvent};
-use crate::journal::Journal;
 use std::sync::Arc;
 
 fn args(list: &[&str]) -> Vec<String> {
@@ -26,9 +25,10 @@ async fn run_with(list: &[&str], env: &BTreeMap<String, String>) -> (i32, String
 /// A journal directory: a key made, a key revoked, one rotation, a seal.
 async fn journal_dir() -> (tempfile::TempDir, String) {
     let dir = tempfile::tempdir().unwrap();
-    let j = Journal::open(dir.path(), 1 << 30, Arc::new(EventLog::buffer_only(100)))
-        .unwrap()
-        .0;
+    let j =
+        crate::journal::test_util::open(dir.path(), 1 << 30, Arc::new(EventLog::buffer_only(100)))
+            .unwrap()
+            .0;
     let key = SecurityEvent::new(Action::KeyCreate).detail("target", "web");
     let op = j
         .intent(crate::journal::Effect::Widens, &key)

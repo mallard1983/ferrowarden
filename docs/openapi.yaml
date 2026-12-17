@@ -4138,7 +4138,7 @@ components:
         journal:
           type: object
           required: [on, failing, failures, bytes, over_limit]
-          description: "The audit journal, a local write-ahead record of the audit-critical changes. Numbers and flags only. While `failing` is true, changes that grant or widen access are refused with `503` `journal_unavailable`; changes that only take access away still happen."
+          description: "The audit journal, a local write-ahead record of the audit-critical changes, and a record of every forward that sent a credential. Numbers and flags only. While `failing` is true, changes that grant or widen access are refused with `503` `journal_unavailable`; changes that only take access away, and forwards, still happen."
           properties:
             on:
               type: boolean

@@ -107,6 +107,7 @@ fn the_read_policy_grants_no_write() {
 }
 
 mod cryptography;
+mod events;
 mod index;
 mod inventory;
 mod tls;

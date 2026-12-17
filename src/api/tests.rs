@@ -95,7 +95,7 @@ fn build_journaled(
     let events = Arc::new(EventLog::buffer_only(100));
     let mut state = AppState::new(cfg, events.clone());
     if let Some(dir) = journal_dir {
-        let (journal, _) = crate::journal::Journal::open(dir, 1 << 30, events)
+        let (journal, _) = crate::journal::test_util::open(dir, 1 << 30, events)
             .expect("the test's journal directory is usable");
         state = state.with_journal(Arc::new(journal));
     }

@@ -305,6 +305,8 @@ struct Opts {
     notify: Option<crate::config::NotifyConfig>,
     /// `ui.local_accounts` (the store is in memory: no file).
     local_accounts: bool,
+    /// Where the audit journal goes (none: it is off).
+    journal_dir: Option<std::path::PathBuf>,
 }
 
 impl Default for Opts {
@@ -318,6 +320,7 @@ impl Default for Opts {
             cards: false,
             notify: None,
             local_accounts: false,
+            journal_dir: None,
         }
     }
 }
@@ -403,6 +406,10 @@ async fn harness(opts: Opts) -> Harness {
         app = app.with_notify(
             crate::notify::start(&config.notify, &events, config.crypto.notify()).unwrap(),
         );
+    }
+    if let Some(dir) = &opts.journal_dir {
+        let (journal, _) = crate::journal::test_util::open(dir, 1 << 30, events.clone()).unwrap();
+        app = app.with_journal(Arc::new(journal));
     }
     let app = Arc::new(app);
     fake_vault(&app).set_email(Some(EMAIL));
@@ -2204,3 +2211,38 @@ mod gaps;
 mod kv;
 mod local;
 mod notify;
+
+/// A sign-in and a sign-out are in the audit journal; a refused sign-in is
+/// not, or anybody who reaches the login page could fill it (#136).
+#[tokio::test]
+async fn sign_ins_and_sign_outs_are_journaled_and_refused_sign_ins_are_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = harness(Opts {
+        journal_dir: Some(dir.path().to_path_buf()),
+        ..Opts::default()
+    })
+    .await;
+    let mut stranger = Browser::new();
+    stranger
+        .sign_in(&h, &crate::test_values::random_secret())
+        .await;
+    assert_eq!(h.events_of("ui_login").len(), 1, "refused");
+    let mut b = Browser::new();
+    b.sign_in(&h, password()).await;
+    let csrf = b.get(&h, "/ui/").await.csrf();
+    b.post(&h, "/ui/logout", &[("csrf", &csrf)]).await;
+    // A job behind the notes: once it is answered they are on the disk.
+    h.app.journal.seal().await.unwrap();
+
+    let mut seen = Vec::new();
+    for (_, path) in crate::journal::list_segments(dir.path()).unwrap() {
+        for line in std::fs::read_to_string(path).unwrap().lines() {
+            let r: serde_json::Value = serde_json::from_str(line).unwrap();
+            let e = &r["event"]["event"];
+            if let Some(a @ ("ui_login" | "ui_logout")) = e["action"].as_str() {
+                seen.push(format!("{a} {}", e["outcome"].as_str().unwrap()));
+            }
+        }
+    }
+    assert_eq!(seen, ["ui_login success", "ui_logout success"]);
+}
