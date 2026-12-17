@@ -314,12 +314,14 @@ fn call(
         Call::Change(project, _) => Some(helper.registration(project)?),
         _ => None,
     };
-    // A recheck is for any target this host serves.
+    // A recheck is for any target this host serves. A registration that cannot
+    // be read is the recheck's to report, after it has looked at the others.
     let serves = match &registration {
         Some((reg, _)) => reg.serves(&ticket.target),
         None => helper
-            .registrations()?
+            .registered()?
             .iter()
+            .filter_map(|project| helper.registration(project).ok())
             .any(|(reg, _)| reg.serves(&ticket.target)),
     };
     if !serves {
@@ -406,7 +408,13 @@ impl<'a> Helper<'a> {
         // The registry logins are optional; a directory that is there must be
         // root's, since its settings can name programs to run.
         let config_dir = match fs.open_dir(&cfg.docker_config) {
-            Ok(_) => cfg.docker_config.clone(),
+            Ok(_) => {
+                let file = cfg.docker_config.join("config.json");
+                match fs.read_file(&file, accounts::MAX_FILE) {
+                    Ok(_) | Err(fsx::WalkError::Missing) => cfg.docker_config.clone(),
+                    Err(_) => return refuse(reason::HOST_NOT_PREPARED),
+                }
+            }
             Err(fsx::WalkError::Missing) => PathBuf::from("/nonexistent"),
             Err(_) => return refuse(reason::HOST_NOT_PREPARED),
         };
@@ -472,13 +480,20 @@ impl<'a> Helper<'a> {
     }
 
     fn registrations(&self) -> Result<Vec<(Registration, String)>, Refusal> {
+        self.registered()?
+            .iter()
+            .map(|project| self.registration(project))
+            .collect()
+    }
+
+    /// The names of the registered projects.
+    fn registered(&self) -> Result<Vec<String>, Refusal> {
         let mut out = Vec::new();
         for entry in std::fs::read_dir(&self.cfg.conf_dir).or_else(not_prepared)? {
             let name = entry.or_else(not_prepared)?.file_name();
-            let Some(project) = name.to_str().and_then(|n| n.strip_suffix(".conf")) else {
-                continue;
-            };
-            out.push(self.registration(project)?);
+            if let Some(project) = name.to_str().and_then(|n| n.strip_suffix(".conf")) {
+                out.push(project.to_owned());
+            }
         }
         Ok(out)
     }
@@ -969,7 +984,9 @@ impl<'a> Helper<'a> {
         let mut all_hold = found.all_hold;
         for path in &found.protected_env {
             let content = &found.before[path].1.content;
-            for value in self.env_values(g, content, found.dotenv)? {
+            let (values, all_known) = self.env_values(g, content, found.dotenv)?;
+            all_hold |= !all_known;
+            for value in values {
                 if value.is_empty() {
                     continue;
                 }
@@ -1063,18 +1080,21 @@ impl<'a> Helper<'a> {
     /// The values of one env file, read by Compose itself: a project of one
     /// service that is given the file, rendered in both formats an `env_file`
     /// can be read in. `dotenv` is what the project's own `.env` says, since a
-    /// line may refer to it.
+    /// line may refer to it. The second answer is whether the file could be read
+    /// in the default format. One that no service reads so need not be valid in
+    /// it (if one did, the project itself would not have rendered).
     fn env_values(
         &self,
         g: &Generation,
         content: &[u8],
         dotenv: Option<&Captured>,
-    ) -> Result<Vec<Zeroizing<String>>, Refusal> {
+    ) -> Result<(Vec<Zeroizing<String>>, bool), Refusal> {
         let at = |name: &str| g.dir.join(name);
         let (env, project_env, file) = (at("read.env"), at("project.env"), at("read.json"));
         generation::write_new(&env, content, 0o600)?;
         generation::write_new(&project_env, dotenv.map_or(b"", |c| &c.content), 0o600)?;
         let mut out = Vec::new();
+        let mut all_known = true;
         for raw in [false, true] {
             let mut entry = serde_json::json!({ "path": env });
             if raw {
@@ -1092,9 +1112,14 @@ impl<'a> Helper<'a> {
                 Some(&project_env),
                 &[&env, &project_env, &file],
                 true,
-            )?;
+            );
             // data-inventory: compose-helper-generation
             std::fs::remove_file(&file).or(refuse(reason::STATE_FAILED))?;
+            if !raw && json.is_err() {
+                all_known = false;
+                continue;
+            }
+            let json = json?;
             let json: Value =
                 serde_json::from_slice(&json).or(refuse(docker::reason::RENDER_FAILED))?;
             match &json["services"]["read"]["environment"] {
@@ -1116,7 +1141,7 @@ impl<'a> Helper<'a> {
             // data-inventory: compose-helper-generation
             std::fs::remove_file(path).or(refuse(reason::STATE_FAILED))?;
         }
-        Ok(out)
+        Ok((out, all_known))
     }
 
     /// Refuses what a root process in a container could turn against another
@@ -1198,7 +1223,7 @@ impl<'a> Helper<'a> {
             };
             lines.push(Line::Service {
                 service: c.service().unwrap_or("?").to_owned(),
-                state: c.state.clone(),
+                state: health.state,
                 health: health.health,
                 exit_code: health.exit_code,
             });

@@ -661,6 +661,79 @@ fn e2e_a_project_that_cannot_be_checked_does_not_hide_the_next() {
     );
     // What could not be checked stays.
     assert_eq!(sh("docker ps -a --format '{{.Names}}'"), "aa-a-1");
+    // So it is for a recheck of its own.
+    assert_eq!(lab.call(Action::Down), Err(reason::REGISTRATION_INVALID));
+    put(conf, good.as_bytes(), 0o644);
+    assert_eq!(lab.call(Action::Up), Ok(strings(&BOTH_RUN)));
+    put(conf, b"what\n", 0o644);
+    let input = lab.input(None, Action::Recheck, r#"{"protected":["/srv/app/data"]}"#);
+    assert_eq!(
+        lab.send(&["--recheck"], &input),
+        Err(reason::REGISTRATION_INVALID)
+    );
+    assert_eq!(sh("docker ps -a --format '{{.Names}}'"), "aa-a-1");
+}
+
+#[test]
+#[ignore = "needs the host of scripts/compose-helper-test.sh"]
+fn e2e_a_service_with_a_profile_is_checked_and_not_started() {
+    let lab = Lab::new();
+    assert_eq!(
+        lab.up_with("    profiles: [jobs]\n"),
+        Ok(strings(&BOTH_RUN[..1]))
+    );
+    assert_eq!(
+        lab.up_with("    profiles: [jobs]\n    privileged: true\n"),
+        Err("privileged")
+    );
+}
+
+#[test]
+#[ignore = "needs the host of scripts/compose-helper-test.sh"]
+fn e2e_the_docker_configuration_is_roots() {
+    let lab = Lab::new();
+    let file = "/etc/ferrowarden-exec/compose-docker/config.json";
+    put(file, b"{}", 0o600);
+    assert_eq!(lab.call(Action::Up), Ok(strings(&BOTH_RUN)));
+    let refused = Err(reason::HOST_NOT_PREPARED);
+    for change in [
+        "chmod 0620",
+        "chmod 0602",
+        "chown fwwrite",
+        "ln -sf /etc/hostname",
+    ] {
+        put(file, b"{}", 0o600);
+        sh(&format!("{change} {file}"));
+        assert_eq!(lab.call(Action::Restart), refused, "{change}");
+        sh(&format!("rm {file}"));
+    }
+    assert_eq!(lab.call(Action::Restart), Ok(strings(&BOTH_RUN)));
+}
+
+#[test]
+#[ignore = "needs the host of scripts/compose-helper-test.sh"]
+fn e2e_an_env_file_may_be_valid_as_raw_only() {
+    let lab = Lab::new();
+    put(
+        "/etc/ferrowarden-exec/compose/app.conf",
+        format!("{REGISTRATION}env /srv/app/raw.env\n").as_bytes(),
+        0o644,
+    );
+    lab.written("/srv/app/raw.env", &format!("TOKEN='{}\n", lab.secret));
+    let raw = "    env_file: [{path: ./raw.env, format: raw}]\n";
+    // Its values are not all known, so every service counts as a holder.
+    assert_eq!(
+        lab.up_with(raw),
+        Err(policy::reason::MOUNT_WRITABLE_BY_SECRET_HOLDER)
+    );
+    let no_bind = lab
+        .services(raw)
+        .replace("    volumes: ['./data:/data']\n", "");
+    lab.project(&no_bind);
+    assert_eq!(lab.call(Action::Up), Ok(strings(&BOTH_RUN)));
+    // Read in the default format it is an error, as for Compose.
+    lab.project(&no_bind.replace(", format: raw", ""));
+    assert_eq!(lab.call(Action::Up), Err(docker::reason::RENDER_FAILED));
 }
 
 #[test]

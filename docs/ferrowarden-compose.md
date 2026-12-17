@@ -18,7 +18,7 @@ It is a boundary of its own. Any process of the run user can call it, through th
 - `ferrowarden-install` set up as [its page says](ferrowarden-exec.md#the-installer-ferrowarden-install): the two share `/etc/ferrowarden-exec/install.pub`, the lock directory `/run/ferrowarden-exec` and the record of written files.
 - `/var/lib/ferrowarden-compose` (root, `0700`).
 - `/etc/ferrowarden-exec/compose/`, with one registration per project.
-- Optionally `/etc/ferrowarden-exec/compose-docker/config.json`, a Docker client configuration with the registry logins. The directory must be root's.
+- Optionally `/etc/ferrowarden-exec/compose-docker/config.json`, a Docker client configuration with the registry logins. The directory and the file must be root's.
 
 Every one of these must be owned by root, as must every directory above it, and writable by nobody else; otherwise the answer is `host_not_prepared`.
 
@@ -117,6 +117,7 @@ The check is an allow-list at every level: a key, a type or a value that it does
 - **Secrets and configs** come from a registered `file`, or, for a config, from `content`.
 - **Logging** drivers are `json-file`, `local` and `none`, which keep the output on the host (`logging_driver`). A service that names none gets the default of the Docker daemon, so where that is another driver every service must name one of these.
 - `container_name` may not look like Ferrowarden or a vault, and a project may not set a label that starts with `com.docker.compose.` or `dev.ferrowarden.` (`label_reserved`).
+- **Profiles** are allowed. A service with one is checked like the others, but `up` does not start it, as `docker compose up` does not without `--profile`; the helper has no way to choose one.
 - At most 200 services and 1000 mounts.
 
 ### Services that hold a secret
@@ -127,7 +128,7 @@ A service **holds a secret** when
 - a value from a protected env file occurs anywhere in its rendered configuration, whole or inside a longer text such as a URL;
 - it shares a named volume with a service that holds one, directly or through others;
 - it mounts a named volume that a service holding a secret has had at any time since the volume was made, or it held a secret itself when the project was last brought up (a new container takes over the anonymous volumes of the old one);
-- or the helper cannot tell. Every service of the project then counts: when a protected env file has a value shorter than 4 characters, or one with a space, a quote or a backslash in it (Compose may take such a value apart), and when a compose file is itself protected.
+- or the helper cannot tell. Every service of the project then counts: when a protected env file has a value shorter than 4 characters, or one with a space, a quote or a backslash in it (Compose may take such a value apart), when such a file is valid only in the `raw` format, and when a compose file is itself protected.
 
 Such a service may have no writable bind mount (`mount_writable_by_secret_holder`) and none that a run user can read (`mount_readable_by_run_user`). Its data goes in named volumes, which no user of the host but root reads, and which the helper remembers: to give such a volume to a service with a writable bind mount, remove the volume first (as root, with `docker volume rm`). A service that only used to hold a secret is free of it after a `down`.
 

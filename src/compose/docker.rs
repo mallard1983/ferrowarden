@@ -82,8 +82,6 @@ pub(crate) struct Docker {
 pub(crate) struct Container {
     #[serde(rename = "Id")]
     pub id: String,
-    #[serde(rename = "State", default)]
-    pub state: String,
     #[serde(rename = "Labels", default)]
     labels: Option<std::collections::BTreeMap<String, String>>,
     #[serde(rename = "Mounts", default)]
@@ -125,10 +123,11 @@ impl Container {
     }
 }
 
-/// How a container is doing: its health if it has a check, and its exit code
-/// once it has ended.
+/// How a container is doing, as of one look at it: its state, its health if it
+/// has a check, and its exit code once it has ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Health {
+    pub state: String,
     pub health: String,
     pub exit_code: Option<i64>,
 }
@@ -258,6 +257,7 @@ impl Docker {
         Ok(Some(Health {
             health: i.state.health.map_or_else(|| "none".into(), |h| h.status),
             exit_code: ended.then_some(i.state.exit_code),
+            state: i.state.status,
         }))
     }
 
