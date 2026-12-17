@@ -281,7 +281,9 @@ impl HostLists {
             return;
         }
         let mut retiring = lock(&self.retiring);
-        if retiring.get(&target.name).is_some_and(|at| change > *at) {
+        // And only if no target changed since it was made: another target
+        // of the host may have changed its list meanwhile.
+        if change == self.change() && retiring.get(&target.name).is_some_and(|at| change > *at) {
             retiring.remove(&target.name);
             lock(&self.rechecks).remove(&target.name);
         }
@@ -298,9 +300,13 @@ impl HostLists {
     }
 
     /// Forgets the rechecks of targets that are gone or need none.
-    pub fn keep_rechecks(&self, targets: &[&str]) {
-        lock(&self.rechecks).retain(|name, _| targets.contains(&name.as_str()));
-        lock(&self.retiring).retain(|name, _| targets.contains(&name.as_str()));
+    /// `targets` are the names of every target, read after [`Self::change`]
+    /// said `seen`: a recheck owed since then is kept, whatever the list.
+    pub fn keep_rechecks(&self, targets: &[&str], seen: u64) {
+        let mut retiring = lock(&self.retiring);
+        retiring.retain(|name, at| targets.contains(&name.as_str()) || *at >= seen);
+        lock(&self.rechecks)
+            .retain(|name, _| retiring.contains_key(name) || targets.contains(&name.as_str()));
     }
 
     /// What the admin API says of the target's recheck; nothing for a target

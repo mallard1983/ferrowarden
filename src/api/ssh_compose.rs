@@ -251,6 +251,9 @@ impl Rechecks {
     /// Starts the recheck of every target that is due one and has none
     /// running. (One that has is looked at again when that ends.)
     pub(super) async fn start(&mut self, state: &Arc<AppState>, stop: &watch::Receiver<bool>) {
+        // Read before the targets are: what is recorded after this is not
+        // pruned on what this look saw.
+        let seen = state.ssh_compose.change();
         let all = match targets::blocking(&state.ssh_targets, |s| s.list()).await {
             Ok(all) => all,
             Err(e) => {
@@ -260,9 +263,9 @@ impl Rechecks {
             }
         };
         let lists = &state.ssh_compose;
-        let helpers: Vec<Target> = all.into_iter().filter(|t| lists.wanted(t)).collect();
-        let names: Vec<&str> = helpers.iter().map(|t| t.name.as_str()).collect();
-        state.ssh_compose.keep_rechecks(&names);
+        let existing: Vec<&str> = all.iter().map(|t| t.name.as_str()).collect();
+        lists.keep_rechecks(&existing, seen);
+        let helpers: Vec<Target> = all.iter().filter(|t| lists.wanted(t)).cloned().collect();
         for target in helpers {
             if self.targets.values().any(|name| *name == target.name) {
                 continue;

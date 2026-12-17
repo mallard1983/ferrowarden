@@ -134,7 +134,7 @@ fn the_view_is_pending_until_the_latest_change_was_looked_at() {
         (view["state"].as_str(), view["reason"].as_str()),
         (Some("failed"), Some("ssh_failed"))
     );
-    lists.keep_rechecks(&[]);
+    lists.keep_rechecks(&[], lists.change());
     assert_eq!(lists.view(&t).unwrap()["state"], "pending");
 }
 
@@ -176,6 +176,11 @@ fn a_retired_target_is_wanted_until_a_recheck_after_its_change() {
     // A recheck from before the change does not cover it.
     lists.done_with(&t, at);
     assert!(lists.wanted(&t));
+    // Made after it, but another change came while it ran: still owed.
+    let during = lists.change();
+    lists.targets_changed();
+    lists.done_with(&t, during);
+    assert!(lists.wanted(&t));
     lists.done_with(&t, lists.change());
     assert!(!lists.wanted(&t));
     // Retired again later: an old completion does not clear it.
@@ -183,4 +188,21 @@ fn a_retired_target_is_wanted_until_a_recheck_after_its_change() {
     lists.targets_changed();
     lists.done_with(&t, at + 1);
     assert!(lists.wanted(&t));
+}
+
+#[test]
+fn a_recheck_owed_since_a_look_began_is_not_pruned_by_it() {
+    let lists = HostLists::default();
+    let seen = lists.change();
+    // Recorded while the look ran, for a target it did not list.
+    lists.retire("new");
+    lists.keep_rechecks(&[], seen);
+    let mut spec = spec("new", "t.lab", &[]);
+    spec.rules = vec![rule("ls /srv")];
+    let t = Target::from_spec(&spec, Profile::Compatible, Source::Api, None).unwrap();
+    assert!(lists.wanted(&t));
+    // One the look should have seen, for a target that is gone, is pruned.
+    lists.targets_changed();
+    lists.keep_rechecks(&[], lists.change());
+    assert!(!lists.wanted(&t));
 }
