@@ -270,8 +270,12 @@ pub(crate) enum Adopted {
     Stored,
     /// The same revision and the same content as the one stored.
     Same,
-    /// The stored list has a higher revision and is kept.
+    /// The stored list has a higher revision and is kept, and it is another
+    /// list than the one sent: the sender's list was not taken.
     Older,
+    /// The stored list has a higher revision and is kept, and it has the
+    /// content of the one sent: nothing the sender holds is missing.
+    OlderSame,
 }
 
 /// The stored list as it is in the file.
@@ -321,7 +325,9 @@ fn parse_stored(bytes: &[u8], name: &OsStr) -> Result<Stored, ()> {
 /// Stores `list` as revision `rev` of `target`'s, if that is newer than what
 /// is stored: a higher `rev` replaces it, the same `rev` with the same
 /// content is [`Adopted::Same`], and a lower one leaves the stored list
-/// ([`Adopted::Older`]). The same `rev` with other content is an error: a
+/// ([`Adopted::Older`] when the content differs, so the caller can tell the
+/// sender its list was not taken, [`Adopted::OlderSame`] when it does not).
+/// The same `rev` with other content is an error: a
 /// revision names one list, so two lists under it mean something is wrong
 /// and nothing is kept on a guess. Written atomically and durably. `dir` is
 /// the store's directory, opened for reading and syncing; call it under the
@@ -351,6 +357,8 @@ pub(crate) fn adopt(
             fsx::write_atomic(dir, &name, TEMP_PREFIX, &bytes)?;
             return Ok(if rev == stored.rev {
                 Adopted::Same
+            } else if stored.list.texts == list.texts {
+                Adopted::OlderSame
             } else {
                 Adopted::Older
             });
@@ -467,6 +475,7 @@ mod tests {
         for (rev, sent, want) in [
             (2, &two, Adopted::Same),
             (1, &list(&["/srv/a"]), Adopted::Older),
+            (1, &two, Adopted::OlderSame),
         ] {
             let (before, text) = (inode(), std::fs::read(&file).unwrap());
             assert_eq!(adopt(&dir, "t", rev, sent), Ok(want));
@@ -887,9 +896,12 @@ mod tests {
         assert_eq!(adopt(&s.fd, "t", 5, &a), Ok(Adopted::Stored));
         assert_eq!(adopt(&s.fd, "t", 6, &b), Ok(Adopted::Stored));
         assert_eq!(load(&s.fd, "t").unwrap().unwrap().list, b);
-        // Lower: kept as it is, whatever the content.
+        // Lower: kept as it is, whatever the content; with other content
+        // the answer says the list sent was not taken.
         assert_eq!(adopt(&s.fd, "t", 5, &a), Ok(Adopted::Older));
         assert_eq!(adopt(&s.fd, "t", 0, &c), Ok(Adopted::Older));
+        assert_eq!(adopt(&s.fd, "t", 5, &b), Ok(Adopted::OlderSame));
+        assert_eq!(adopt(&s.fd, "t", 0, &b), Ok(Adopted::OlderSame));
         let kept = load(&s.fd, "t").unwrap().unwrap();
         assert_eq!((kept.rev, kept.list), (6, b));
         assert_eq!(s.names(), 1);

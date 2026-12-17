@@ -3,6 +3,11 @@
 
 use super::*;
 
+/// The wrapper's judgement of an answer, included as it is, so what the
+/// helper prints is held to what the wrapper takes (`src/exec_wrapper`).
+#[path = "../../exec_wrapper/answer.rs"]
+mod wrapper_answer;
+
 fn args(words: &[&str]) -> Result<Call, &'static str> {
     let words: Vec<String> = words.iter().map(|w| (*w).to_owned()).collect();
     Call::parse(&words).map_err(|r| r.0)
@@ -124,4 +129,66 @@ fn a_network_of_the_project_is_labelled_and_an_external_one_is_not() {
     );
     let taken = serde_json::json!({"labels": {NETWORK_LABEL: "1"}});
     assert_eq!(label(taken), Err(Refusal(reason::LABEL_RESERVED)));
+}
+
+/// What the helper prints, the wrapper relays: every shape of answer passes
+/// its grammar, with the exit code `main` gives it (0 for `ok`, 1 for a
+/// refusal).
+#[test]
+fn every_answer_the_helper_prints_passes_the_wrappers_grammar() {
+    let service = |name: &str, state: &str, health: &str, exit_code| Line::Service {
+        service: name.into(),
+        state: state.into(),
+        health: health.into(),
+        exit_code,
+    };
+    let removed = |project: &str, name: &str| Line::Removed {
+        project: project.into(),
+        service: name.into(),
+    };
+    let long = "a".repeat(300);
+    let lines = || {
+        vec![
+            removed("app", "db"),
+            removed("a b", &long),
+            service("web", "running", "healthy", None),
+            service("a.b_c-D", "exited", "none", Some(137)),
+            service("x", "dead", "unhealthy", Some(-1)),
+            service("a b\nservice forged", &long, "", Some(i64::MIN)),
+            service("web", "running", "healthy", Some(i64::MAX)),
+        ]
+    };
+    for refused in std::iter::once(None).chain(
+        policy::reason::ALL
+            .iter()
+            .copied()
+            .chain([
+                reason::INTERNAL,
+                reason::LIST_NOT_ADOPTED,
+                reason::RECHECK_INCOMPLETE,
+                reason::USAGE,
+            ])
+            .map(|code| Some(Refusal(code))),
+    ) {
+        // A refusal says what a recheck removed, and no service.
+        let shown: Vec<Line> = lines()
+            .into_iter()
+            .filter(|l| refused.is_none() || matches!(l, Line::Removed { .. }))
+            .collect();
+        for lines in [Vec::new(), shown] {
+            let outcome = Outcome { lines, refused };
+            let text = answer(&outcome);
+            let exit = if refused.is_none() { 0 } else { 1 };
+            assert_eq!(
+                wrapper_answer::validate(text.as_bytes(), Some(exit)),
+                Some(refused.is_none()),
+                "{text:?}"
+            );
+            // And not with the other exit code.
+            assert_eq!(
+                wrapper_answer::validate(text.as_bytes(), Some(1 - exit)),
+                None
+            );
+        }
+    }
 }

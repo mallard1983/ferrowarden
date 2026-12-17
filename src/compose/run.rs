@@ -351,8 +351,14 @@ fn call(
     helper.start_log()?;
 
     let lists = helper.state_subdir("lists")?;
-    list::adopt(&lists, &ticket.target, ticket.list_rev, &sent)
-        .map_err(|_| Refusal(reason::LIST_NOT_ADOPTED))?;
+    // A list older than the one held, and not the same in content, is not
+    // taken: the call must not go on as if it had been, so the sender hears
+    // that the host works from another list. (An older revision with the same
+    // content is nothing the sender lacks.)
+    match list::adopt(&lists, &ticket.target, ticket.list_rev, &sent) {
+        Ok(list::Adopted::Older) | Err(()) => return refuse(reason::LIST_NOT_ADOPTED),
+        Ok(_) => {}
+    }
     let mut host = helper.host(&lists)?;
 
     helper.recheck(&host, removed)?;

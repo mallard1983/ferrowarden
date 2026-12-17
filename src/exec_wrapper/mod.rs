@@ -21,9 +21,15 @@ pub mod names;
 #[cfg(target_os = "linux")]
 mod agent;
 #[cfg(target_os = "linux")]
+mod answer;
+#[cfg(target_os = "linux")]
 mod bind;
 #[cfg(target_os = "linux")]
+mod compose;
+#[cfg(target_os = "linux")]
 mod confine;
+#[cfg(target_os = "linux")]
+mod helper;
 #[cfg(target_os = "linux")]
 mod install;
 #[cfg(target_os = "linux")]
@@ -94,6 +100,8 @@ const MSG_USER_MANAGER: &str = "the run user has a systemd user manager: exclude
 #[cfg(target_os = "linux")]
 const MSG_INSTALL_UNAVAILABLE: &str = "the host's installer did not answer: it is not installed, sudo does not allow it for this user, it took too long, or it said something it should not";
 #[cfg(target_os = "linux")]
+const MSG_COMPOSE_UNAVAILABLE: &str = "the host's compose helper did not answer: it is not installed, sudo does not allow it for this user, it took too long, or it said something it should not";
+#[cfg(target_os = "linux")]
 const MSG_NOT_FOUND: &str = "the program was not found";
 #[cfg(target_os = "linux")]
 const MSG_EXEC_FAILED: &str = "the program could not be started";
@@ -154,12 +162,13 @@ mod linux {
 
     use super::state::{self, StateError};
     use super::{
-        agent, bind, confine, install, names, protected, reads, run, runtime, sweep, sys, Refusal,
+        agent, bind, compose, confine, install, names, protected, reads, run, runtime, sweep, sys,
+        Refusal,
     };
     use super::{
         MSG_BAD_REQUEST, MSG_BIND_FILE_ARGV, MSG_BIND_FILE_CHANGED, MSG_BUSY, MSG_CHECK_INCOMPLETE,
-        MSG_CONFINE_INCOMPLETE, MSG_CONFINE_KERNEL, MSG_DAEMON_HOSTS, MSG_GIT_KEY,
-        MSG_GIT_KEY_TIME, MSG_INSTALL_UNAVAILABLE, MSG_NOT_FOUND, MSG_NOT_LOGIN_SHELL,
+        MSG_COMPOSE_UNAVAILABLE, MSG_CONFINE_INCOMPLETE, MSG_CONFINE_KERNEL, MSG_DAEMON_HOSTS,
+        MSG_GIT_KEY, MSG_GIT_KEY_TIME, MSG_INSTALL_UNAVAILABLE, MSG_NOT_FOUND, MSG_NOT_LOGIN_SHELL,
         MSG_NOT_PREPARED, MSG_NOT_PROTECTED, MSG_PROTECTED_OPEN, MSG_PROTECTED_SUBIDS,
         MSG_READS_CHANGEABLE, MSG_READS_INCOMPLETE, MSG_RUNTIME_PROTECTED,
         MSG_RUNTIME_PROTECTED_HOST, MSG_RUNTIME_READ, MSG_RUNTIME_UNLISTABLE, MSG_RUN_DIR,
@@ -254,8 +263,11 @@ mod linux {
         /// argument (`/usr/bin/sudo`, `/usr/local/sbin/ferrowarden-install`).
         pub sudo: PathBuf,
         pub installer: PathBuf,
-        /// How long an install that timed out waits for `sudo` (and so the
-        /// installer) to exit after SIGTERM, before SIGKILL
+        /// What a compose request runs: `sudo -n <compose_helper> ...`
+        /// (`/usr/local/sbin/ferrowarden-compose`), through the same `sudo`.
+        pub compose_helper: PathBuf,
+        /// How long an install or compose call that timed out waits for
+        /// `sudo` (and so the helper) to exit after SIGTERM, before SIGKILL
         /// ([`install::END_WAIT`]).
         pub install_wait: Duration,
     }
@@ -286,6 +298,7 @@ mod linux {
                 ssh_add: PathBuf::from("/usr/bin/ssh-add"),
                 sudo: PathBuf::from(install::SUDO),
                 installer: PathBuf::from(install::INSTALLER),
+                compose_helper: PathBuf::from(compose::HELPER),
                 install_wait: install::END_WAIT,
             }
         }
@@ -776,6 +789,41 @@ mod linux {
                 install::Outcome::Unavailable => Err(Refusal::new(
                     ReasonCode::InstallUnavailable,
                     MSG_INSTALL_UNAVAILABLE,
+                )
+                .into()),
+            };
+        }
+
+        // A call of the compose helper is the same: under the lock, after the
+        // same checks, with nothing to confine or sweep. It may last many
+        // minutes. The caller hanging up does not end it (see
+        // `helper::converse`), and the lock stays until the helper is gone.
+        if let Some(call) = &request.compose {
+            // The last look at the channel, as for a run.
+            if sys::peer_gone(out_fd, Duration::ZERO) {
+                return Err(Stop::ChannelClosed);
+            }
+            return match compose::run(cfg, call, Duration::from_millis(request.timeout_ms)) {
+                compose::Outcome::Answered { text, ok } => {
+                    // The answer is out within the grace, like a last frame:
+                    // a reader that does not read cannot hold the lock (the
+                    // deadline `serve` set for the end frame comes later).
+                    deadline.set(Some(Instant::now() + cfg.grace));
+                    // At most 256 KiB, so one frame, but not by assumption.
+                    if writer.send_output(false, &text).is_err() {
+                        return Err(Stop::ChannelClosed);
+                    }
+                    Ok(ResponseFrame::End {
+                        exit: ExitStatus::Code(if ok { 0 } else { 1 }),
+                        timed_out: false,
+                        ended_cleanly: true,
+                        bind_file_sha384: None,
+                        failed_prepare: None,
+                    })
+                }
+                compose::Outcome::Unavailable => Err(Refusal::new(
+                    ReasonCode::ComposeUnavailable,
+                    MSG_COMPOSE_UNAVAILABLE,
                 )
                 .into()),
             };

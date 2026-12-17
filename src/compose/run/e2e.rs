@@ -474,9 +474,12 @@ fn e2e_a_new_list_removes_what_no_longer_passes() {
         .call_with(Action::Start, r#"{"protected":["/srv/app/data/key"]}"#)
         .is_err());
     assert_eq!(sh("docker ps -aq"), "");
-    // An older list does not bring back what a newer one took away.
+    // An older list does not bring back what a newer one took away, and the
+    // sender is told that the host did not take it: the call does not go on
+    // with the newer list as if it had.
     lab.rev.store(1, Ordering::Relaxed);
-    assert_eq!(lab.call(Action::Up), Err(hostfs::reason::MOUNT_PROTECTED));
+    assert_eq!(lab.call(Action::Up), Err(reason::LIST_NOT_ADOPTED));
+    assert_eq!(sh("docker ps -aq"), "");
 }
 
 #[test]
