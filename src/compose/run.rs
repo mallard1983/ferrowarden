@@ -696,8 +696,13 @@ impl<'a> Helper<'a> {
             }
             Action::Down | Action::Start | Action::Stop | Action::Restart => {
                 // What was brought up is what has containers, stopped ones
-                // included.
-                let mut g = self.in_use(project)?.pop();
+                // included: the newest, but an upgrade that was cut short
+                // can leave containers of an older one too.
+                let mut in_use = self.in_use(project)?;
+                for g in &in_use {
+                    self.no_stranger(project, &g.record()?.verdict)?;
+                }
+                let mut g = in_use.pop();
                 let mut others = Vec::new();
                 if action == Action::Down {
                     // The sweep after it forgets every generation, so the
@@ -707,7 +712,10 @@ impl<'a> Helper<'a> {
                 }
                 let g = g.ok_or(Refusal(reason::NOT_UP))?;
                 others.retain(|o| o.id != g.id);
-                self.no_stranger(project, &g.record()?.verdict)?;
+                if action == Action::Down {
+                    // It may be one without containers, not looked at above.
+                    self.no_stranger(project, &g.record()?.verdict)?;
+                }
                 let args: &[&str] = match action {
                     Action::Down => &["down", "--remove-orphans"],
                     Action::Start => &["start"],

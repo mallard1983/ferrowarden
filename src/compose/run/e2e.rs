@@ -562,6 +562,38 @@ fn e2e_down_removes_the_networks_of_older_generations() {
 
 #[test]
 #[ignore = "needs the host of scripts/compose-helper-test.sh"]
+fn e2e_a_volume_of_an_older_generation_in_use_counts() {
+    let lab = Lab::new();
+    assert_eq!(lab.call(Action::Up), Ok(strings(&BOTH_RUN)));
+    // As after an upgrade that was cut short: a newer generation, without the
+    // volume, has a container beside those of the older one.
+    let dir = "/var/lib/ferrowarden-compose/generations/app";
+    let id = "99999999999999999999-0000000000000000";
+    sh(&format!("cp -a {dir}/* {dir}/{id}"));
+    let path = format!("{dir}/{id}/record.json");
+    let mut record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        record["verdict"]["volumes"],
+        serde_json::json!(["app_state"])
+    );
+    record["verdict"]["volumes"] = serde_json::json!([]);
+    put(&path, record.to_string().as_bytes(), 0o600);
+    sh(&format!(
+        "docker run -d --name newer --label com.docker.compose.project=app \
+            --label com.docker.compose.service=plain \
+            --label {GENERATION_LABEL}={id} {IMAGE} sleep 600"
+    ));
+    assert!(lab.call(Action::Stop).is_ok());
+    sh(&format!(
+        "docker run -d --name other -v app_state:/x {IMAGE} sleep 600"
+    ));
+    for action in [Action::Start, Action::Stop, Action::Down] {
+        assert_eq!(lab.call(action), Err(reason::VOLUME_IN_USE));
+    }
+}
+
+#[test]
+#[ignore = "needs the host of scripts/compose-helper-test.sh"]
 fn e2e_a_refused_up_changes_nothing_for_the_running_project() {
     let lab = Lab::new();
     assert_eq!(lab.call(Action::Up), Ok(strings(&BOTH_RUN)));
