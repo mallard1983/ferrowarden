@@ -315,6 +315,16 @@ enum Source {
 struct Plan {
     journals: BTreeMap<String, BTreeMap<u64, Vec<Source>>>,
     stray: Vec<String>,
+    /// Local segments gone between the directory's listing and their
+    /// first read: the archive must hold each.
+    vanished: Vec<(u64, PathBuf)>,
+}
+
+fn vanished(path: &Path) -> Fail {
+    Fail::Read(format!(
+        "{} was removed while this ran (the server archived it) and the archive does not hold it: run again",
+        path.display()
+    ))
 }
 
 /// The first line of a local segment, at most `MAX_OBJECT` bytes; `None`
@@ -364,6 +374,8 @@ fn open_note(line: &[u8]) -> (Option<String>, Option<(i32, u32, u32)>) {
 /// segment archived (and deleted) in between is in the archive's list.
 async fn plan(args: &Args, archive: Option<&Archive>) -> Result<Plan, Fail> {
     let mut plan = Plan::default();
+    // The journal the directory's segments name.
+    let mut local_id: Option<String> = None;
 
     if let Some(dir) = &args.journal_dir {
         let list = crate::journal::list_segments(dir).map_err(|e| {
@@ -376,13 +388,12 @@ async fn plan(args: &Args, archive: Option<&Archive>) -> Result<Plan, Fail> {
         let mut local = Vec::new();
         for (seq, path) in list {
             let Some(line) = first_line(&path)? else {
-                // Archived and deleted since the directory was listed.
+                // Archived and deleted since the directory was listed: the
+                // archive, listed after this, must hold it.
                 if archive.is_none() {
-                    return Err(Fail::Read(format!(
-                        "{} was removed while this ran (the server archived it): give the archive too, or run again",
-                        path.display()
-                    )));
+                    return Err(vanished(&path));
                 }
+                plan.vanished.push((seq, path));
                 continue;
             };
             let (named, day) = open_note(&line);
@@ -398,6 +409,7 @@ async fn plan(args: &Args, archive: Option<&Archive>) -> Result<Plan, Fail> {
             }
             local.push((seq, Source::Local { path, day }));
         }
+        local_id.clone_from(&id);
         match id {
             Some(id) => {
                 let journal = plan.journals.entry(id).or_default();
@@ -437,6 +449,17 @@ async fn plan(args: &Args, archive: Option<&Archive>) -> Result<Plan, Fail> {
                 });
         }
     }
+    for (seq, path) in std::mem::take(&mut plan.vanished) {
+        let accounted = plan.journals.iter().any(|(id, segments)| {
+            local_id.as_ref().is_none_or(|l| l == id)
+                && segments
+                    .get(&seq)
+                    .is_some_and(|s| s.iter().any(|s| matches!(s, Source::Archive { .. })))
+        });
+        if !accounted {
+            return Err(vanished(&path));
+        }
+    }
     if let Some(j) = &args.journal {
         plan.journals.retain(|id, _| id == j);
     }
@@ -473,6 +496,11 @@ async fn load(
     archive: Option<&Archive>,
 ) -> Result<Vec<Segment>, Fail> {
     use std::io::Read;
+    let planned = |key: &str| {
+        sources
+            .iter()
+            .any(|s| matches!(s, Source::Archive { key: k, .. } if k == key))
+    };
     let archived = sources.iter().any(|s| matches!(s, Source::Archive { .. }));
     let mut copies = Vec::with_capacity(sources.len());
     for source in sources {
@@ -501,21 +529,26 @@ async fn load(
                         key_day: None,
                         unreadable: None,
                     }),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound && archived => {}
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        // Archived after the archive was listed: it is
-                        // under the day of its first record.
+                        // Archived and deleted since it was listed: its
+                        // copy is under the day of its first record.
                         let (Some(a), Some(day)) = (archive, day) else {
-                            return Err(Fail::Read(format!(
-                                "{} was removed while this ran (the server archived it): give the archive too, or run again",
-                                path.display()
-                            )));
+                            return Err(vanished(path));
                         };
                         let key = format!(
                             "{}journal/{journal_id}/{:04}/{:02}/{:02}/segment-{seq:020}.jsonl.age",
                             a.prefix, day.0, day.1, day.2
                         );
-                        copies.push(fetch(a, seq, &key, *day).await?);
+                        if planned(&key) {
+                            continue;
+                        }
+                        match fetch(a, seq, &key, *day).await {
+                            Ok(copy) => copies.push(copy),
+                            // Not there, but another archived copy (under
+                            // another day, a problem of its own) is read.
+                            Err(_) if archived => {}
+                            Err(e) => return Err(e),
+                        }
                     }
                     Err(e) => {
                         return Err(Fail::Read(format!(

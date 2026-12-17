@@ -335,7 +335,7 @@ async fn verify_reads_the_archive_and_joins_the_local_segments() {
     ]
     .into();
 
-    let run_against = |objects: Vec<(String, Vec<u8>)>| {
+    let run_against = |objects: Vec<(String, Vec<u8>)>, local: bool| {
         let env = env.clone();
         let identity_file = identity_file.clone();
         let files = files.path().to_path_buf();
@@ -345,28 +345,26 @@ async fn verify_reads_the_archive_and_joins_the_local_segments() {
             let ca = files.join("ca.pem");
             std::fs::write(&ca, &store.ca_pem).unwrap();
             let endpoint = format!("https://localhost:{}", store.addr.port());
-            run_with(
-                &[
-                    "verify",
-                    "--json",
-                    "--endpoint",
-                    &endpoint,
-                    "--bucket",
-                    "audit",
-                    "--ca-file",
-                    ca.to_str().unwrap(),
-                    "--identity",
-                    identity_file.to_str().unwrap(),
-                    "--journal-dir",
-                    dir.to_str().unwrap(),
-                ],
-                &env,
-            )
-            .await
+            let mut args = vec![
+                "verify",
+                "--json",
+                "--endpoint",
+                &endpoint,
+                "--bucket",
+                "audit",
+                "--ca-file",
+                ca.to_str().unwrap(),
+                "--identity",
+                identity_file.to_str().unwrap(),
+            ];
+            if local {
+                args.extend(["--journal-dir", dir.to_str().unwrap()]);
+            }
+            run_with(&args, &env).await
         }
     };
 
-    let (code, out, err) = run_against(objects.clone()).await;
+    let (code, out, err) = run_against(objects.clone(), true).await;
     assert_eq!(code, 0, "{out}{err}");
     let v: Value = serde_json::from_str(out.trim()).unwrap();
     let j = &v["journals"][0];
@@ -380,7 +378,7 @@ async fn verify_reads_the_archive_and_joins_the_local_segments() {
     let mut bad = objects.clone();
     bad[0].1 = encrypt(&[other.recipient()], b"x\n").unwrap();
     bad.push(("ferrowarden/journal/notes.txt".into(), b"hello".to_vec()));
-    let (code, out, _) = run_against(bad).await;
+    let (code, out, _) = run_against(bad, true).await;
     assert_eq!(code, 1, "{out}");
     let v: Value = serde_json::from_str(out.trim()).unwrap();
     let problems = v["journals"][0]["problems"].to_string();
@@ -390,14 +388,15 @@ async fn verify_reads_the_archive_and_joins_the_local_segments() {
 
     // Only an object that is not a segment: a problem (1), not "nothing
     // found" (3).
-    let (code, out, _) = run_against(vec![(
-        "ferrowarden/journal/notes.txt".into(),
-        b"hello".to_vec(),
-    )])
+    let (code, out, _) = run_against(
+        vec![("ferrowarden/journal/notes.txt".into(), b"hello".to_vec())],
+        false,
+    )
     .await;
     assert_eq!(code, 1, "{out}");
     let v: Value = serde_json::from_str(out.trim()).unwrap();
     assert_eq!(v["ok"], false);
+    assert_eq!(v["journals"], json!([]));
     assert!(v["problems"].to_string().contains("not archived segments"));
 }
 

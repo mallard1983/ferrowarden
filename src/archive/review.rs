@@ -275,6 +275,9 @@ pub struct Verifier {
     /// The newest record, held back one step: a break at the next record
     /// makes it unverified too (it may be the changed one).
     held: Option<Record>,
+    /// `expected_prev` is the digest of the held record (not of a line
+    /// that was no record, nor the genesis or nothing).
+    prev_is_held: bool,
 }
 
 impl Verifier {
@@ -303,6 +306,7 @@ impl Verifier {
             last_unreadable: false,
             after_unreadable: false,
             held: None,
+            prev_is_held: false,
         }
     }
 
@@ -391,15 +395,24 @@ impl Verifier {
             self.previous_name = None;
             self.torn_before = None;
             self.after_unreadable = true;
+            self.prev_is_held = false;
+            self.last_kind = None;
             return;
         }
         let (lines, torn) = lines(&segment.data);
+        // How the journal ends is this segment's last record, not an
+        // earlier segment's.
+        self.last_kind = None;
+        if self.expected_prev.is_none() || self.expected_seq.is_none() {
+            self.prev_is_held = false;
+        }
 
         // How the segment begins: its number, and the link from the last.
         match self.expected_seq {
             None => {
                 if segment.seq == 0 {
                     self.expected_prev = Some(GENESIS);
+                    self.prev_is_held = false;
                     self.history_complete = true;
                 } else if !self.after_unreadable {
                     self.check.notice(
@@ -416,6 +429,7 @@ impl Verifier {
                     format!("records {want} to {} are missing", segment.seq - 1),
                 );
                 self.expected_prev = None;
+                self.prev_is_held = false;
                 self.history_complete = false;
             }
             Some(want) if segment.seq < want => {
@@ -469,6 +483,7 @@ impl Verifier {
                         "a line that is not a journal record",
                     );
                     self.expected_prev = Some(sha384(line));
+                    self.prev_is_held = false;
                     self.expected_seq = self.expected_seq.and_then(|s| s.checked_add(1));
                     continue;
                 }
@@ -515,8 +530,10 @@ impl Verifier {
                         "does not link to the record before it: a record was changed, removed or inserted",
                     );
                     // The record before may be the changed one.
-                    if let Some(before) = self.held.as_mut() {
-                        before.verified = false;
+                    if self.prev_is_held {
+                        if let Some(before) = self.held.as_mut() {
+                            before.verified = false;
+                        }
                     }
                 }
                 _ => {}
@@ -550,6 +567,12 @@ impl Verifier {
                                 "the open intents it lists are not the ones the records before it left open",
                             );
                         }
+                    }
+                    if !self.history_complete {
+                        // After a gap or an unreadable segment the open
+                        // record is the one account of what is open: what
+                        // it does not list was closed in what is missing.
+                        self.pending.retain(|op, _| carried.contains_key(op));
                     }
                     for (op, action) in carried {
                         self.pending.entry(op).or_insert((None, action));
@@ -638,6 +661,14 @@ impl Verifier {
                 self.check
                     .problem(Some(seq), origin, "a record with no time");
             }
+            self.expected_seq = seq.checked_add(1);
+            if self.expected_seq.is_none() {
+                self.check.problem(
+                    Some(seq),
+                    origin,
+                    "the record number is the highest there can be: no record can follow it",
+                );
+            }
             let verified = !self.check.broken;
             self.emit(
                 Record {
@@ -648,14 +679,7 @@ impl Verifier {
                 out,
             );
             self.expected_prev = Some(sha384(line));
-            self.expected_seq = seq.checked_add(1);
-            if self.expected_seq.is_none() {
-                self.check.problem(
-                    Some(seq),
-                    origin,
-                    "the record number is the highest there can be: no record can follow it",
-                );
-            }
+            self.prev_is_held = true;
             self.last_kind = Some(kind);
         }
         if lines.is_empty() {
@@ -683,6 +707,8 @@ impl Verifier {
             self.check.notice(Some(seq), Some(&origin), what);
             End::Torn
         } else if !self.last_unreadable && self.last_kind.as_deref() == Some("seal") {
+            // The last segment's last whole line is a seal, and nothing
+            // cut off follows it (that would be End::Torn above).
             End::Sealed
         } else {
             End::Open
