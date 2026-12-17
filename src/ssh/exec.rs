@@ -126,6 +126,9 @@ pub struct ExecRequest {
     /// /v1/ssh/write-file`): with this set the request has no `argv`, `cwd`,
     /// `env`, `stdin`, `prepare`, `reads`, bind file or git key.
     pub install: Option<InstallRun>,
+    /// A call of the host's `ferrowarden-compose` instead of a program to
+    /// run: as for `install`, nothing else goes with it.
+    pub compose: Option<super::frame::Compose>,
 }
 
 /// A file to install, and where it goes.
@@ -454,6 +457,7 @@ pub async fn run_guarded(
         makes_bind_file: request.makes_bind_file,
         git_key: request.git_key,
         install: request.install.map(|i| i.install),
+        compose: request.compose,
     }
     .encode()
     .map_err(ExecError::Request)?;

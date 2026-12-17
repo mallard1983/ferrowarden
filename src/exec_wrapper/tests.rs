@@ -139,6 +139,7 @@ impl Host {
             makes_bind_file: None,
             git_key: None,
             install: None,
+            compose: None,
         }
     }
 
@@ -3301,6 +3302,7 @@ mod ssh_session {
             makes_bind_file: None,
             git_key: None,
             install: None,
+            compose: None,
         }
     }
 

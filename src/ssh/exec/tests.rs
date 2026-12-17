@@ -83,6 +83,7 @@ fn command(args: &[&str], stdin: &[u8]) -> ExecRequest {
         makes_bind_file: None,
         git_key: None,
         install: None,
+        compose: None,
     }
 }
 
@@ -281,6 +282,7 @@ async fn argv_and_stdin_arrive_intact_and_the_answer_is_read_in_small_pieces() {
         makes_bind_file: None,
         git_key: None,
         install: None,
+        compose: None,
     }
     .encode()
     .unwrap()
@@ -386,6 +388,7 @@ async fn a_secret_reaches_the_program_and_is_scrubbed_from_what_it_prints_back()
             makes_bind_file: None,
             git_key: None,
             install: None,
+            compose: None,
         },
         &secrets,
         &opts(1 << 16),
@@ -1011,6 +1014,7 @@ async fn a_request_the_wire_cannot_carry_is_refused_before_any_connection() {
             makes_bind_file: None,
             git_key: None,
             install: None,
+            compose: None,
         },
     ] {
         let err = run_on(&server, request, &[], &opts(100)).await.unwrap_err();

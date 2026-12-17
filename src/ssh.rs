@@ -31,6 +31,7 @@
 
 mod algorithms;
 pub mod approval;
+pub mod compose_ticket;
 pub mod exec;
 pub mod frame;
 pub mod install_key;

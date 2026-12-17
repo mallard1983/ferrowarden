@@ -20,6 +20,7 @@ fn sample_request() -> Request {
         makes_bind_file: None,
         git_key: None,
         install: None,
+        compose: None,
     }
 }
 
@@ -112,6 +113,7 @@ fn minimal_request_round_trips() {
         makes_bind_file: None,
         git_key: None,
         install: None,
+        compose: None,
     };
     assert_eq!(decode_req(&req.encode().unwrap()).unwrap(), req);
 }
@@ -203,10 +205,10 @@ fn bad_magic_and_version_are_refused() {
 #[test]
 fn request_unknown_tags_follow_the_top_bit_rule() {
     let mut body = field(tag::ARGV, b"/bin/true");
-    body.extend(field(0x0e, b"reserved for a later field"));
+    body.extend(field(0x0f, b"reserved for a later field"));
     assert!(matches!(
         decode_req(&raw_request(&body)),
-        Err(FrameError::UnknownRequiredTag { tag: 0x0e })
+        Err(FrameError::UnknownRequiredTag { tag: 0x0f })
     ));
 
     // The same field with the optional bit is ignored.
@@ -554,6 +556,7 @@ fn a_request_over_the_body_limit_is_refused_by_its_size_alone() {
         makes_bind_file: None,
         git_key: None,
         install: None,
+        compose: None,
     };
     assert_eq!(
         at_limit.encode_with(&limits).unwrap().len(),
@@ -1005,6 +1008,7 @@ fn mutated_requests_never_panic_the_reader() {
             makes_bind_file: None,
             git_key: None,
             install: None,
+            compose: None,
         }
         .encode()
         .unwrap()
@@ -1516,17 +1520,12 @@ fn the_new_reasons_have_their_wire_names() {
 }
 
 #[test]
-fn reserved_request_tags_start_at_0x0e() {
-    for t in 0x0eu8..=0x0f {
-        let body = write_body_with(field(t, b"x"));
-        assert!(
-            matches!(
-                decode_req(&raw_request(&body)),
-                Err(FrameError::UnknownRequiredTag { tag }) if tag == t
-            ),
-            "{t:#04x}"
-        );
-    }
+fn the_reserved_request_tag_is_0x0f() {
+    let body = write_body_with(field(0x0f, b"x"));
+    assert!(matches!(
+        decode_req(&raw_request(&body)),
+        Err(FrameError::UnknownRequiredTag { tag: 0x0f })
+    ));
 }
 
 fn a_bind_file() -> BindFile {
@@ -1730,6 +1729,7 @@ fn an_install_request() -> Request {
             ticket: vec![7u8; 100],
             content: Zeroizing::new(b"line one\nline two\0\xff".to_vec()),
         }),
+        compose: None,
     }
 }
 
@@ -1975,4 +1975,149 @@ fn the_install_reasons_have_their_wire_names() {
     for reason in [ReasonCode::InstallRefused, ReasonCode::InstallUnavailable] {
         assert_eq!(ReasonCode::from_wire(reason.as_str()), reason);
     }
+}
+
+// ----------------------------------------------------------------------
+// compose
+// ----------------------------------------------------------------------
+
+/// A call of the host's compose helper as Ferrowarden builds it.
+fn a_compose_request() -> Request {
+    Request {
+        install: None,
+        compose: Some(Compose {
+            action: "up".into(),
+            project: Some("app".into()),
+            ticket: vec![7u8; 100],
+            list: br#"{"protected":[]}"#.to_vec(),
+        }),
+        ..an_install_request()
+    }
+}
+
+/// The message with `change` made to the call.
+fn compose_with(change: impl FnOnce(&mut Compose)) -> Result<Zeroizing<Vec<u8>>, FrameError> {
+    let mut req = a_compose_request();
+    change(req.compose.as_mut().unwrap());
+    req.encode()
+}
+
+#[test]
+fn a_compose_request_round_trips() {
+    for (action, project, kind) in [
+        ("up", Some("app"), TargetKind::Write),
+        ("down", Some("a"), TargetKind::Write),
+        ("pull", Some("app-2"), TargetKind::Write),
+        ("start", Some("0"), TargetKind::Write),
+        ("stop", Some("app"), TargetKind::Write),
+        ("restart", Some("app"), TargetKind::Write),
+        ("recheck", None, TargetKind::Write),
+        ("status", Some("app"), TargetKind::Write),
+        ("status", Some("app"), TargetKind::Read),
+    ] {
+        let mut req = a_compose_request();
+        req.kind = kind;
+        let call = req.compose.as_mut().unwrap();
+        call.action = action.into();
+        call.project = project.map(Into::into);
+        if action == "status" {
+            call.ticket.clear();
+            call.list.clear();
+        }
+        let bytes = req.encode().unwrap();
+        assert!(decode_req(&bytes).unwrap() == req, "{action}");
+    }
+}
+
+#[test]
+fn a_compose_request_has_the_documented_wire_form() {
+    let bytes = a_compose_request().encode().unwrap();
+    let mut field = vec![0x0e];
+    let mut value = Vec::new();
+    for part in [&b"up"[..], b"app", &[7u8; 100]] {
+        value.extend_from_slice(&(part.len() as u32).to_be_bytes());
+        value.extend_from_slice(part);
+    }
+    value.extend_from_slice(br#"{"protected":[]}"#);
+    field.extend_from_slice(&(value.len() as u32).to_be_bytes());
+    field.extend_from_slice(&value);
+    assert!(bytes.ends_with(&field));
+}
+
+#[test]
+fn a_compose_call_is_one_the_helper_has() {
+    assert!(compose_with(|_| {}).is_ok());
+    for action in ["", "UP", "logs", "--recheck", "up "] {
+        assert!(
+            compose_with(|c| c.action = action.into()).is_err(),
+            "{action}"
+        );
+    }
+    let long = "a".repeat(MAX_COMPOSE_PROJECT + 1);
+    for project in [
+        "",
+        "-a",
+        "a-",
+        "A",
+        "a_b",
+        "a b",
+        "--recheck",
+        "../a",
+        &long,
+    ] {
+        let project = Some(project.to_string());
+        assert!(compose_with(|c| c.project = project).is_err());
+    }
+    assert!(compose_with(|c| c.project = None).is_err());
+    assert!(compose_with(|c| c.action = "recheck".into()).is_err());
+    // A ticket and a list, for all but `status`.
+    assert!(compose_with(|c| c.action = "status".into()).is_err());
+    assert!(compose_with(|c| c.ticket.clear()).is_err());
+    assert!(compose_with(|c| c.list.clear()).is_err());
+    assert!(compose_with(|c| c.ticket = vec![1; MAX_COMPOSE_TICKET]).is_ok());
+    assert!(compose_with(|c| c.ticket = vec![1; MAX_COMPOSE_TICKET + 1]).is_err());
+    assert!(compose_with(|c| c.list = vec![1; MAX_COMPOSE_LIST]).is_ok());
+    assert!(compose_with(|c| c.list = vec![1; MAX_COMPOSE_LIST + 1]).is_err());
+}
+
+#[test]
+fn a_compose_request_carries_nothing_else() {
+    let refused = |change: &dyn Fn(&mut Request)| {
+        let mut req = a_compose_request();
+        change(&mut req);
+        assert!(req.encode().is_err());
+    };
+    refused(&|r| r.argv = vec![b"true".to_vec()]);
+    refused(&|r| r.cwd = Some(b"/".to_vec()));
+    refused(&|r| r.env = vec![EnvVar::new(b"A", b"b")]);
+    refused(&|r| r.stdin = Zeroizing::new(b"x".to_vec()));
+    refused(&|r| r.makes_bind_file = Some(b"/x".to_vec()));
+    refused(&|r| r.git_key = Some(Zeroizing::new(b"x".to_vec())));
+    refused(&|r| r.kind = TargetKind::Read);
+    refused(&|r| r.install = an_install_request().install);
+}
+
+#[test]
+fn a_decoded_compose_value_is_checked() {
+    let decode = |value: &[u8]| {
+        let mut body = install_body(&install_value(1, b"tc"));
+        // The same message with a compose field in place of the install one.
+        let at = body.len() - 5 - install_value(1, b"tc").len();
+        body.truncate(at);
+        body.push(0x0e);
+        body.extend_from_slice(&(value.len() as u32).to_be_bytes());
+        body.extend_from_slice(value);
+        decode_req(&raw_request(&body))
+    };
+    let good = b"\0\0\0\x02up\0\0\0\x01a\0\0\0\x01tlist";
+    let call = decode(good).unwrap().compose.unwrap();
+    assert_eq!(
+        (&call.ticket[..], &call.list[..]),
+        (&b"t"[..], &b"list"[..])
+    );
+    for cut in 0..good.len() - 3 {
+        assert!(decode(&good[..cut]).is_err(), "{cut}");
+    }
+    assert!(decode(b"\0\0\0\x02up\0\0\0\x01a\xff\xff\xff\xfftlist").is_err());
+    assert!(decode(b"\0\0\0\x02u\xff\0\0\0\x01a\0\0\0\x01tlist").is_err());
 }

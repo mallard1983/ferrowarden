@@ -932,3 +932,22 @@ fn every_offered_kex_is_a_known_label() {
         }
     }
 }
+
+#[test]
+fn the_compose_names_are_those_of_the_ticket() {
+    use super::compose_ticket::{self, Action};
+    use super::frame::*;
+    assert_eq!(MAX_COMPOSE_TICKET, compose_ticket::MAX_TICKET);
+    assert_eq!(MAX_COMPOSE_LIST as u64, compose_ticket::MAX_LIST);
+    assert_eq!(MAX_COMPOSE_PROJECT, compose_ticket::MAX_PROJECT);
+    for word in COMPOSE_ACTIONS {
+        let known = Action::parse(word).map(Action::as_str);
+        assert_eq!(known, (word != COMPOSE_STATUS).then_some(word));
+    }
+    for name in ["a", "app-1", "-a", "a-", "", "A", "a_b", "a.b", "0"] {
+        assert_eq!(
+            valid_compose_project(name),
+            compose_ticket::valid_project(name)
+        );
+    }
+}
