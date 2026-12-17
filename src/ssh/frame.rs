@@ -155,6 +155,10 @@ pub const MAX_COMPOSE_TICKET: usize = 16 * 1024;
 /// Longest list of protected paths a compose call carries, in bytes. The
 /// helper takes the same limit.
 pub const MAX_COMPOSE_LIST: usize = 4 * 1024 * 1024;
+/// Longest answer of the helper the wrapper relays, in bytes: as much as a
+/// list may be. A recheck names what it removed of every project of the
+/// host, and their number has no limit of its own.
+pub const MAX_COMPOSE_ANSWER: usize = 4 * 1024 * 1024;
 /// Longest name of a compose project, in bytes.
 pub const MAX_COMPOSE_PROJECT: usize = 63;
 /// The calls of `ferrowarden-compose`.

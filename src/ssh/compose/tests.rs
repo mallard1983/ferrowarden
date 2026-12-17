@@ -149,3 +149,38 @@ fn only_a_rule_that_changes_a_project_means_the_helper_is_there() {
         assert!(HostLists::default().view(&t).is_none());
     }
 }
+
+#[test]
+fn a_list_sent_without_an_answer_makes_the_last_success_stale() {
+    let lists = HostLists::default();
+    lists.confirmed("t", what(1), 0);
+    assert!(!lists.due("t", &what(1), 0, Utc::now()));
+    // The same list again changes nothing; another one may now be the host's.
+    lists.sending("t", &what(1));
+    assert!(!lists.due("t", &what(1), 0, Utc::now()));
+    lists.sending("t", &what(2));
+    assert!(lists.due("t", &what(1), 0, Utc::now()));
+}
+
+#[test]
+fn a_retired_target_is_wanted_until_a_recheck_after_its_change() {
+    let lists = HostLists::default();
+    let mut spec = spec("t", "t.lab", &[]);
+    spec.rules = vec![rule("ls /srv")];
+    let t = Target::from_spec(&spec, Profile::Compatible, Source::Api, None).unwrap();
+    assert!(!lists.wanted(&t));
+    lists.retire("t");
+    let at = lists.change();
+    lists.targets_changed();
+    assert!(lists.wanted(&t));
+    // A recheck from before the change does not cover it.
+    lists.done_with(&t, at);
+    assert!(lists.wanted(&t));
+    lists.done_with(&t, lists.change());
+    assert!(!lists.wanted(&t));
+    // Retired again later: an old completion does not clear it.
+    lists.retire("t");
+    lists.targets_changed();
+    lists.done_with(&t, at + 1);
+    assert!(lists.wanted(&t));
+}

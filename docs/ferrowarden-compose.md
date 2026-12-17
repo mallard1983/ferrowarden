@@ -183,11 +183,13 @@ A `status` goes through the wrapper's checks for its target like any run. On a r
 
 **The list** that goes with a ticket holds the `protected_paths` of **every** target with the same host name, whatever its user. Give the targets of one host the same `host`: two names for one machine are two hosts to Ferrowarden. Paths that `write-file` wrote are not in it, since the host's installer keeps its own record of them.
 
+The answer is scrubbed of the values `write-file` wrote on the host, as all output is, and is never redacted by the rules of the items or the profile. An answer whose first line a scrub changed cannot be read, and is taken as no answer.
+
 **When there is no answer** (`ssh_compose_unknown`), the project may have changed. A client that hangs up does not stop the helper. A timeout does, so give a `timeout_secs` only if the action surely fits in it.
 
 ### When the protected paths change
 
-Ferrowarden sends a `--recheck` with the new list by itself, to every target that has a rule that changes a project. It does so after every change to an SSH target that changes the list of the host, and once after each start. Nobody approves it, and the time windows of the target's key do not apply: it follows from the operator's own change and can only take containers away.
+Ferrowarden sends a `--recheck` with the new list by itself, to every target that has a rule that changes a project. It does so after every change to an SSH target that changes the list of the host, and once after each start. `ferrowarden-exec` hands a recheck to the helper right after it takes the run user's lock, before the checks of the host that are about what a run could reach: a path that has just become protected and that the run user can still open must not keep its containers running. Nobody approves it, and the time windows of the target's key do not apply: it follows from the operator's own change and can only take containers away.
 
 **The change is saved at once and does not wait for the recheck.** Until the host has answered, containers that were started before can still have a newly protected path mounted. The target's [`compose_recheck`](api-reference.md#get-v1adminsshtargets) says `pending`, `done` or `failed` with the reason. A recheck that fails is tried again after a minute, then after twice as long each time, up to an hour. It needs the vault unlocked and the target's key to be a write key. Each one is an [`ssh_compose_recheck` event](events.md).
 

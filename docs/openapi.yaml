@@ -949,7 +949,7 @@ paths:
           description: |
             `ssh_targets_busy`: too many lookups of the SSH target store were already waiting (it is stalled, or heavily used), so this request was not started. Nothing was run or sent. Retry shortly.
 
-            `ssh_compose_unavailable`: the rule calls `ferrowarden-compose` and Ferrowarden cannot make the ticket (no install key, or too many protected paths on the host). Nobody was asked and nothing was sent.
+            `ssh_compose_unavailable`: the rule changes a project through `ferrowarden-compose` and Ferrowarden cannot make the ticket (no install key, or too many protected paths on the host). Checked before anybody is asked, and again after the approval, when the list is made; nothing was sent.
           headers:
             X-Request-Id:
               $ref: "#/components/headers/XRequestId"
@@ -3788,7 +3788,7 @@ components:
           type: object
           required: [state]
           additionalProperties: false
-          description: "Present only for a target with a rule that changes a project through `ferrowarden-compose`: whether its host has checked its running projects against the protected paths as they are now. Kept in memory, so `pending` after a start. Not part of `version`."
+          description: "Present only for a target with a rule that changes a project through `ferrowarden-compose`, or one that lost its last such rule until its host confirmed the list of after that change: whether its host has checked its running projects against the protected paths as they are now. Kept in memory, so `pending` after a start. Not part of `version`."
           properties:
             state:
               type: string

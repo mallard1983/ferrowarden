@@ -105,6 +105,9 @@ pub struct HostLists {
     /// Target name -> the last list made for it and its revision.
     revs: Mutex<HashMap<String, Rev>>,
     rechecks: Mutex<HashMap<String, Recheck>>,
+    /// Targets that lost their last rule that changes a project, with the
+    /// change that did it: each gets a recheck made after that change.
+    retiring: Mutex<HashMap<String, u64>>,
     /// Counts the changes to the targets.
     changes: AtomicU64,
     wake: tokio::sync::Notify,
@@ -260,19 +263,36 @@ impl HostLists {
     /// still reaches the host).
     pub fn wanted(&self, target: &Target) -> bool {
         has_helper(target)
-            || (target.disabled.is_none() && lock(&self.rechecks).contains_key(&target.name))
+            || (target.disabled.is_none() && lock(&self.retiring).contains_key(&target.name))
     }
 
-    /// The host confirmed the list of a target that has no helper any more:
-    /// it gets no more rechecks.
-    pub fn done_with(&self, target: &Target) {
-        if !has_helper(target) {
-            let mut rechecks = lock(&self.rechecks);
-            if rechecks
-                .get(&target.name)
-                .is_some_and(|r| r.failed.is_none())
-            {
-                rechecks.remove(&target.name);
+    /// A change is about to take away the last rule of `target` that changes
+    /// a project. Called before the change is counted, so a recheck that
+    /// covers it is one made after a higher [`Self::change`].
+    pub fn retire(&self, target: &str) {
+        lock(&self.retiring).insert(target.to_string(), self.change());
+    }
+
+    /// The host confirmed the list of `target` that was current at `change`.
+    /// One that has no helper any more gets no more rechecks, if that covers
+    /// the change that took its last rule away (an older one does not).
+    pub fn done_with(&self, target: &Target, change: u64) {
+        if has_helper(target) {
+            return;
+        }
+        let mut retiring = lock(&self.retiring);
+        if retiring.get(&target.name).is_some_and(|at| change > *at) {
+            retiring.remove(&target.name);
+            lock(&self.rechecks).remove(&target.name);
+        }
+    }
+
+    /// A list goes to the host of `target` with a call whose answer may never
+    /// come: a success of another list is no longer the host's state.
+    pub fn sending(&self, target: &str, what: &Checked) {
+        if let Some(last) = lock(&self.rechecks).get_mut(target) {
+            if last.what != *what {
+                last.what.sha384 = [0; 48];
             }
         }
     }
@@ -280,6 +300,7 @@ impl HostLists {
     /// Forgets the rechecks of targets that are gone or need none.
     pub fn keep_rechecks(&self, targets: &[&str]) {
         lock(&self.rechecks).retain(|name, _| targets.contains(&name.as_str()));
+        lock(&self.retiring).retain(|name, _| targets.contains(&name.as_str()));
     }
 
     /// What the admin API says of the target's recheck; nothing for a target

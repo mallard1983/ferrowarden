@@ -62,6 +62,14 @@ const MAX_REMOVED: usize = 20;
 /// The helper's word for a list that is not newer than the one it has.
 const NOT_ADOPTED: &str = "list_not_adopted";
 
+/// The most output a call of the helper may bring back: its whole answer.
+pub(super) fn max_answer(state: &AppState) -> usize {
+    state
+        .config
+        .max_response_bytes
+        .max(crate::ssh::frame::MAX_COMPOSE_ANSWER + 1024)
+}
+
 /// Whether Ferrowarden can make a ticket for `target`, asked before a person
 /// is.
 pub(super) async fn ready(state: &Arc<AppState>, target: &Target) -> FerroResult<()> {
@@ -115,6 +123,10 @@ pub(super) async fn call(
     let key = state.install_key().ok_or_else(no_key)?;
     let change = state.ssh_compose.change();
     let list = host_list(state, target).await?;
+    // From now on the host may hold this list whatever the answer is.
+    state
+        .ssh_compose
+        .sending(&target.name, &Checked::of(target, &list));
     let project = Some(call.project.as_str());
     let signed = signed_call(
         target,
@@ -138,6 +150,9 @@ fn read(
         |why: &str| FerroError::SshComposeUnknown(format!("{why}, SSH target {}", target.name));
     let outcome = match result {
         Ok(o) if o.timed_out => return Err(unknown("the call timed out")),
+        Ok(o) if o.truncated || o.withheld => {
+            return Err(unknown("the answer of the host was not whole"))
+        }
         Ok(o) => o,
         Err(ExecError::Refused { reason, .. }) if reason == "compose_unavailable" => {
             return Err(unknown(
@@ -307,7 +322,14 @@ async fn due(state: &Arc<AppState>, name: &str) -> Option<Due> {
         Err(e) => {
             let (what, why) = (Checked::no_list(&target), Reason::from(&e).as_str());
             if state.ssh_compose.blocked(name, what, change, why) {
+                // Nothing was sent, so nothing is journalled; the stream
+                // hears of it, once for each reason.
                 tracing::warn!(target = %name, "No Compose recheck: {e}");
+                let event = SecurityEvent::new(Action::SshComposeRecheck)
+                    .credentials(std::slice::from_ref(&target.key))
+                    .detail_str("target", name)
+                    .detail_str("target_version", &target.version());
+                state.events.emit(event.failed_with(&e));
             }
             return None;
         }
@@ -366,7 +388,7 @@ async fn recheck(state: &Arc<AppState>, name: &str, stop: watch::Receiver<bool>)
             match answer.refused {
                 None => {
                     state.ssh_compose.confirmed(&target.name, what, change);
-                    state.ssh_compose.done_with(target);
+                    state.ssh_compose.done_with(target, change);
                     (event, true)
                 }
                 Some(why) => {
@@ -434,7 +456,7 @@ async fn send_recheck(
     let options = Options::new(
         state.config.crypto.ssh(),
         RECHECK_TIMEOUT,
-        state.config.max_response_bytes,
+        max_answer(state),
     );
     let nothing = || -> crate::ssh::exec::GuardFuture<'_> { Box::pin(async { Ok(()) }) };
     let result = tokio::select! {

@@ -27,11 +27,9 @@ use crate::frame::{
     valid_compose_project, Compose, COMPOSE_ACTIONS, COMPOSE_RECHECK, COMPOSE_STATUS,
 };
 
-/// The most of the helper's stdout the wrapper reads: as much as a
-/// protected list may be. A line is under 300 bytes and a project has at most
-/// 200 services, but a recheck names what it removed of every project of the
-/// host, and their number has no limit of its own.
-pub const MAX_ANSWER: usize = 4 * 1024 * 1024;
+/// The most of the helper's stdout the wrapper reads
+/// ([`crate::frame::MAX_COMPOSE_ANSWER`]).
+pub const MAX_ANSWER: usize = crate::frame::MAX_COMPOSE_ANSWER;
 /// How a compose call ended.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {

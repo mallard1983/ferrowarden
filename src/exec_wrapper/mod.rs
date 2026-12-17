@@ -175,8 +175,8 @@ mod linux {
         MSG_STARTED_READABLE, MSG_SYSTEM_RC, MSG_UID0, MSG_UNSETTLED, MSG_USER_MANAGER,
     };
     use crate::frame::{
-        ExitStatus, ReasonCode, Request, RequestLimits, ResponseFrame, ResponseWriter, TargetKind,
-        DEFAULT_OUTPUT_CEILING,
+        Compose, ExitStatus, ReasonCode, Request, RequestLimits, ResponseFrame, ResponseWriter,
+        TargetKind, COMPOSE_RECHECK, DEFAULT_OUTPUT_CEILING,
     };
 
     /// Where the per-user state lives. Fixed in the binary.
@@ -661,6 +661,44 @@ mod linux {
         ok
     }
 
+    /// One call of the compose helper, under the run user's lock. It may
+    /// last many minutes. The caller hanging up does not end it (see
+    /// `helper::converse`), and the lock stays until the helper is gone.
+    fn answer_compose(
+        cfg: &Config,
+        request: &Request,
+        call: &Compose,
+        out_fd: RawFd,
+        writer: &mut ResponseWriter<sys::FdWriter>,
+        deadline: &sys::Deadline,
+    ) -> Result<ResponseFrame, Stop> {
+        // The last look at the channel, as for a run.
+        if sys::peer_gone(out_fd, Duration::ZERO) {
+            return Err(Stop::ChannelClosed);
+        }
+        match compose::run(cfg, call, Duration::from_millis(request.timeout_ms)) {
+            compose::Outcome::Answered { text, ok } => {
+                // The answer is out within the grace, like a last frame: a
+                // reader that does not read cannot hold the lock (the
+                // deadline `serve` set for the end frame comes later).
+                deadline.set(Some(Instant::now() + cfg.grace));
+                if writer.send_output(false, &text).is_err() {
+                    return Err(Stop::ChannelClosed);
+                }
+                Ok(ResponseFrame::End {
+                    exit: ExitStatus::Code(if ok { 0 } else { 1 }),
+                    timed_out: false,
+                    ended_cleanly: true,
+                    bind_file_sha384: None,
+                    failed_prepare: None,
+                })
+            }
+            compose::Outcome::Unavailable => {
+                Err(Refusal::new(ReasonCode::ComposeUnavailable, MSG_COMPOSE_UNAVAILABLE).into())
+            }
+        }
+    }
+
     fn run_one(
         cfg: &Config,
         mut input: &mut dyn Read,
@@ -731,6 +769,19 @@ mod linux {
         // From here until `serve` drops it, after the end frame, no other run
         // of this user runs.
 
+        // A recheck runs no program of the run user and can only take
+        // containers away: none of the checks below, which are about what a
+        // run could reach, may keep it from the helper. A path that has just
+        // become protected and is still open to the run user, say, is
+        // exactly what it is for.
+        if let Some(call) = request
+            .compose
+            .as_ref()
+            .filter(|c| c.action == COMPOSE_RECHECK)
+        {
+            return answer_compose(cfg, &request, call, out_fd, writer, deadline);
+        }
+
         // A host where the run user has a systemd user manager is not
         // prepared: what the manager starts lives outside the run, and the
         // sweep could not tell it from a program posing as the manager. Under
@@ -795,38 +846,9 @@ mod linux {
         }
 
         // A call of the compose helper is the same: under the lock, after the
-        // same checks, with nothing to confine or sweep. It may last many
-        // minutes. The caller hanging up does not end it (see
-        // `helper::converse`), and the lock stays until the helper is gone.
+        // same checks, with nothing to confine or sweep.
         if let Some(call) = &request.compose {
-            // The last look at the channel, as for a run.
-            if sys::peer_gone(out_fd, Duration::ZERO) {
-                return Err(Stop::ChannelClosed);
-            }
-            return match compose::run(cfg, call, Duration::from_millis(request.timeout_ms)) {
-                compose::Outcome::Answered { text, ok } => {
-                    // The answer is out within the grace, like a last frame:
-                    // a reader that does not read cannot hold the lock (the
-                    // deadline `serve` set for the end frame comes later).
-                    deadline.set(Some(Instant::now() + cfg.grace));
-                    // At most 256 KiB, so one frame, but not by assumption.
-                    if writer.send_output(false, &text).is_err() {
-                        return Err(Stop::ChannelClosed);
-                    }
-                    Ok(ResponseFrame::End {
-                        exit: ExitStatus::Code(if ok { 0 } else { 1 }),
-                        timed_out: false,
-                        ended_cleanly: true,
-                        bind_file_sha384: None,
-                        failed_prepare: None,
-                    })
-                }
-                compose::Outcome::Unavailable => Err(Refusal::new(
-                    ReasonCode::ComposeUnavailable,
-                    MSG_COMPOSE_UNAVAILABLE,
-                )
-                .into()),
-            };
+            return answer_compose(cfg, &request, call, out_fd, writer, deadline);
         }
 
         let read = request.kind == TargetKind::Read;

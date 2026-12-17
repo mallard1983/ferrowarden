@@ -534,6 +534,10 @@ pub async fn change(
         // that version (and records each). A change that leaves the version
         // as it was (nothing changed) retires nothing.
         |state, (before, after): &(Target, Target)| {
+            // Its host still gets the list as this change leaves it.
+            if crate::ssh::compose::has_helper(before) && !crate::ssh::compose::has_helper(after) {
+                state.ssh_compose.retire(&after.name);
+            }
             let (old, new) = (before.version(), after.version());
             if old != new {
                 approvals::ssh_target_changed(

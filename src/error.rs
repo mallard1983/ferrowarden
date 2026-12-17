@@ -373,8 +373,9 @@ pub enum FerroError {
 
     // A call of the host's `ferrowarden-compose` that Ferrowarden cannot make:
     // there is no key to sign its ticket with, or the host's protected paths
-    // do not fit in a list. Nobody was asked. Code `ssh_compose_unavailable`,
-    // 503.
+    // do not fit in a list. Checked before anybody is asked and again after
+    // the approval; nothing is sent either way. Code
+    // `ssh_compose_unavailable`, 503.
     #[error("Running a Compose project on an SSH target is not available: {0}. Nothing was sent to the target.")]
     SshComposeUnavailable(String),
 

@@ -793,7 +793,13 @@ async fn admit(
         ..Options::new(
             state.config.crypto.ssh(),
             Duration::from_secs(timeout),
-            state.config.max_response_bytes,
+            // The helper's whole answer, whatever the limit of other output:
+            // a cut one could name a service that is not there.
+            if matched.compose.is_some() {
+                ssh_compose::max_answer(state)
+            } else {
+                state.config.max_response_bytes
+            },
         )
     };
     // The last look at the time, after every wait and fetch (the target's key,

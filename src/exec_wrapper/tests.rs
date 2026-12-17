@@ -5969,6 +5969,18 @@ touch "$d/finished"; echo ok"#,
         assert_eq!(reply.refusal(), read.refusal());
         assert_eq!(refused_message(&reply), refused_message(&read));
         assert!(!h._tmp.path().join("started").exists());
+        // A recheck runs nothing of the run user and only takes containers
+        // away: the same host does not keep it from the helper.
+        let recheck = call(
+            &h,
+            COMPOSE_RECHECK,
+            None,
+            b"the-ticket",
+            br#"{"protected":[]}"#,
+        );
+        let reply = run(&h, &recheck);
+        ended_ok(&reply);
+        assert!(h._tmp.path().join("started").exists());
     }
 
     #[test]
