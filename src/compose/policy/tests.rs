@@ -30,6 +30,7 @@ fn random_secret() -> String {
 struct FakeHost {
     facts: BTreeMap<String, BindFacts>,
     refuse: BTreeMap<String, &'static str>,
+    run_user: Option<u32>,
 }
 
 impl Host for FakeHost {
@@ -42,6 +43,10 @@ impl Host for FakeHost {
             readable_by_run_user: false,
         }))
     }
+
+    fn is_run_user(&self, uid: u32) -> bool {
+        self.run_user == Some(uid)
+    }
 }
 
 /// One case: the project, the inputs and the host.
@@ -52,7 +57,8 @@ struct T {
     secret: String,
     secrets: Vec<Zeroizing<String>>,
     all_hold: bool,
-    env_file_holders: BTreeSet<String>,
+    known_holders: BTreeSet<String>,
+    held_volumes: BTreeSet<String>,
     files: BTreeMap<String, bool>,
     host: FakeHost,
 }
@@ -91,7 +97,8 @@ impl T {
             secrets: vec![Zeroizing::new(secret.clone())],
             secret,
             all_hold: false,
-            env_file_holders: BTreeSet::new(),
+            known_holders: BTreeSet::new(),
+            held_volumes: BTreeSet::new(),
             files: BTreeMap::from([
                 ("/srv/app/s.txt".to_string(), false),
                 ("/srv/app/p.txt".to_string(), true),
@@ -105,7 +112,8 @@ impl T {
             project: self.project,
             secrets: &self.secrets,
             all_hold: self.all_hold,
-            env_file_holders: &self.env_file_holders,
+            known_holders: &self.known_holders,
+            held_volumes: &self.held_volumes,
             files: &self.files,
         };
         check(&self.p, &inputs, &self.host)
@@ -1149,7 +1157,7 @@ fn all_hold_makes_every_service_a_holder() {
 #[test]
 fn an_env_file_holder_is_a_holder() {
     let mut t = T::new();
-    t.env_file_holders.insert("db".into());
+    t.known_holders.insert("db".into());
     assert_eq!(holders(&t), BTreeSet::from(["db".to_string()]));
 }
 
@@ -1180,7 +1188,7 @@ fn a_config_from_a_protected_file_makes_a_holder() {
 #[test]
 fn a_holder_with_a_writable_bind_is_refused_even_if_nobody_reads_it() {
     let mut t = T::new();
-    t.env_file_holders.insert("web".into());
+    t.known_holders.insert("web".into());
     t.bind("/srv/app/data", false);
     assert_eq!(
         t.run().err(),
@@ -1302,4 +1310,43 @@ fn a_volume_shared_with_a_holder_makes_a_holder() {
     let mut none = BTreeSet::new();
     share_by_volume(&mut none, &services);
     assert!(none.is_empty());
+}
+
+#[test]
+fn a_volume_a_holder_once_had_makes_a_holder() {
+    let mut t = T::new();
+    assert!(holders(&t).is_empty());
+    t.held_volumes.insert("app_data".into());
+    assert_eq!(holders(&t), BTreeSet::from(["web".to_string()]));
+    t.held_volumes = BTreeSet::from(["app_other".into()]);
+    assert!(holders(&t).is_empty());
+    // And the verdict says which to remember.
+    t.known_holders.insert("web".into());
+    let verdict = t.run().unwrap();
+    assert_eq!(verdict.held_volumes, BTreeSet::from(["app_data".into()]));
+}
+
+#[test]
+fn a_holder_may_not_run_as_a_run_user() {
+    let mut t = T::new();
+    t.host.run_user = Some(1000);
+    for (user, code) in [
+        ("1000", Some(reason::USER_IS_RUN_USER)),
+        ("1000:0", Some(reason::USER_IS_RUN_USER)),
+        ("+1000", Some(reason::USER_IS_RUN_USER)),
+        ("01000", Some(reason::USER_IS_RUN_USER)),
+        ("-1", Some("bad_user")),
+        ("1000x", Some("bad_user")),
+        ("99999999999", Some("bad_user")),
+        ("1001:1000", None),
+        ("node", None),
+        ("", None),
+    ] {
+        t.p["services"]["db"]["user"] = json!(user);
+        // Without a secret it is free to.
+        t.known_holders.clear();
+        assert!(t.run().is_ok(), "{user}");
+        t.known_holders.insert("db".into());
+        assert_eq!(t.run().err().map(|r| r.0), code, "{user}");
+    }
 }

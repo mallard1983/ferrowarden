@@ -100,6 +100,8 @@ that is, the service, its state, its health and its exit code. A name with any c
 7. The checked project is stored as a **generation**: a root-only directory under `/var/lib/ferrowarden-compose/generations/<project>/` with the rendered file and copies of the files handed to services as secrets and configs. Every service gets the label `dev.ferrowarden.compose.generation` and loses the `MKNOD` capability (a disk's device file made in a bind mount would hand the disk to a user of the host).
 8. `docker compose up --detach --remove-orphans` runs from that file, with a fixed environment (`compose_failed`).
 
+The names of the volumes that services holding a secret mount are kept in `/var/lib/ferrowarden-compose/volumes/<project>` before anything starts.
+
 `start`, `stop`, `restart` and `down` use the stored generation and render nothing (`not_up` when there is none). A generation is deleted when no container of it is left. `down` keeps the named volumes. No action shows logs, the configuration or a shell.
 
 `up`, `start`, `stop`, `restart` and `down` are refused while a container that the helper did not start carries the project's name (`foreign_container`) or mounts one of its volumes (`volume_in_use`).
@@ -124,9 +126,12 @@ A service **holds a secret** when
 - it is given a protected file as a secret or config, or names a protected env file as its `env_file`;
 - a value from a protected env file occurs anywhere in its rendered configuration, whole or inside a longer text such as a URL;
 - it shares a named volume with a service that holds one, directly or through others;
+- it mounts a named volume that a service holding a secret has had at any time since the volume was made, or it held a secret itself when the project was last brought up (a new container takes over the anonymous volumes of the old one);
 - or the helper cannot tell. Every service of the project then counts: when a protected env file has a value shorter than 4 characters, or one with a space, a quote or a backslash in it (Compose may take such a value apart), and when a compose file is itself protected.
 
-Such a service may have no writable bind mount (`mount_writable_by_secret_holder`) and none that a run user can read (`mount_readable_by_run_user`). Its data goes in named volumes, which only root reads.
+Such a service may have no writable bind mount (`mount_writable_by_secret_holder`) and none that a run user can read (`mount_readable_by_run_user`). Its data goes in named volumes, which no user of the host but root reads, and which the helper remembers: to give such a volume to a service with a writable bind mount, remove the volume first (as root, with `docker volume rm`). A service that only used to hold a secret is free of it after a `down`.
+
+It also may not run as a run user of the host (`user_is_run_user`), because that user could read its environment and its files through `/proc`. The helper sees a number in `user:`. **It does not see a user's name, the user an image sets, or one a program in the container changes to** (`PUID=1000`, say). Give the run users of the host ids that no image uses. A run through `ferrowarden-exec` cannot read such a process in any case: its Landlock domain keeps it from every process outside the run.
 
 A value from a protected env file may not be in a name that others see: a service, container, host, network, volume or image name, a label's key, a port (`secret_in_name`), or a top-level `x-` section (`secret_in_top_level`).
 
@@ -136,10 +141,10 @@ The search finds a value as it is. One that the project's author encodes, or wri
 
 A source must exist, lie under one of the registration's roots (`mount_outside_roots`), and be reached through directories that only root and the write user can change, with no link on the way (`mount_source_unsafe`). It may not
 
-- be, hold or lie in a protected path, by name or through another mount of the same file system (`mount_protected`), nor a system directory or one of the helper's own (`mount_system`);
+- be, hold or lie in a protected path, under any name that the host's mounts give it (`mount_protected`), nor a system directory or one of the helper's own (`mount_system`);
 - be named by a systemd unit, a cron entry or a sudoers entry (`mount_run_by_system`). This is a search for the path in those files, so a comment counts;
 - lie inside a directory that another mount lets a container write to (`mount_in_writable_mount`): a process there could put a link in its place;
-- hold a registered input, unless it is read-only (`mount_covers_input`);
+- hold a registered input, of this project or another, unless it is read-only (`mount_covers_input`). `up` is refused with the same reason while another project's running container can write to one of this project's inputs;
 - hold anything that a run user other than the write user can change (`mount_changeable_by_run_user`), or a socket, pipe or device (`mount_special_file`). To see that, the helper looks at every file in it, up to 200,000 in all (`mount_tree_too_big`).
 
 The last check is skipped for what lies in a `data` directory, which services change as they run. **By a `data` line the operator states that no run user can change or plant files in there in a way that matters to the services.** Everything else on this list still applies to it.

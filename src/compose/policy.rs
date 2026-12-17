@@ -96,6 +96,7 @@ pub(crate) mod reason {
         MOUNT_COVERS_INPUT = "mount_covers_input";
         MOUNT_WRITABLE_BY_SECRET_HOLDER = "mount_writable_by_secret_holder";
         MOUNT_READABLE_BY_RUN_USER = "mount_readable_by_run_user";
+        USER_IS_RUN_USER = "user_is_run_user";
         VOLUME_UNDECLARED = "volume_undeclared";
         VOLUME_KEY = "volume_key";
         VOLUME_EXTERNAL = "volume_external";
@@ -125,6 +126,9 @@ pub(crate) trait Host {
     /// or the host's own refusal (a source outside the bind roots, one the
     /// walk cannot finish, and the like).
     fn bind(&self, source: &str, read_only: bool) -> Result<BindFacts, Refusal>;
+
+    /// Whether a run user of the host is, or can act as, `uid`.
+    fn is_run_user(&self, uid: u32) -> bool;
 }
 
 /// Two facts the rules need about a bind source.
@@ -144,10 +148,14 @@ pub(crate) struct Inputs<'a> {
     /// Every service counts as holding a secret: a protected compose file, or
     /// a value too short to search for.
     pub all_hold: bool,
-    /// Services that name a protected env file as `env_file`. Compose
-    /// resolves `env_file` into `environment`, so the rendered form no longer
-    /// says so.
-    pub env_file_holders: &'a BTreeSet<String>,
+    /// Services that hold a secret for a reason the rendered form does not
+    /// show: they name a protected env file as `env_file` (Compose resolves it
+    /// into `environment`), or held one when they were last brought up (a new
+    /// container of a service takes over its anonymous volumes).
+    pub known_holders: &'a BTreeSet<String>,
+    /// The real names of the project's volumes that a service holding a secret
+    /// has had, at any time: what it wrote may still be there.
+    pub held_volumes: &'a BTreeSet<String>,
     /// Sources a secret or config may come from (registered `file` inputs);
     /// the flag says whether the file is protected.
     pub files: &'a BTreeMap<String, bool>,
@@ -175,6 +183,8 @@ pub(crate) struct Verdict {
     pub handed: BTreeSet<String>,
     /// The real names of the project's volumes.
     pub volumes: Vec<String>,
+    /// Those that a service holding a secret mounts.
+    pub held_volumes: BTreeSet<String>,
 }
 
 type Obj = Map<String, Value>;
@@ -312,6 +322,23 @@ fn share_by_volume(holders: &mut BTreeSet<String>, services: &[(&String, Vec<Str
     }
 }
 
+/// Whether a service says it runs as a run user of the host. Such a user could
+/// read the environment and the files of its processes in the host's `/proc`.
+/// A name, or no `user` at all, is for the image to say, so it is not seen
+/// here.
+fn runs_as_a_run_user(service: &Value, host: &dyn Host) -> Result<bool, Refusal> {
+    let Some(user) = service.get("user").and_then(Value::as_str) else {
+        return Ok(false);
+    };
+    let id = user.split(':').next().unwrap_or_default();
+    // Docker takes what starts like a number for one.
+    if !id.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '+' | '-')) {
+        return Ok(false);
+    }
+    let uid: u32 = id.parse().map_err(|_| shape::bad("user"))?;
+    Ok(host.is_run_user(uid))
+}
+
 /// Decides whether root may run the project. `rendered` is the JSON of
 /// `docker compose config --format json` for it.
 pub(crate) fn check(
@@ -349,6 +376,7 @@ pub(crate) fn check(
         binds: Vec::new(),
         handed: declared.handed.clone(),
         volumes: declared.volume_names(),
+        held_volumes: BTreeSet::new(),
     };
     let mut mounts = 0usize;
     let mut volumes: Vec<(&String, Vec<String>)> = Vec::new();
@@ -363,7 +391,15 @@ pub(crate) fn check(
         if found.holds {
             verdict.holders.insert(name.clone());
         }
-        volumes.push((name, found.volumes));
+        let mounted: Vec<String> = found
+            .volumes
+            .iter()
+            .filter_map(|key| declared.volumes.get(key).cloned())
+            .collect();
+        if mounted.iter().any(|v| inputs.held_volumes.contains(v)) {
+            verdict.holders.insert(name.clone());
+        }
+        volumes.push((name, mounted));
         for (source, read_only) in found.binds {
             verdict.binds.push(Bind {
                 service: name.clone(),
@@ -373,6 +409,15 @@ pub(crate) fn check(
         }
     }
     share_by_volume(&mut verdict.holders, &volumes);
+    for (name, mounted) in volumes {
+        if !verdict.holders.contains(name) {
+            continue;
+        }
+        verdict.held_volumes.extend(mounted);
+        if runs_as_a_run_user(&services[name], host)? {
+            return Err(refuse(reason::USER_IS_RUN_USER));
+        }
+    }
     // The host is asked last, so every shape rule has been applied before
     // anything touches the file system.
     for bind in &verdict.binds {

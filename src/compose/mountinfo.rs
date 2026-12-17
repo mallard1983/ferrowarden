@@ -12,8 +12,6 @@
 //! mount hides another, the hidden one is counted too: that can only refuse
 //! more.
 
-use crate::pattern;
-
 /// The most bytes of `mountinfo` that are read.
 pub(crate) const MAX_BYTES: usize = 16 * 1024 * 1024;
 
@@ -166,26 +164,29 @@ impl Mounts {
         })
     }
 
-    /// Whether a bind of `dir` shows something `pattern` could match under
-    /// another name than the one the pattern is written with. The match by
-    /// name is [`super::list`]'s; here the fixed part of the pattern (the
-    /// components before its first wildcard) stands for all of it.
-    pub(crate) fn pattern_aliased(&self, dir: &str, pattern: &pattern::Pattern) -> bool {
-        let mut fixed = String::new();
-        for comp in pattern.comps() {
-            let pattern::Comp::Lit(name) = comp else {
-                break;
-            };
-            fixed.push('/');
-            fixed.push_str(name);
+    /// Every name on this host of what a bind of `dir` shows, or of a part of
+    /// it: `dir` itself, and each place it shows under each mount that has
+    /// that place or lies in it. A pattern is a statement about names, so it
+    /// is matched against all of them. `None` when it cannot be answered.
+    pub(crate) fn names(&self, dir: &str) -> Option<Vec<String>> {
+        let mut out = vec![dir.to_owned()];
+        for s in self.shown(dir)? {
+            for m in self.0.iter().filter(|m| m.dev == s.dev) {
+                if at_or_under(&s.path, &m.root) {
+                    let rest = if m.root == "/" {
+                        &s.path
+                    } else {
+                        &s.path[m.root.len()..]
+                    };
+                    out.push(join(&m.point, rest));
+                } else if at_or_under(&m.root, &s.path) {
+                    out.push(m.point.clone());
+                }
+            }
         }
-        // A pattern that starts with a wildcard has no place of its own:
-        // `/**/secret` can match by name only, and its alias is found when
-        // the tree is walked.
-        if fixed.is_empty() || at_or_under(dir, &fixed) || at_or_under(&fixed, dir) {
-            return false;
-        }
-        self.shows(dir, &fixed)
+        out.sort();
+        out.dedup();
+        Some(out)
     }
 }
 
@@ -262,14 +263,26 @@ mod tests {
     }
 
     #[test]
-    fn a_pattern_is_found_under_another_name() {
-        let m = mounts(&[("8:1", "/", "/"), ("8:1", "/srv/app", "/mnt/alias")]);
-        let p = |s: &str| pattern::parse(s.as_bytes()).unwrap();
-        assert!(m.pattern_aliased("/mnt/alias", &p("/srv/app/*/key")));
-        assert!(m.pattern_aliased("/mnt/alias/a", &p("/srv/**/key")));
-        // By its own name it is not an alias: the name match decides.
-        assert!(!m.pattern_aliased("/srv/app/a", &p("/srv/**/key")));
-        assert!(!m.pattern_aliased("/opt/x", &p("/srv/**/key")));
+    fn every_name_of_what_a_directory_shows_is_found() {
+        let m = mounts(&[
+            ("8:1", "/", "/"),
+            ("8:1", "/srv/x/app", "/srv/media/pics/alias"),
+            ("8:1", "/srv/y", "/mnt/y"),
+            ("8:2", "/", "/srv/y/disk"),
+            ("8:2", "/in", "/opt/in"),
+        ]);
+        let names = |dir: &str| m.names(dir).unwrap();
+        // A mount inside it, by the name it has elsewhere.
+        assert!(names("/srv/media/pics").contains(&"/srv/x/app".to_owned()));
+        assert!(names("/srv/media/pics/alias/sub").contains(&"/srv/x/app/sub".to_owned()));
+        // A directory of a file system that is mounted twice, and a part of
+        // what another file system in it holds.
+        assert_eq!(names("/mnt/y/a"), ["/mnt/y/a", "/srv/y/a"]);
+        assert_eq!(
+            names("/srv/y"),
+            ["/mnt/y", "/opt/in", "/srv/y", "/srv/y/disk"]
+        );
+        assert_eq!(names("/opt/x"), ["/opt/x"]);
     }
 
     #[test]

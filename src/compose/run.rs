@@ -18,6 +18,7 @@
 //! 7. the action.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -46,6 +47,8 @@ const INPUT_TIME: Duration = Duration::from_secs(30);
 const LOCK_TIME: Duration = Duration::from_secs(30);
 /// The shortest value that is searched for: the scrubber's.
 const MIN_SECRET: usize = 4;
+/// The most bytes of the record of a project's volumes.
+const MAX_HELD: usize = 1024 * 1024;
 /// The most bytes of a registration.
 const MAX_REGISTRATION: usize = 64 * 1024;
 
@@ -632,6 +635,8 @@ impl<'a> Helper<'a> {
             Action::Up => {
                 let (g, verdict) = self.prepare(host, reg, text)?;
                 self.no_stranger(project, &verdict)?;
+                // Before anything can be written there.
+                self.remember_held_volumes(project, &verdict)?;
                 let started = self.docker.compose(
                     project,
                     &g.rendered(),
@@ -669,6 +674,44 @@ impl<'a> Helper<'a> {
             Action::Recheck => return refuse(reason::INTERNAL),
         }
         self.status(project)
+    }
+
+    /// The project's volumes that a service holding a secret has had. One that
+    /// is gone from Docker is left out: what was in it went with it.
+    fn held_volumes(&self, project: &str) -> Result<BTreeSet<String>, Refusal> {
+        let dir = self.state_subdir("volumes")?;
+        let name = OsString::from(project);
+        let Some(bytes) = fsx::read_record(&dir, &name, self.cfg.trusted_uid, MAX_HELD)
+            .or(refuse(reason::STATE_FAILED))?
+        else {
+            return Ok(BTreeSet::new());
+        };
+        let all: BTreeSet<String> =
+            serde_json::from_slice(&bytes).or(refuse(reason::STATE_FAILED))?;
+        let mut held = BTreeSet::new();
+        for volume in all {
+            if self.docker.has_volume(&volume)? {
+                held.insert(volume);
+            }
+        }
+        Ok(held)
+    }
+
+    fn remember_held_volumes(&self, project: &str, verdict: &Verdict) -> Result<(), Refusal> {
+        let mut held = self.held_volumes(project)?;
+        let before = held.len();
+        held.extend(verdict.held_volumes.iter().cloned());
+        if held.len() == before {
+            return Ok(());
+        }
+        let bytes = serde_json::to_vec(&held).or(refuse(reason::INTERNAL))?;
+        if bytes.len() > MAX_HELD {
+            return refuse(reason::STATE_FAILED);
+        }
+        let dir = self.state_subdir("volumes")?;
+        // data-inventory: compose-helper-volumes
+        fsx::write_atomic(&dir, OsStr::new(project), ".new-", &bytes)
+            .or(refuse(reason::STATE_FAILED))
     }
 
     /// Removes the generations of a project that no container is from.
@@ -859,7 +902,11 @@ impl<'a> Helper<'a> {
                 }
             }
         }
-        let env_file_holders = env_file_users(found.named, &found.protected_env)?;
+        let mut known_holders = env_file_users(found.named, &found.protected_env)?;
+        // `g` has no record yet, so these are the ones before it.
+        for earlier in generation::list(&self.base(), &reg.project)? {
+            known_holders.extend(earlier.record()?.verdict.holders);
+        }
 
         // 5. The checks.
         let verdict = policy::check(
@@ -868,12 +915,13 @@ impl<'a> Helper<'a> {
                 project: &reg.project,
                 secrets: &secrets,
                 all_hold,
-                env_file_holders: &env_file_holders,
+                known_holders: &known_holders,
+                held_volumes: &self.held_volumes(&reg.project)?,
                 files: &found.files,
             },
             fs,
         )?;
-        self.no_source_in_a_writable_mount(host, &reg.project, &verdict)?;
+        self.no_writable_mount_in_the_way(host, reg, &verdict)?;
 
         // 6. What is run: the checked file with the handed files replaced by
         // copies, so nothing that changes later reaches a container.
@@ -976,19 +1024,24 @@ impl<'a> Helper<'a> {
         Ok(out)
     }
 
-    /// Refuses a bind source inside a directory that some container can write
-    /// to. A root process there could put a link in its place, and Docker
-    /// would follow it at the next start, to any file of the host.
-    fn no_source_in_a_writable_mount(
+    /// Refuses what a root process in a container could turn against another
+    /// project or the host, through a directory it can write to.
+    ///
+    /// * A bind source inside that directory: the process could put a link in
+    ///   its place, and Docker would follow it at the next start, to any file
+    ///   of the host.
+    /// * An input of any registered project in it: the process could change
+    ///   what that project runs. ([`policy`] sees to the project's own.)
+    fn no_writable_mount_in_the_way(
         &self,
         host: &Host,
-        project: &str,
+        reg: &Registration,
         verdict: &Verdict,
     ) -> Result<(), Refusal> {
         let mut others: Vec<Verdict> = Vec::new();
         let base = self.base();
         for other in generation::projects(&base)? {
-            if other != project {
+            if other != reg.project {
                 for g in generation::list(&base, &other)? {
                     others.push(g.record()?.verdict);
                 }
@@ -999,6 +1052,20 @@ impl<'a> Helper<'a> {
             .chain([verdict])
             .flat_map(|v| v.binds.iter())
             .collect();
+        let shows_input_of = |binds: &[policy::Bind], of: &Registration| {
+            binds.iter().filter(|b| !b.read_only).any(|b| {
+                of.inputs()
+                    .any(|(_, input)| host.mounts.shows(&b.source, input))
+            })
+        };
+        let ours_in_theirs = others.iter().any(|v| shows_input_of(&v.binds, reg));
+        let theirs_in_ours = self
+            .registrations()?
+            .iter()
+            .any(|(of, _)| shows_input_of(&verdict.binds, of));
+        if ours_in_theirs || theirs_in_ours {
+            return refuse(policy::reason::MOUNT_COVERS_INPUT);
+        }
         for writable in all.iter().filter(|b| !b.read_only) {
             for bind in &all {
                 let same_or_above = mountinfo::at_or_under(&writable.source, &bind.source);

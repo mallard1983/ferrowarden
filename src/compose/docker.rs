@@ -183,6 +183,16 @@ impl Docker {
         Ok(list)
     }
 
+    /// Whether Docker has a volume of this name. One with a name that does not
+    /// go into a request as it is counts as there.
+    pub(crate) fn has_volume(&self, name: &str) -> Result<bool, Refusal> {
+        let plain = !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+        Ok(!plain || self.get(&format!("/volumes/{name}"))?.is_some())
+    }
+
     /// `None` when the container has gone meanwhile.
     pub(crate) fn health(&self, c: &Container) -> Result<Option<Health>, Refusal> {
         let Some(body) = self.get(&format!("/containers/{}/json", c.id))? else {

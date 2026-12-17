@@ -142,7 +142,7 @@ pub(super) fn check(
     }
 
     let mut found = Found {
-        holds: ctx.inputs.all_hold || ctx.inputs.env_file_holders.contains(name),
+        holds: ctx.inputs.all_hold || ctx.inputs.known_holders.contains(name),
         binds: Vec::new(),
         volumes: Vec::new(),
         mounts: 0,

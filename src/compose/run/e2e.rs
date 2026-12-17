@@ -505,6 +505,123 @@ fn e2e_an_input_that_becomes_protected_takes_its_containers() {
 
 #[test]
 #[ignore = "needs the host of scripts/compose-helper-test.sh"]
+fn e2e_what_a_volume_holds_is_not_forgotten() {
+    let lab = Lab::new();
+    assert_eq!(lab.call(Action::Up), Ok(strings(&BOTH_RUN)));
+    // The same project, with nothing of the secret in it any more: the volume
+    // still has what the service wrote.
+    let without = format!(
+        "services:\n\
+         \x20 plain:\n\
+         \x20   image: {IMAGE}\n\
+         \x20   command: [sh, -c, 'cp -r /state /data; exec sleep 600']\n\
+         \x20   init: true\n\
+         \x20   volumes: ['./data:/data', 'state:/state']\n\
+         volumes: {{state: {{}}}}\n"
+    );
+    lab.project(&without);
+    let refused = Err(policy::reason::MOUNT_WRITABLE_BY_SECRET_HOLDER);
+    assert_eq!(lab.call(Action::Up), refused);
+    assert_eq!(lab.call(Action::Down), Ok(vec![]));
+    assert_eq!(lab.call(Action::Up), refused);
+    // What was in a removed volume went with it.
+    sh("docker volume rm app_state");
+    let up = lab.call(Action::Up);
+    assert_eq!(up, Ok(strings(&["service plain running none -"])));
+    // A service that held a secret passes its anonymous volumes on.
+    assert_eq!(lab.call(Action::Down), Ok(vec![]));
+    lab.project(&lab.services(""));
+    assert_eq!(lab.call(Action::Up), Ok(strings(&BOTH_RUN)));
+    lab.project(
+        &without
+            .replace("plain:", "holder:")
+            .replace(", 'state:/state'", ""),
+    );
+    assert_eq!(lab.call(Action::Up), refused);
+}
+
+#[test]
+#[ignore = "needs the host of scripts/compose-helper-test.sh"]
+fn e2e_a_holder_may_not_run_as_a_run_user() {
+    let lab = Lab::new();
+    let uid = sh("id -u fwwrite");
+    let with = |service: &str| {
+        let head = format!("  {service}:\n");
+        let body = format!("{head}    user: '{uid}'\n");
+        lab.project(&lab.services("").replace(&head, &body));
+        lab.call(Action::Up)
+    };
+    assert_eq!(with("holder"), Err(policy::reason::USER_IS_RUN_USER));
+    assert_eq!(with("plain"), Ok(strings(&BOTH_RUN)));
+}
+
+#[test]
+#[ignore = "needs the host of scripts/compose-helper-test.sh"]
+fn e2e_a_wildcard_covers_a_file_under_another_name() {
+    let lab = Lab::new();
+    sh(
+        "mkdir -p /srv/x/app /srv/media/pics/alias; echo x > /srv/x/app/tok; \
+        mount --bind /srv/x/app /srv/media/pics/alias",
+    );
+    lab.project(
+        &lab.services("")
+            .replace("'./data:/data'", "'/srv/media/pics:/m:ro'"),
+    );
+    let refused = lab.call_with(Action::Up, r#"{"protected":["/srv/*/app/tok"]}"#);
+    let other = lab.call_with(Action::Up, r#"{"protected":["/srv/*/app2/tok"]}"#);
+    sh("umount /srv/media/pics/alias");
+    assert_eq!(refused, Err(hostfs::reason::MOUNT_PROTECTED));
+    assert_eq!(other, Ok(strings(&BOTH_RUN)));
+}
+
+#[test]
+#[ignore = "needs the host of scripts/compose-helper-test.sh"]
+fn e2e_a_project_cannot_write_to_another_ones_files() {
+    let lab = Lab::new();
+    // `bb` has a writable mount over the files of `app`.
+    let conf = "/etc/ferrowarden-exec/compose/bb.conf";
+    put(
+        conf,
+        b"target host-a\ndirectory /srv/bb\ncompose /srv/bb/compose.yml\nroot /srv/app\n",
+        0o644,
+    );
+    let bb = |mount: &str| {
+        let compose = format!(
+            "services:\n  w:\n    image: {IMAGE}\n    command: [sleep, '600']\n    \
+             init: true\n    volumes: ['{mount}']\n"
+        );
+        put("/srv/bb/compose.yml", compose.as_bytes(), 0o644);
+    };
+    let up = |project: &str| {
+        lab.send(
+            &[project, "up"],
+            &lab.input(Some(project), Action::Up, r#"{"protected":[]}"#),
+        )
+    };
+    // Without a file Ferrowarden wrote in there, which would refuse it first.
+    sh("rm -r /srv/app/.env /srv/app/key /var/lib/ferrowarden-install/written");
+    let app = format!(
+        "services:\n  a:\n    image: {IMAGE}\n    command: [sleep, '600']\n    init: true\n"
+    );
+    lab.project(&app);
+    let registration = "/etc/ferrowarden-exec/compose/app.conf";
+    let plain = "target host-a\ndirectory /srv/app\ncompose /srv/app/compose.yml\n";
+    put(registration, plain.as_bytes(), 0o644);
+    let refused = Err(policy::reason::MOUNT_COVERS_INPUT);
+    bb("/srv/app:/s");
+    assert_eq!(up("bb"), refused);
+    // The other way round: `bb` was up before `app` was registered.
+    sh(&format!("mv {registration} /tmp/app.conf"));
+    assert!(up("bb").is_ok());
+    sh(&format!("mv /tmp/app.conf {registration}"));
+    assert_eq!(up("app"), refused);
+    bb("/srv/app/data:/s");
+    assert!(up("bb").is_ok());
+    assert!(up("app").is_ok());
+}
+
+#[test]
+#[ignore = "needs the host of scripts/compose-helper-test.sh"]
 fn e2e_a_stranger_in_the_project_stops_it() {
     let lab = Lab::new();
     let run = |args: &str| {

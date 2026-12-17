@@ -106,10 +106,6 @@ impl ProtectedList {
         serde_json::to_vec(&raw).unwrap_or_default()
     }
 
-    pub(crate) fn patterns(&self) -> &[Pattern] {
-        &self.patterns
-    }
-
     /// The patterns as written.
     #[cfg(test)]
     pub(crate) fn texts(&self) -> &[String] {

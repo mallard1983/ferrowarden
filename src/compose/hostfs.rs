@@ -482,6 +482,10 @@ fn reopen(fd: &OwnedFd, flags: i32) -> Result<std::fs::File, Refusal> {
 }
 
 impl Host for HostFs<'_> {
+    fn is_run_user(&self, uid: u32) -> bool {
+        self.users.iter().any(|u| u.owns(uid))
+    }
+
     fn bind(&self, source: &str, read_only: bool) -> Result<BindFacts, Refusal> {
         if !crate::ticket::valid_path(source) || source.chars().any(char::is_control) {
             return refuse(reason::MOUNT_SOURCE_UNSAFE);
@@ -490,14 +494,15 @@ impl Host for HostFs<'_> {
             return refuse(reason::MOUNT_OUTSIDE_ROOTS);
         }
         // By name and by place: what would the container see?
+        let names = self
+            .mounts
+            .names(source)
+            .ok_or(Refusal(reason::HOST_UNREADABLE))?;
         if self.written.iter().any(|w| self.mounts.shows(source, w))
-            || self.lists.iter().any(|l| {
-                l.covers(source)
-                    || l.reaches_under(source)
-                    || l.patterns()
-                        .iter()
-                        .any(|p| self.mounts.pattern_aliased(source, p))
-            })
+            || self
+                .lists
+                .iter()
+                .any(|l| names.iter().any(|n| l.covers(n) || l.reaches_under(n)))
         {
             return refuse(reason::MOUNT_PROTECTED);
         }
