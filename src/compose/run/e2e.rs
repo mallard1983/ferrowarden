@@ -527,7 +527,10 @@ fn e2e_what_a_volume_holds_is_not_forgotten() {
     // What was in a removed volume went with it.
     sh("docker volume rm app_state");
     let up = lab.call(Action::Up);
-    assert_eq!(up, Ok(strings(&["service plain running none -"])));
+    let plain = Ok(strings(&["service plain running none -"]));
+    assert_eq!(up, plain);
+    // Nor does the new one of that name count as the old.
+    assert_eq!(lab.call(Action::Up), plain);
     // A service that held a secret passes its anonymous volumes on.
     assert_eq!(lab.call(Action::Down), Ok(vec![]));
     lab.project(&lab.services(""));

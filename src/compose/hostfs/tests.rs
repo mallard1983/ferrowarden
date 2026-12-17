@@ -302,3 +302,20 @@ fn a_written_file_with_a_second_name_is_refused() {
         Some(reason::PROTECTED_FILE_LINKED)
     );
 }
+
+#[test]
+fn a_wildcard_matches_a_file_under_another_name() {
+    let mut t = Tree::new();
+    t.dir("/srv/media/pics/alias");
+    t.mounts = Mounts::parse(
+        b"1 0 8:1 / / rw - ext4 x rw\n2 1 8:1 /srv/x/app /srv/media/pics/alias rw - ext4 x rw\n",
+    )
+    .unwrap();
+    let list = |p: &str| vec![ProtectedList::from_texts(vec![p.into()]).unwrap()];
+    t.lists = list("/srv/*/app/.env");
+    // The mount itself, and a directory above it.
+    t.refused("/srv/media/pics/alias", reason::MOUNT_PROTECTED);
+    t.refused("/srv/media/pics", reason::MOUNT_PROTECTED);
+    t.lists = list("/srv/*/other/.env");
+    assert!(t.bind("/srv/media/pics", true).is_ok());
+}

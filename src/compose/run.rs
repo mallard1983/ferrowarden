@@ -676,9 +676,9 @@ impl<'a> Helper<'a> {
         self.status(project)
     }
 
-    /// The project's volumes that a service holding a secret has had. One that
-    /// is gone from Docker is left out: what was in it went with it.
-    fn held_volumes(&self, project: &str) -> Result<BTreeSet<String>, Refusal> {
+    /// The record of the project's volumes that a service holding a secret has
+    /// had.
+    fn recorded_volumes(&self, project: &str) -> Result<BTreeSet<String>, Refusal> {
         let dir = self.state_subdir("volumes")?;
         let name = OsString::from(project);
         let Some(bytes) = fsx::read_record(&dir, &name, self.cfg.trusted_uid, MAX_HELD)
@@ -686,10 +686,13 @@ impl<'a> Helper<'a> {
         else {
             return Ok(BTreeSet::new());
         };
-        let all: BTreeSet<String> =
-            serde_json::from_slice(&bytes).or(refuse(reason::STATE_FAILED))?;
+        serde_json::from_slice(&bytes).or(refuse(reason::STATE_FAILED))
+    }
+
+    /// Those of them that Docker still has: what was in another went with it.
+    fn held_volumes(&self, project: &str) -> Result<BTreeSet<String>, Refusal> {
         let mut held = BTreeSet::new();
-        for volume in all {
+        for volume in self.recorded_volumes(project)? {
             if self.docker.has_volume(&volume)? {
                 held.insert(volume);
             }
@@ -699,9 +702,10 @@ impl<'a> Helper<'a> {
 
     fn remember_held_volumes(&self, project: &str, verdict: &Verdict) -> Result<(), Refusal> {
         let mut held = self.held_volumes(project)?;
-        let before = held.len();
         held.extend(verdict.held_volumes.iter().cloned());
-        if held.len() == before {
+        // One that is gone leaves the record too: the project may be about to
+        // make a new one of that name.
+        if held == self.recorded_volumes(project)? {
             return Ok(());
         }
         let bytes = serde_json::to_vec(&held).or(refuse(reason::INTERNAL))?;
