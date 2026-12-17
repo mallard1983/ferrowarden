@@ -3648,10 +3648,11 @@ fn a_cleared_grant_whose_minutes_had_run_out_expired() {
     let (id, _, _g) = pending_id(ask.check(&s, &["a"], &cfg(), t0()));
     approve(&s, &id, 1, t0());
     let cleared = s.clear_key("k1");
+    assert!(cleared.at.is_some());
     let grant = &cleared.grants[0];
     let just_before = grant.expires - chrono::Duration::milliseconds(1);
-    let revoked = cleared_grant_event(grant, ClearCause::KeyRevoke, just_before);
+    let revoked = cleared_grant_event(grant, ClearCause::KeyRevoke, Some(just_before));
     assert_eq!(revoked.event.action, Action::GrantRevoked);
-    let expired = cleared_grant_event(grant, ClearCause::KeyRevoke, grant.expires);
+    let expired = cleared_grant_event(grant, ClearCause::KeyRevoke, Some(grant.expires));
     assert_eq!(expired.event.action, Action::GrantExpired);
 }

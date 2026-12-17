@@ -1604,6 +1604,9 @@ pub struct Cleared {
     pub grants: Vec<GrantView>,
     /// Approvals that were approved for one operation and not used yet.
     pub approved: Vec<PendingView>,
+    /// When they were removed, read under the store's lock: a grant whose
+    /// minutes had run out by then had expired. `None`: nothing was.
+    pub at: Option<DateTime<Utc>>,
 }
 
 /// What a sweep removed.
@@ -2791,7 +2794,10 @@ impl ApprovalStore {
             })
             .map(|(id, _)| id.clone())
             .collect();
-        let mut cleared = Cleared::default();
+        let mut cleared = Cleared {
+            at: Some(Utc::now()),
+            ..Cleared::default()
+        };
         for id in ids {
             if let Some(p) = inner.pending.remove(&id) {
                 let _ = p.tx.send(wake);
@@ -4062,15 +4068,18 @@ fn grant_event(action: Action, g: &GrantView) -> SecurityEvent {
 
 /// What ended a grant that a clear removed: the clear, unless its minutes
 /// had run out before and the sweep had not come by yet.
-fn cleared_grant_event(g: &GrantView, cause: ClearCause, now: DateTime<Utc>) -> SecurityEvent {
-    if g.expires <= now {
+fn cleared_grant_event(
+    g: &GrantView,
+    cause: ClearCause,
+    removed: Option<DateTime<Utc>>,
+) -> SecurityEvent {
+    if removed.is_some_and(|at| g.expires <= at) {
         return grant_event(Action::GrantExpired, g);
     }
     grant_event(Action::GrantRevoked, g).detail("cause", cause.as_str())
 }
 
 fn record_cleared(state: &AppState, cleared: Cleared, cause: ClearCause) {
-    let now = Utc::now();
     for v in &cleared.pending {
         state.emit_noted(expired_event(v, cause.as_str()));
     }
@@ -4080,7 +4089,7 @@ fn record_cleared(state: &AppState, cleared: Cleared, cause: ClearCause) {
         state.emit_noted(expired_event(v, cause.as_str()));
     }
     for g in &cleared.grants {
-        state.emit_noted(cleared_grant_event(g, cause, now));
+        state.emit_noted(cleared_grant_event(g, cause, cleared.at));
     }
 }
 
