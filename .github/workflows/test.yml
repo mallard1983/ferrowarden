@@ -53,6 +53,13 @@ jobs:
       - name: Run unit tests
         run: cargo test --bins
 
+      # The whole `ferrowarden-compose` helper, as root, with the real Docker
+      # Compose and a Docker daemon of its own, in a throwaway container. A
+      # step of this job, not a job of its own: this job is a required check
+      # already.
+      - name: End-to-end test of the compose helper
+        run: bash scripts/compose-helper-test.sh
+
       # The licence policy (deny.toml): every crate is under a permissive
       # licence, none is copyleft. cargo-deny is a tool of this job only, never
       # a dependency of Ferrowarden, installed at a pinned version with its

@@ -1,0 +1,305 @@
+{
+  "configs": {
+    "c1": {
+      "name": "demo_c1",
+      "file": "/w/c.txt"
+    },
+    "c2": {
+      "name": "demo_c2",
+      "content": "hi $$x"
+    }
+  },
+  "name": "demo",
+  "networks": {
+    "n1": {
+      "name": "demo_n1",
+      "driver": "bridge",
+      "ipam": {
+        "driver": "default",
+        "config": [
+          {
+            "subnet": "10.9.0.0/24",
+            "gateway": "10.9.0.1",
+            "ip_range": "10.9.0.0/25",
+            "aux_addresses": {
+              "h": "10.9.0.9"
+            }
+          }
+        ]
+      },
+      "internal": true,
+      "labels": {
+        "a": "b"
+      },
+      "enable_ipv6": false
+    }
+  },
+  "secrets": {
+    "s1": {
+      "name": "demo_s1",
+      "file": "/w/s.txt"
+    }
+  },
+  "services": {
+    "db": {
+      "command": null,
+      "entrypoint": null,
+      "image": "postgres@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "network_mode": "none"
+    },
+    "web": {
+      "profiles": [
+        "p"
+      ],
+      "deploy": {
+        "mode": "replicated",
+        "replicas": 1,
+        "labels": {
+          "x": "y"
+        },
+        "update_config": {
+          "parallelism": 2,
+          "delay": "10s",
+          "order": "start-first"
+        },
+        "resources": {
+          "limits": {
+            "cpus": 1.5,
+            "memory": "536870912",
+            "pids": 100
+          },
+          "reservations": {
+            "memory": "268435456"
+          }
+        },
+        "restart_policy": {
+          "condition": "on-failure",
+          "delay": "5s",
+          "max_attempts": 3,
+          "window": "2m0s"
+        },
+        "placement": {}
+      },
+      "restart": "on-failure:3",
+      "attach": false,
+      "container_name": "webby",
+      "cap_drop": [
+        "ALL"
+      ],
+      "cpus": 1.5,
+      "cpuset": "0-1",
+      "cpu_shares": 512,
+      "command": [
+        "sh",
+        "-c",
+        "echo $$HOME $${X} d"
+      ],
+      "configs": [
+        {
+          "source": "c1"
+        },
+        {
+          "source": "c2",
+          "target": "/etc/c"
+        }
+      ],
+      "dns": [
+        "1.1.1.1"
+      ],
+      "dns_opt": [
+        "ndots:2"
+      ],
+      "dns_search": [
+        "a.b"
+      ],
+      "domainname": "d.local",
+      "entrypoint": [
+        "/bin/x"
+      ],
+      "environment": {
+        "A": "1",
+        "B": "true",
+        "C": null,
+        "D": "2.5"
+      },
+      "extra_hosts": [
+        "a=1.2.3.4",
+        "b=5.6.7.8"
+      ],
+      "hostname": "h",
+      "image": "nginx:1.27@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "init": true,
+      "labels": {
+        "a.b": "c",
+        "n": "1"
+      },
+      "logging": {
+        "driver": "json-file",
+        "options": {
+          "max-file": "3",
+          "max-size": "10m"
+        }
+      },
+      "mem_limit": "536870912",
+      "mem_reservation": "268435456",
+      "memswap_limit": "1073741824",
+      "mac_address": "02:42:ac:11:00:02",
+      "networks": {
+        "n1": {
+          "aliases": [
+            "al"
+          ],
+          "ipv4_address": "10.9.0.5",
+          "priority": 5
+        }
+      },
+      "oom_score_adj": 100,
+      "pids_limit": 100,
+      "platform": "linux/amd64",
+      "pull_policy": "missing",
+      "read_only": true,
+      "secrets": [
+        {
+          "source": "s1",
+          "target": "/run/secrets/s1"
+        },
+        {
+          "source": "s1",
+          "target": "sec",
+          "uid": "1",
+          "gid": "2",
+          "mode": "0440"
+        }
+      ],
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "shm_size": "67108864",
+      "stop_grace_period": "1m0s",
+      "stop_signal": "SIGTERM",
+      "sysctls": {
+        "net.core.somaxconn": "1024"
+      },
+      "tmpfs": [
+        "/tmp",
+        "/run:size=10m"
+      ],
+      "ulimits": {
+        "nofile": {
+          "soft": 20000,
+          "hard": 40000
+        },
+        "nproc": 65535
+      },
+      "user": "1000:1000",
+      "volumes": [
+        {
+          "type": "bind",
+          "source": "/w/data",
+          "target": "/data",
+          "bind": {}
+        },
+        {
+          "type": "bind",
+          "source": "/w/ro",
+          "target": "/ro",
+          "read_only": true,
+          "bind": {}
+        },
+        {
+          "type": "volume",
+          "source": "v1",
+          "target": "/v",
+          "volume": {}
+        },
+        {
+          "type": "volume",
+          "source": "v1",
+          "target": "/v2",
+          "volume": {
+            "nocopy": true,
+            "subpath": "sub"
+          }
+        },
+        {
+          "type": "volume",
+          "target": "/anon",
+          "volume": {}
+        },
+        {
+          "type": "bind",
+          "source": "/w/data",
+          "target": "/b",
+          "bind": {
+            "selinux": "z"
+          }
+        },
+        {
+          "type": "tmpfs",
+          "target": "/t",
+          "tmpfs": {
+            "size": "1000",
+            "mode": 493
+          }
+        }
+      ],
+      "working_dir": "/app",
+      "depends_on": {
+        "db": {
+          "condition": "service_healthy",
+          "restart": true,
+          "required": false
+        }
+      },
+      "expose": [
+        "3000",
+        "4000"
+      ],
+      "healthcheck": {
+        "test": [
+          "CMD",
+          "curl",
+          "-f",
+          "http://localhost"
+        ],
+        "timeout": "1m30s",
+        "interval": "30s",
+        "retries": 3,
+        "start_period": "5s",
+        "start_interval": "2s"
+      },
+      "ports": [
+        {
+          "mode": "ingress",
+          "target": 80,
+          "published": "8080",
+          "protocol": "tcp"
+        },
+        {
+          "mode": "ingress",
+          "host_ip": "127.0.0.1",
+          "target": 443,
+          "published": "8443",
+          "protocol": "tcp"
+        },
+        {
+          "mode": "host",
+          "host_ip": "127.0.0.1",
+          "target": 53,
+          "published": "5353",
+          "protocol": "udp"
+        }
+      ],
+      "stdin_open": true,
+      "tty": true
+    }
+  },
+  "volumes": {
+    "v1": {
+      "name": "demo_v1"
+    }
+  },
+  "x-ext": {
+    "a": "b"
+  }
+}

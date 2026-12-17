@@ -27,22 +27,22 @@ use crate::ticket::valid_path;
 /// Where nothing may be allowed: system directories, and every directory
 /// that holds one (so `/` itself). The list `ferrowarden-compose` uses for
 /// the roots of a bind (docs/design/ssh-v0.5.0.md).
-pub(super) const FORBIDDEN_ROOTS: &[&str] = &[
+pub(crate) const FORBIDDEN_ROOTS: &[&str] = &[
     "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib32", "/lib64", "/libx32", "/opt",
     "/proc", "/root", "/run", "/sbin", "/sys", "/usr", "/var",
 ];
 
 /// The most bytes of the file.
-pub(super) const MAX_CONF: usize = 64 * 1024;
+pub(crate) const MAX_CONF: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Allow {
+pub(crate) struct Allow {
     pub root: String,
     pub group: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct HostConf {
+pub(crate) struct HostConf {
     pub targets: Vec<String>,
     pub allows: Vec<Allow>,
     /// The `runtime-via-docker` sockets.
@@ -50,23 +50,23 @@ pub(super) struct HostConf {
 }
 
 /// Whether `a` is `b`, lies under it, or has it under it.
-fn related(a: &str, b: &str) -> bool {
+pub(crate) fn related(a: &str, b: &str) -> bool {
     a == b
         || a.strip_prefix(b).is_some_and(|r| r.starts_with('/'))
         || b.strip_prefix(a).is_some_and(|r| r.starts_with('/'))
 }
 
 /// Whether nothing may be allowed at `root`.
-pub(super) fn forbidden_root(root: &str) -> bool {
+pub(crate) fn forbidden_root(root: &str) -> bool {
     root == "/" || FORBIDDEN_ROOTS.iter().any(|f| related(root, f))
 }
 
-fn name_ok(s: &str, max: usize) -> bool {
+pub(crate) fn name_ok(s: &str, max: usize) -> bool {
     !s.is_empty() && s.len() <= max && s.chars().all(|c| !c.is_control() && c != ':')
 }
 
 /// Parses the file. `Err` carries nothing: any fault is the same refusal.
-pub(super) fn parse(text: &str) -> Result<HostConf, ()> {
+pub(crate) fn parse(text: &str) -> Result<HostConf, ()> {
     let mut targets = Vec::new();
     let mut allows: Vec<Allow> = Vec::new();
     let mut via_docker: Vec<String> = Vec::new();
@@ -127,13 +127,13 @@ fn allow(root: &str, group: Option<&str>) -> Result<Allow, ()> {
 }
 
 impl HostConf {
-    pub(super) fn serves(&self, target: &str) -> bool {
+    pub(crate) fn serves(&self, target: &str) -> bool {
         self.targets.iter().any(|t| t == target)
     }
 
     /// The entry that covers `path`: the longest root that has it strictly
     /// under it.
-    pub(super) fn entry_for(&self, path: &str) -> Option<&Allow> {
+    pub(crate) fn entry_for(&self, path: &str) -> Option<&Allow> {
         self.allows
             .iter()
             .filter(|a| {

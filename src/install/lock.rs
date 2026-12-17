@@ -15,15 +15,16 @@ use super::{reason, Refusal};
 /// How often a busy lock is tried again.
 const RETRY: Duration = Duration::from_millis(25);
 
-/// Takes the lock exclusively, waiting up to `limit`. The directory must be
+/// Takes the lock, exclusively or shared, waiting up to `limit`. The directory must be
 /// owned by the trusted user and closed to everyone else (the walk checks
 /// it); the file is created `0600` if it is not there and is never followed
 /// if it is a symlink. The lock is released when the descriptor is dropped.
-pub(super) fn take(
+pub(crate) fn take(
     fs: &Fs,
     dir: &Path,
     file: &Path,
     owner: u32,
+    exclusive: bool,
     limit: Duration,
 ) -> Result<OwnedFd, Refusal> {
     let not_ready = Refusal(reason::HOST_NOT_PREPARED);
@@ -46,6 +47,11 @@ pub(super) fn take(
     {
         return Err(not_ready);
     }
+    let how = if exclusive {
+        libc::LOCK_EX
+    } else {
+        libc::LOCK_SH
+    };
     let deadline = Instant::now() + limit;
     loop {
         // The deadline is looked at before every try, the first included:
@@ -55,7 +61,7 @@ pub(super) fn take(
             .filter(|d| !d.is_zero())
             .ok_or(Refusal(reason::LOCK_BUSY))?;
         // SAFETY: a plain call on a descriptor we hold.
-        if unsafe { libc::flock(fd.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        if unsafe { libc::flock(fd.as_raw_fd(), how | libc::LOCK_NB) } == 0 {
             return Ok(fd);
         }
         match errno() {
@@ -95,6 +101,7 @@ mod tests {
             Path::new("/run"),
             Path::new("/run/l.lock"),
             uid(),
+            true,
             limit,
         )
     }

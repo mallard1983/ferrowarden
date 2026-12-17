@@ -4174,6 +4174,59 @@ fn no_run_can_signal_its_wrapper_or_a_process_outside_it() {
 }
 
 #[test]
+fn no_run_can_read_a_process_of_its_user_outside_it() {
+    // A container whose program has the run user's uid, say: its environment
+    // and, through `root`, its files are in `/proc` for that user, but not for
+    // a run (docs/ferrowarden-compose.md relies on this).
+    let h = host();
+    let marker = format!("marker-{}", std::process::id());
+    let mut outside = std::process::Command::new("sleep")
+        .arg("60")
+        .env("MARKER", &marker)
+        .spawn()
+        .unwrap();
+    let pid = outside.id();
+    // The test itself, outside any domain, can.
+    let environ = std::path::PathBuf::from(format!("/proc/{pid}/environ"));
+    let seen = || {
+        fs::read(&environ).is_ok_and(|e| e.windows(marker.len()).any(|w| w == marker.as_bytes()))
+    };
+    let until = Instant::now() + Duration::from_secs(5);
+    while !seen() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(seen(), "the test cannot read it either");
+    // Each on its own, and first by a shell outside any domain, which can.
+    let script = format!(
+        "if cat /proc/{pid}/environ >/dev/null 2>&1; \
+         then echo environ-read; else echo environ-refused; fi; \
+         for d in root cwd; do if ls /proc/{pid}/$d/ >/dev/null 2>&1; \
+         then echo $d-listed; else echo $d-refused; fi; done"
+    );
+    let control = std::process::Command::new("sh")
+        .args(["-c", &script])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(control.stdout).unwrap(),
+        "environ-read\nroot-listed\ncwd-listed\n"
+    );
+    for kind in [TargetKind::Read, TargetKind::Write] {
+        let mut req = read_sh(&h, &script);
+        set_kind(&mut req, kind);
+        let reply = run(&h, &req);
+        ended_ok(&reply);
+        assert_eq!(
+            reply.stdout_text(),
+            "environ-refused\nroot-refused\ncwd-refused\n",
+            "{kind:?}"
+        );
+    }
+    let _ = outside.kill();
+    let _ = outside.wait();
+}
+
+#[test]
 fn a_read_run_may_write_only_in_its_private_directory() {
     let h = host();
     let outside = h._tmp.path().join("outside");

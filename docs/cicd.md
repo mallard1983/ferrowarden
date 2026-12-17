@@ -68,7 +68,7 @@ A pull request into `main` merges only when all of these pass. They are set in t
 
 | Check | Job |
 |---|---|
-| `Unit tests` | formatting, clippy, the unit tests, the licence check of the dependencies and the OpenAPI lint |
+| `Unit tests` | formatting, clippy, the unit tests, the [end-to-end test of the compose helper](ferrowarden-compose.md#tests), the licence check of the dependencies and the OpenAPI lint |
 | `Workflow lint` | [actionlint and ShellCheck](#workflow-lint-actionlint) on the workflow files |
 | `Integration tests` | the live suite on the current Vaultwarden, PBKDF2 |
 | `Integration tests (Vaultwarden 1.36.0, Argon2id)` | the live suite on the previous minor Vaultwarden, Argon2id |
