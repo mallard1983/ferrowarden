@@ -98,11 +98,8 @@ impl Mounts {
             if !dev.contains(':') || !point.starts_with('/') {
                 return Err(());
             }
-            // The root of a namespace file system (`net:[4026531840]`) is not
-            // a path, and no directory is under it.
-            if !root.starts_with('/') {
-                continue;
-            }
+            // The root of a namespace file (`net:[4026531840]`) is not a path.
+            // It is kept as it is: something may be mounted over it.
             mounts.push(Mount {
                 id,
                 parent,
@@ -272,6 +269,21 @@ mod tests {
     }
 
     #[test]
+    fn a_file_mounted_over_a_namespace_file_is_found() {
+        let m = mounts(&[
+            ("8:1", "/", "/"),
+            ("0:4", "net:[4026531840]", "/srv/app/alias"),
+            ("8:1", "/srv/app/.env", "/srv/app/alias"),
+        ]);
+        assert!(m.shows("/srv/app/alias", "/srv/app/.env"));
+        assert!(m
+            .names("/srv/app/alias")
+            .unwrap()
+            .contains(&"/srv/app/.env".to_owned()));
+        assert!(!m.shows("/srv/app/other", "/srv/app/.env"));
+    }
+
+    #[test]
     fn without_one_root_everything_is_shown() {
         for text in [
             "1 0 8:1 / /srv rw - ext4 x rw\n",
@@ -381,7 +393,7 @@ mod tests {
         ] {
             assert!(Mounts::parse(bad.as_bytes()).is_err(), "{bad:?}");
         }
-        // A namespace file is skipped, not an error.
+        // A namespace file is not an error.
         let ok =
             "1 0 8:1 / / rw - ext4 x rw\n2 1 0:4 net:[4026531840] /run/netns/a rw - nsfs n rw\n";
         assert!(Mounts::parse(ok.as_bytes()).is_ok());

@@ -696,26 +696,26 @@ impl<'a> Helper<'a> {
             }
             Action::Down | Action::Start | Action::Stop | Action::Restart => {
                 // What was brought up is what has containers, stopped ones
-                // included. When a recheck removed them all, `down` still
-                // has the networks to remove, of whichever generation.
-                let mut of: Vec<Generation> = self.in_use(project)?.pop().into_iter().collect();
-                if of.is_empty() && action == Action::Down {
-                    of = generation::list(&self.base(), project)?;
+                // included.
+                let mut g = self.in_use(project)?.pop();
+                let mut others = Vec::new();
+                if action == Action::Down {
+                    // The sweep after it forgets every generation, so the
+                    // networks of each go now, those of the one in use first.
+                    others = generation::list(&self.base(), project)?;
+                    g = g.or_else(|| others.last().cloned());
                 }
-                if of.is_empty() {
-                    return refuse(reason::NOT_UP);
-                }
-                for g in &of {
-                    self.no_stranger(project, &g.record()?.verdict)?;
-                }
+                let g = g.ok_or(Refusal(reason::NOT_UP))?;
+                others.retain(|o| o.id != g.id);
+                self.no_stranger(project, &g.record()?.verdict)?;
                 let args: &[&str] = match action {
                     Action::Down => &["down", "--remove-orphans"],
                     Action::Start => &["start"],
                     Action::Stop => &["stop"],
                     _ => &["restart"],
                 };
-                let done = of
-                    .iter()
+                let done = std::iter::once(&g)
+                    .chain(&others)
                     .try_for_each(|g| self.docker.compose(project, &g.rendered(), args));
                 self.sweep(project)?;
                 done?;

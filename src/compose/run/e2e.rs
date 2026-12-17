@@ -534,6 +534,34 @@ fn e2e_a_file_ferrowarden_writes_later_asks_for_a_new_up() {
 
 #[test]
 #[ignore = "needs the host of scripts/compose-helper-test.sh"]
+fn e2e_down_removes_the_networks_of_older_generations() {
+    let lab = Lab::new();
+    assert_eq!(lab.call(Action::Up), Ok(strings(&BOTH_RUN)));
+    // As after an upgrade that was cut short: an older generation, with a
+    // network that the one in use does not have.
+    let older = serde_json::json!({
+        "name": "app",
+        "services": {"holder": {"image": IMAGE, "networks": {"old": null}}},
+        "networks": {"old": {"name": "app_old"}},
+    });
+    let dir = "/var/lib/ferrowarden-compose/generations/app";
+    let old = format!("{dir}/00000000000000000001-0000000000000000");
+    sh(&format!("cp -a {dir}/* {old}"));
+    put(
+        &format!("{old}/compose.json"),
+        older.to_string().as_bytes(),
+        0o600,
+    );
+    sh(
+        "docker network create --label com.docker.compose.project=app \
+            --label com.docker.compose.network=old app_old",
+    );
+    assert_eq!(lab.call(Action::Down), Ok(vec![]));
+    assert_eq!(sh("docker network ls -q --filter name=app_"), "");
+}
+
+#[test]
+#[ignore = "needs the host of scripts/compose-helper-test.sh"]
 fn e2e_a_refused_up_changes_nothing_for_the_running_project() {
     let lab = Lab::new();
     assert_eq!(lab.call(Action::Up), Ok(strings(&BOTH_RUN)));
