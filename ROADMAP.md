@@ -75,6 +75,12 @@ Run commands and deploy files on hosts without the agent holding SSH keys or see
 | [#101](https://github.com/mallard1983/ferrowarden/issues/101) | **Redaction rules** for secrets Ferrowarden never knew (HTTP too) |
 | [#35](https://github.com/mallard1983/ferrowarden/issues/35) | **Append-only audit store** on S3-compatible storage (age-encrypted, Object Lock) for events and SSH recordings |
 
+## v0.6.0 — Root work over SSH
+
+| Issue | Summary |
+|---|---|
+| [#106](https://github.com/mallard1983/ferrowarden/issues/106) | **`sudo` rules** — named root reads in a view that holds only the allowed paths, each call bound to an approved run; v0.5.0 has no `sudo` rules |
+
 ## How the pieces fit
 
 A typical "deploy a new service" task, once the roadmap lands, is intended to avoid exposing a secret to the agent:
