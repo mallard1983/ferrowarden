@@ -73,7 +73,7 @@ In order, each failure answering `refused <reason>`:
 2. Stdin within 30 seconds (`bad_input`); the ticket's structure, signature and window (`bad_ticket`, `bad_signature`, `ticket_expired`, `ticket_not_yet_valid`); the list is the one the ticket names (`list_mismatch`); the ticket is for this project and action (`ticket_mismatch`) and for a target the registration names (`not_registered`, `registration_invalid`, `wrong_target`).
 3. Two locks within 30 seconds together (`lock_busy`): the helper's own, exclusively, so calls run one at a time; then `/run/ferrowarden-exec/protected.lock`, shared, so `write-file` writes nothing while the helper works.
 4. The clock floor, as in the installer, and the ticket is spent (`ticket_expired`, `ticket_spent`). It stays spent whatever happens after.
-5. The list is kept if it is newer than the one held for that target. The helper works from the newest list of every target together. The same revision with another content is `list_not_adopted`.
+5. The list is kept if it is newer than the one held for that target. The helper works from the newest list of every target together. The same revision with another content, and an older revision with another content than the one held, are `list_not_adopted`: the sender hears that the host did not take its list. An older revision with the same content goes on.
 6. A [recheck](#the-recheck) of everything the helper has started.
 7. The action itself.
 
@@ -160,6 +160,38 @@ Before every action, and as a call of its own with `--recheck`, the helper looks
 So a change to the protected list reaches containers that already run. The generation stays until the next `up` or `down` (or, when its project is no longer registered, until the next recheck). A project that cannot be checked (`recheck_incomplete`, or another reason that says what is wrong) keeps its containers, and the call is refused once the other projects are checked. Their containers may have been removed by then; a refused call lists what it removed. A recheck does not look again at who can change the files in a mount: that was settled when the project came up.
 
 **A file of a running project that becomes protected therefore takes the project down at the next call**, whether the operator lists it or `write-file` writes it for the first time. The containers were started with what was in the file before, which Ferrowarden may not know, and their services were not checked as ones that hold a secret. Its volumes stay. Bring it up again with `up`, which needs the file to be one that `write-file` wrote. Writing a new version of a file that was protected already removes nothing.
+
+## From Ferrowarden
+
+A target runs a project through a rule with exactly these three words, and the agent sends them as the command of [`POST /v1/ssh/exec`](api-reference.md#post-v1sshexec):
+
+```json
+{ "allow": "ferrowarden-compose app up" }
+```
+
+The program is written without a path, and nothing in the rule may be a wildcard. The rule takes no profile, stdin, `reads`, `prepare` or plan file. Every action but `status` needs a write rule, and every call of one is approved on its own. The key that signs the tickets is the one of `write-file` (the install key); without it, a change is refused (`ssh_compose_unavailable`) before anybody is asked.
+
+`ferrowarden-exec` does not start the helper as a program of the run. After its usual checks of the host it runs `sudo -n /usr/local/sbin/ferrowarden-compose`, gives it the ticket and the list, and passes on the answer only if every line of it has the form above. So the host needs one sudoers entry for the run user:
+
+```
+agent-w ALL=(root) NOPASSWD: /usr/local/sbin/ferrowarden-compose
+```
+
+The entry gives a program of the run user nothing: every run is `no_new_privs`, so `sudo` cannot raise it, and without a signed ticket the helper only answers `status`.
+
+A `status` goes through the wrapper's checks for its target like any run. On a read target these refuse a run user that can reach any container runtime, its own rootless one included.
+
+**The list** that goes with a ticket holds the `protected_paths` of **every** target with the same host name, whatever its user. Give the targets of one host the same `host`: two names for one machine are two hosts to Ferrowarden. Paths that `write-file` wrote are not in it, since the host's installer keeps its own record of them.
+
+**When there is no answer** (`ssh_compose_unknown`), the project may have changed. A client that hangs up does not stop the helper. A timeout does, so give a `timeout_secs` only if the action surely fits in it.
+
+### When the protected paths change
+
+Ferrowarden sends a `--recheck` with the new list by itself, to every target that has a rule that changes a project. It does so after every change to an SSH target that changes the list of the host, and once after each start. Nobody approves it, and the time windows of the target's key do not apply: it follows from the operator's own change and can only take containers away.
+
+**The change is saved at once and does not wait for the recheck.** Until the host has answered, containers that were started before can still have a newly protected path mounted. The target's [`compose_recheck`](api-reference.md#get-v1adminsshtargets) says `pending`, `done` or `failed` with the reason. A recheck that fails is tried again after a minute, then after twice as long each time, up to an hour. It needs the vault unlocked and the target's key to be a write key. Each one is an [`ssh_compose_recheck` event](events.md).
+
+A target that is deleted, or that loses its last such rule, gets no more rechecks. The host keeps the last list it was sent.
 
 ## What it does not protect against
 

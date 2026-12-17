@@ -48,6 +48,7 @@
 //! The refusals are fixed text; what the audit event learns of a match is the
 //! rule (its index, the program as the rule names it, and its kind).
 
+pub mod compose;
 mod containers;
 mod forbidden;
 mod lang;
@@ -57,6 +58,7 @@ use serde::{Deserialize, Serialize};
 
 pub use paths::{cwd_is_protected, parse_all as parse_protected, PathPattern};
 
+pub use compose::ComposeCall;
 pub use containers::ProtectedNames;
 use forbidden::{check_request, check_rule};
 use lang::{tokenize, Tok};
@@ -186,6 +188,12 @@ fn compile_prepare(lines: &[String]) -> Result<(Vec<PrepareCommand>, Option<Stri
                     forbidden::check_rule(&pattern, false)
                         .err()
                         .map(|why| why.to_string())
+                })
+                .or_else(|| {
+                    compose::is_helper(&argv[0]).then(|| {
+                        "ferrowarden-compose runs through its own rules, never as a prepare command"
+                            .to_string()
+                    })
                 })
                 .map(|why| {
                     format!(
@@ -381,6 +389,9 @@ pub struct Rule {
     pub windows: Vec<String>,
     /// The windows, read (empty: no limit).
     pub window_set: WindowSet,
+    /// The call of the host's `ferrowarden-compose` the rule stands for, when
+    /// that is its program.
+    pub compose: Option<ComposeCall>,
     pattern: Vec<Tok>,
 }
 
@@ -442,6 +453,10 @@ impl Rule {
             })
             .map(|why| format!("this rule would allow a command Ferrowarden never allows: {why}"))
             .or(prepare_refused);
+        let (compose, fixed) = match compose::check_rule(&pattern, spec, kind) {
+            Ok(call) => (call, fixed),
+            Err(why) => (None, fixed.or_else(|| Some(why.to_string()))),
+        };
         if let Some(profile) = &spec.profile {
             if !super::targets::valid_name(profile) {
                 return Err(
@@ -462,6 +477,7 @@ impl Rule {
                 makes_bind_file: spec.makes_bind_file.clone(),
                 windows: spec.windows.clone(),
                 window_set,
+                compose,
                 pattern,
             },
             fixed,
@@ -548,6 +564,8 @@ pub struct RuleMatch {
     pub bind_file: Option<String>,
     /// The file the rule's command writes as a plan, if it has one.
     pub makes_bind_file: Option<String>,
+    /// The call of `ferrowarden-compose` the rule stands for, if it is one.
+    pub compose: Option<ComposeCall>,
 }
 
 /// Why a command may not run.
@@ -631,6 +649,7 @@ pub fn match_rule(
             profile: rule.profile.clone(),
             bind_file: rule.bind_file.clone(),
             makes_bind_file: rule.makes_bind_file.clone(),
+            compose: rule.compose.clone(),
         })
         .ok_or(Refusal::NoRule)
 }

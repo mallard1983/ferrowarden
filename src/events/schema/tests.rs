@@ -83,6 +83,7 @@ fn all_actions_are_listed() {
             Action::JournalFailed => 54,
             Action::JournalOutcomeUnknown => 55,
             Action::AuditUploadFailed => 56,
+            Action::SshComposeRecheck => 57,
         }
     }
     for (i, a) in Action::ALL.into_iter().enumerate() {
@@ -489,6 +490,8 @@ fn reason_codes_are_the_documented_snake_case_list() {
         (Reason::SshWriteLimit, "ssh_write_limit"),
         (Reason::SshWriteRefused, "ssh_write_refused"),
         (Reason::SshWriteUnknown, "ssh_write_unknown"),
+        (Reason::SshComposeUnavailable, "ssh_compose_unavailable"),
+        (Reason::SshComposeUnknown, "ssh_compose_unknown"),
     ];
     assert_eq!(all.len(), Reason::ALL.len());
     for ((reason, code), listed) in all.into_iter().zip(Reason::ALL) {

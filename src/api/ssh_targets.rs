@@ -186,6 +186,11 @@ async fn view(state: &AppState, t: &Target) -> Value {
     if let Some(why) = &t.disabled {
         view["disabled"] = json!(why);
     }
+    // Present only for a target with a rule for `ferrowarden-compose`: whether
+    // its host has the protected paths as they are now.
+    if let Some(recheck) = state.ssh_compose.view(t) {
+        view["compose_recheck"] = recheck;
+    }
     view
 }
 
@@ -416,6 +421,9 @@ pub(super) async fn change_and_record<T: Send + 'static>(
             events.emit(done);
             if let Ok((value, _)) = &result {
                 settled(&state, value);
+                // What the hosts' Compose projects are checked against may
+                // have changed.
+                state.ssh_compose.targets_changed();
             }
             recorded.store(true, Ordering::SeqCst);
             result

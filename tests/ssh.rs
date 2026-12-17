@@ -1291,6 +1291,102 @@ async fn a_written_file_cannot_be_read_back_through_a_read_rule_of_another_targe
     );
 }
 
+// ── ferrowarden-compose (#98) ─────────────────────────────────────────────────
+
+/// The target the registration on the host names (docker/ssh-target.Dockerfile).
+const COMPOSE_TARGET: &str = "e2e-compose";
+
+impl Env {
+    /// Wait until the target's host has the protected paths as they are now.
+    async fn rechecked(&self) {
+        let mut last = Value::Null;
+        for _ in 0..60 {
+            let (status, j) = self.admin("GET", "/v1/admin/ssh/targets", None).await;
+            assert_eq!(status, 200, "{j}");
+            let all = j.as_array().expect("the list of targets");
+            let t = all.iter().find(|t| t["name"] == COMPOSE_TARGET);
+            last = t.expect("the target")["compose_recheck"].clone();
+            if last["state"] == "done" {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        panic!("no recheck went through: {last}");
+    }
+}
+
+/// The whole way of a Compose call, with the real wrapper, `sudo` and helper:
+/// the host gets the protected paths by itself, and again when they change;
+/// an approved `up` is signed, reaches the helper and is answered by it. The
+/// host has no Docker, so the helper's answer is that it cannot run Compose,
+/// which it finds only after it took the ticket and the list.
+#[tokio::test]
+async fn the_compose_helper_gets_the_protected_paths_and_an_approved_call() {
+    let Some(env) = Env::load().await else { return };
+    let path = |n: u8| format!("/srv/protected/compose-{n}-{}", unique());
+    let (first, second) = (path(1), path(2));
+    env.target(
+        COMPOSE_TARGET,
+        true,
+        json!([
+            { "allow": "ferrowarden-compose app up" },
+            { "allow": "ferrowarden-compose other up" },
+        ]),
+        json!({ "protected_paths": [first] }),
+    )
+    .await;
+    env.rechecked().await;
+    let held = || {
+        let (ok, out) = on_host(&["sh", "-c", "cat /var/lib/ferrowarden-compose/lists/*"]);
+        assert!(ok, "the helper keeps no list");
+        String::from_utf8_lossy(&out).into_owned()
+    };
+    assert!(held().contains(&first), "the host does not have the path");
+
+    let (status, j) = env
+        .admin(
+            "PATCH",
+            &format!("/v1/admin/ssh/targets/{COMPOSE_TARGET}"),
+            Some(json!({ "protected_paths": [second] })),
+        )
+        .await;
+    assert_eq!(status, 200, "{j}");
+    env.rechecked().await;
+    let list = held();
+    assert!(list.contains(&second) && !list.contains(&first), "{list}");
+
+    // The agent's call, approved: the helper itself answers.
+    for (project, answer) in [("app", "compose_unusable"), ("other", "not_registered")] {
+        let (status, j, id) = env
+            .exec_approved(json!({
+                "target": COMPOSE_TARGET,
+                "argv": ["ferrowarden-compose", project, "up"],
+            }))
+            .await;
+        assert_eq!(status, 200, "{j}");
+        assert_eq!(j["stdout"], format!("refused {answer}\n"), "{j}");
+        assert_eq!(j["exit_code"], 1, "{j}");
+        let e = env.ssh_event(&id).await;
+        let d = &e["ferrowarden"]["details"];
+        assert_eq!(d["compose_project"], project);
+        assert_eq!(d["compose_action"], "up");
+        assert_eq!(d["compose_result"], answer);
+    }
+
+    // Any other words are no rule's, the helper's own `--recheck` included.
+    let (status, j, _) = env
+        .exec(&json!({
+            "target": COMPOSE_TARGET,
+            "argv": ["ferrowarden-compose", "--recheck"],
+        }))
+        .await;
+    assert_eq!(
+        (status, j["code"].as_str()),
+        (403, Some("ssh_no_rule")),
+        "{j}"
+    );
+}
+
 /// An argument is an argument: shell syntax in it is text. `echo` prints it
 /// back verbatim on a read target and on a write target, and the files its
 /// redirections name were never made.

@@ -1,7 +1,7 @@
 # Build context of docker/ssh-target.Dockerfile (BuildKit reads this file
 # instead of the root .dockerignore for that Dockerfile).
 #
-# Allow-list: the manifest, the wrapper's and the installer's source and the files of this image.
+# Allow-list: the manifest, the wrapper's and the two helpers' source and the files of this image.
 # Everything else, secrets-test/ and .env.test above all, never reaches the
 # build context.
 *
@@ -9,9 +9,12 @@
 !Cargo.lock
 !src/bin/ferrowarden-exec.rs
 !src/bin/ferrowarden-install.rs
+!src/bin/ferrowarden-compose.rs
 !src/ssh/frame.rs
 !src/ssh/ticket.rs
+!src/ssh/compose_ticket.rs
 !src/exec_wrapper
 !src/install
+!src/compose
 !docker/ssh-target-entrypoint.sh
 !docker/ssh-target

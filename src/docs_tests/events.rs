@@ -30,7 +30,8 @@ fn guarantees(action: Action) -> &'static [&'static str] {
         | Action::SshTargetChange
         | Action::SshTargetDelete
         | Action::SshExec
-        | Action::SshWriteFile => &["written ahead"],
+        | Action::SshWriteFile
+        | Action::SshComposeRecheck => &["written ahead"],
         // By a person, or following from another change.
         Action::GrantRevoked => &["written ahead", "recorded"],
         // One record, no intent.

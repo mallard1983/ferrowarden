@@ -3488,6 +3488,7 @@ fn make_plan(s: &Setup, on: &str, hash: u8, stdout: crate::ssh::exec::Stream) {
         profile: None,
         bind_file: None,
         makes_bind_file: Some(PLAN_PATH.into()),
+        compose: None,
     };
     let outcome = crate::ssh::exec::ExecOutcome {
         exit: Some(crate::ssh::frame::ExitStatus::Code(0)),

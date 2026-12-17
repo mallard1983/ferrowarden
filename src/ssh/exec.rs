@@ -131,6 +131,25 @@ pub struct ExecRequest {
     pub compose: Option<super::frame::Compose>,
 }
 
+impl ExecRequest {
+    /// The request for one call of the host's `ferrowarden-compose`.
+    pub fn compose(call: super::frame::Compose) -> Self {
+        Self {
+            argv: Vec::new(),
+            cwd: None,
+            env: Vec::new(),
+            stdin: Zeroizing::new(Vec::new()),
+            reads: Vec::new(),
+            prepare: Vec::new(),
+            bind_file: None,
+            makes_bind_file: None,
+            git_key: None,
+            install: None,
+            compose: Some(call),
+        }
+    }
+}
+
 /// A file to install, and where it goes.
 pub struct InstallRun {
     /// The path the ticket names. It is the one path left out of the protected

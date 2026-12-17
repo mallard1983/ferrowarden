@@ -1,0 +1,151 @@
+use super::*;
+use crate::ssh::rules::RuleSpec;
+use crate::ssh::targets::{Source, TargetSpec};
+use crate::tls::Profile;
+use chrono::Duration;
+use russh::keys::{Algorithm, PrivateKey};
+
+fn rule(allow: &str) -> RuleSpec {
+    serde_json::from_value(json!({ "allow": allow })).unwrap()
+}
+
+fn spec(name: &str, host: &str, protected: &[&str]) -> TargetSpec {
+    let pin = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    TargetSpec {
+        name: name.into(),
+        host: host.into(),
+        port: 22,
+        user: "agent".into(),
+        key: "t_ssh".into(),
+        host_keys: vec![pin.public_key().to_openssh().unwrap()],
+        profile: None,
+        rules: vec![rule("ferrowarden-compose app up")],
+        protected_paths: protected.iter().map(|p| p.to_string()).collect(),
+        write_paths: Vec::new(),
+        profiles: Default::default(),
+    }
+}
+
+fn target(name: &str) -> Target {
+    let spec = spec(name, "t.lab", &["/srv/a"]);
+    Target::from_spec(&spec, Profile::Compatible, Source::Api, None).unwrap()
+}
+
+fn what(byte: u8) -> Checked {
+    Checked {
+        host: "t.lab".into(),
+        port: 22,
+        sha384: [byte; 48],
+    }
+}
+
+#[test]
+fn an_answer_is_read_and_anything_else_is_none() {
+    let ok = Answer::parse("ok\nservice web running healthy -\n").unwrap();
+    assert_eq!(ok.refused, None);
+    assert!(ok.removed.is_empty());
+
+    let removed = Answer::parse("ok\nremoved app web\nremoved app db\n").unwrap();
+    assert_eq!(removed.removed, ["app/web", "app/db"]);
+
+    let refused = Answer::parse("refused list_not_adopted\nremoved a b\n").unwrap();
+    assert_eq!(refused.refused.as_deref(), Some("list_not_adopted"));
+    assert_eq!(refused.removed, ["a/b"]);
+
+    for bad in [
+        "",
+        "\n",
+        "okay\n",
+        "ok now\n",
+        "refused\n",
+        "refused \n",
+        "refused two words\n",
+        "removed a b\nok\n",
+    ] {
+        assert_eq!(Answer::parse(bad), None, "{bad:?}");
+    }
+    // A name that is not one is left out, never passed on.
+    let odd = Answer::parse("ok\nremoved a <b>\nremoved a\nremoved a b c\n").unwrap();
+    assert!(odd.removed.is_empty());
+}
+
+#[test]
+fn a_recheck_is_due_once_and_after_a_failure_with_a_growing_wait() {
+    let lists = HostLists::default();
+    let now = Utc::now();
+    assert!(lists.due("t", &what(1), 0, now));
+    lists.confirmed("t", what(1), 0);
+    assert!(!lists.due("t", &what(1), 0, now + Duration::days(1)));
+    // Another list, or another host under the same name.
+    assert!(lists.due("t", &what(2), 0, now));
+    let moved = Checked {
+        host: "other.lab".into(),
+        ..what(1)
+    };
+    assert!(lists.due("t", &moved, 0, now));
+
+    for (failures, wait) in [(1, 60), (2, 120), (3, 240), (4, 480), (5, 960), (6, 1920)] {
+        lists.failed("t", what(2), 0, "ssh_failed");
+        let at = Utc::now();
+        assert!(
+            !lists.due("t", &what(2), 0, at + Duration::seconds(wait - 5)),
+            "{failures}"
+        );
+        assert!(
+            lists.due("t", &what(2), 0, at + Duration::seconds(wait + 5)),
+            "{failures}"
+        );
+    }
+    for _ in 0..80 {
+        lists.failed("t", what(2), 0, "ssh_failed");
+    }
+    assert!(lists.due("t", &what(2), 0, Utc::now() + Duration::seconds(3605)));
+    // A reason on this side does not make the wait grow.
+    lists.blocked("t", what(2), 0, "vault_locked");
+    assert!(lists.due("t", &what(2), 0, Utc::now() + Duration::seconds(61)));
+}
+
+#[test]
+fn a_failure_is_news_once_for_each_reason_and_list() {
+    let lists = HostLists::default();
+    assert!(lists.failed("t", what(1), 0, "a"));
+    assert!(!lists.failed("t", what(1), 0, "a"));
+    assert!(lists.failed("t", what(1), 0, "b"));
+    assert!(lists.failed("t", what(2), 0, "b"));
+    lists.confirmed("t", what(2), 0);
+    assert!(lists.failed("t", what(2), 0, "b"));
+}
+
+#[test]
+fn the_view_is_pending_until_the_latest_change_was_looked_at() {
+    let lists = HostLists::default();
+    let t = target("t");
+    assert_eq!(lists.view(&t).unwrap()["state"], "pending");
+    lists.confirmed("t", what(1), lists.change());
+    assert_eq!(lists.view(&t).unwrap()["state"], "done");
+    // A change somewhere: pending until the recheck's loop has looked.
+    lists.targets_changed();
+    assert_eq!(lists.view(&t).unwrap()["state"], "pending");
+    assert!(!lists.due("t", &what(1), lists.change(), Utc::now()));
+    assert_eq!(lists.view(&t).unwrap()["state"], "done");
+    lists.failed("t", what(1), lists.change(), "ssh_failed");
+    let view = lists.view(&t).unwrap();
+    assert_eq!(
+        (view["state"].as_str(), view["reason"].as_str()),
+        (Some("failed"), Some("ssh_failed"))
+    );
+    lists.keep_rechecks(&[]);
+    assert_eq!(lists.view(&t).unwrap()["state"], "pending");
+}
+
+#[test]
+fn only_a_rule_that_changes_a_project_means_the_helper_is_there() {
+    assert!(has_helper(&target("t")));
+    for allow in ["ferrowarden-compose app status", "ls /srv"] {
+        let mut spec = spec("t", "t.lab", &[]);
+        spec.rules = vec![rule(allow)];
+        let t = Target::from_spec(&spec, Profile::Compatible, Source::Api, None).unwrap();
+        assert!(!has_helper(&t), "{allow}");
+        assert!(HostLists::default().view(&t).is_none());
+    }
+}

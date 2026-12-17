@@ -119,7 +119,7 @@ Before every run, as the run user, holding its lock and after the sweep (so no l
 
 **What these checks do not cover.** A runtime reached through a socket of another name (a `socat` forward, say), an abstract socket, or over the network: the design makes these the deployment's job ("A runtime reached over the network"), and the operator guide will say so (part 4). Another way to act as root without a set-id program: `polkit` rules that give the run user actions over D-Bus. No target's run user should have any. A hard link to a protected file from somewhere a pattern does not cover is the same file and is caught only if the link is under a pattern.
 
-**No `sudo -n -l` check.** The design has the wrapper refuse every run while the run user's `sudo -n -l` allows anything but the two helpers. Every run is `no_new_privs` (step 11), so `sudo`, which is set-user-ID, cannot raise any process of a run, whatever the sudoers file says: the check would add nothing. It returns when the wrapper itself calls the helpers through `sudo`.
+**No `sudo -n -l` check.** The design has the wrapper refuse every run while the run user's `sudo -n -l` allows anything but the two helpers. Every run is `no_new_privs` (step 11), so `sudo`, which is set-user-ID, cannot raise any process of a run, whatever the sudoers file says: the check would add nothing. The wrapper itself does call the two helpers through `sudo`, but only for a request that has no program to run.
 
 ## No signal outside the run
 

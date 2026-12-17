@@ -1381,6 +1381,7 @@ fn the_first_matching_rule_decides_and_carries_what_the_event_records() {
             profile: None,
             bind_file: None,
             makes_bind_file: None,
+            compose: None,
         }
     );
     let m = match_rule(&t, &argv(&["ls", "/srv"]), false).unwrap();
@@ -2212,4 +2213,136 @@ fn a_match_carries_the_plan_files_of_its_rule() {
 fn compile_all_names_the_entry_of_a_bad_plan_file() {
     let e = compile_all(&[spec("ls"), bind_spec("tf apply", Some("/p/x"), None)]).unwrap_err();
     assert!(e.starts_with("rules[1]: bind_file"), "{e}");
+}
+
+// ── ferrowarden-compose (#98) ─────────────────────────────────────────────────
+
+#[test]
+fn a_compose_rule_is_one_exact_call() {
+    for action in ["up", "down", "pull", "start", "stop", "restart"] {
+        let allow = format!("ferrowarden-compose app-1 {action}");
+        let call = rule(&allow).compose.expect("a compose rule");
+        assert_eq!((call.project.as_str(), call.action()), ("app-1", action));
+        assert!(call.change.is_some());
+    }
+    let status = rule("ferrowarden-compose app status").compose.unwrap();
+    assert_eq!((status.change, status.action()), (None, "status"));
+    assert_eq!(rule("ls /srv").compose, None);
+
+    for allow in [
+        "ferrowarden-compose",
+        "ferrowarden-compose app",
+        "ferrowarden-compose app up now",
+        "ferrowarden-compose * up",
+        "ferrowarden-compose app *",
+        "ferrowarden-compose **",
+        "ferrowarden-compose app recheck",
+        "ferrowarden-compose --recheck",
+        "ferrowarden-compose app exec",
+        "ferrowarden-compose App up",
+        "ferrowarden-compose my-vault up",
+        "ferrowarden-compose ferrowarden up",
+        "/usr/local/bin/ferrowarden-compose app up",
+        "./ferrowarden-compose app up",
+        "sudo ferrowarden-compose app up",
+    ] {
+        refused(allow);
+    }
+}
+
+#[test]
+fn a_compose_rule_takes_nothing_else_and_changes_are_writes() {
+    let up = || spec("ferrowarden-compose app up");
+    let with: Vec<(&str, RuleSpec)> = vec![
+        (
+            "stdin",
+            RuleSpec {
+                stdin: true,
+                ..up()
+            },
+        ),
+        (
+            "profile",
+            RuleSpec {
+                profile: Some("p".into()),
+                ..up()
+            },
+        ),
+        (
+            "reads",
+            RuleSpec {
+                reads: Some(vec!["/srv".into()]),
+                ..up()
+            },
+        ),
+        (
+            "prepare",
+            RuleSpec {
+                prepare: vec!["ls /srv".into()],
+                ..up()
+            },
+        ),
+        (
+            "bind_file",
+            RuleSpec {
+                bind_file: Some("/srv/a".into()),
+                ..up()
+            },
+        ),
+        (
+            "makes_bind_file",
+            RuleSpec {
+                makes_bind_file: Some("/srv/a".into()),
+                ..up()
+            },
+        ),
+        (
+            "read",
+            RuleSpec {
+                kind: Some(Kind::Read),
+                ..up()
+            },
+        ),
+    ];
+    for (what, spec) in with {
+        assert!(Rule::compile(&spec).is_err(), "{what}");
+    }
+    let status = RuleSpec {
+        kind: Some(Kind::Read),
+        ..spec("ferrowarden-compose app status")
+    };
+    assert_eq!(Rule::compile(&status).unwrap().kind, Kind::Read);
+    // A read rule for status needs no `reads` on its target.
+    target_with(&[status], &[]);
+    let windowed = RuleSpec {
+        windows: vec!["Mon-Fri 08:00-18:00".into()],
+        ..up()
+    };
+    if let Err(why) = Rule::compile(&windowed) {
+        panic!("{why}");
+    }
+    let prepared = RuleSpec {
+        prepare: vec!["ferrowarden-compose app up".into()],
+        ..spec("ls /srv")
+    };
+    assert!(Rule::compile(&prepared).is_err());
+}
+
+#[test]
+fn a_compose_call_matches_only_its_own_words() {
+    let t = target(&["ferrowarden-compose app up"], &[]);
+    let m = match_rule(&t, &argv(&["ferrowarden-compose", "app", "up"]), false).unwrap();
+    assert_eq!(m.compose.unwrap().action(), "up");
+    for words in [
+        &["ferrowarden-compose", "app", "down"][..],
+        &["ferrowarden-compose", "other", "up"],
+        &["ferrowarden-compose", "app", "up", "x"],
+        &["/usr/local/bin/ferrowarden-compose", "app", "up"],
+    ] {
+        assert_eq!(
+            match_rule(&t, &argv(words), false).unwrap_err(),
+            Refusal::NoRule,
+            "{words:?}"
+        );
+    }
 }

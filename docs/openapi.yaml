@@ -948,6 +948,8 @@ paths:
         "503":
           description: |
             `ssh_targets_busy`: too many lookups of the SSH target store were already waiting (it is stalled, or heavily used), so this request was not started. Nothing was run or sent. Retry shortly.
+
+            `ssh_compose_unavailable`: the rule calls `ferrowarden-compose` and Ferrowarden cannot make the ticket (no install key, or too many protected paths on the host). Nobody was asked and nothing was sent.
           headers:
             X-Request-Id:
               $ref: "#/components/headers/XRequestId"
@@ -961,7 +963,7 @@ paths:
                     error: "The SSH target store is busy; try again shortly. Nothing was changed."
                     code: ssh_targets_busy
         "502":
-          description: "`ssh_failed` (no connection, a host key that is not pinned, a key the server declined or the vault cannot give, an answer that is not the protocol), or `ssh_refused` for a reason other than those above (the `reason` is in the body)."
+          description: "`ssh_compose_unknown`: what the host's `ferrowarden-compose` did is not known (it timed out, the connection was lost, or it is missing or gave no valid answer); the project may have changed. Or `ssh_failed` (no connection, a host key that is not pinned, a key the server declined or the vault cannot give, an answer that is not the protocol), or `ssh_refused` for a reason other than those above (the `reason` is in the body)."
           headers:
             X-Request-Id:
               $ref: "#/components/headers/XRequestId"
@@ -2515,6 +2517,8 @@ components:
             - ssh_write_limit
             - ssh_write_refused
             - ssh_write_unknown
+            - ssh_compose_unavailable
+            - ssh_compose_unknown
         approval_id:
           type: string
           description: With `approval_pending`, the id of the approval the human has to decide. Quote it when you ask them.
@@ -3780,6 +3784,23 @@ components:
         disabled:
           type: string
           description: "Present only when this version refuses the target's policy: a rule or a profile variable that was saved (or configured) before a fixed list of this version gained the entry that refuses it. The sentence names the entry (`rules[2]: this rule would allow a command Ferrowarden never allows: ...`, or `profile NAME: env may not set ...`). The target is kept as written; every request to it is answered `409` `ssh_target_disabled`. Not part of `version`. A change that leaves the refused entry is refused with `400` and the same sentence; one that replaces it clears this; the target can be deleted."
+        compose_recheck:
+          type: object
+          required: [state]
+          additionalProperties: false
+          description: "Present only for a target with a rule that changes a project through `ferrowarden-compose`: whether its host has checked its running projects against the protected paths as they are now. Kept in memory, so `pending` after a start. Not part of `version`."
+          properties:
+            state:
+              type: string
+              enum: [pending, done, failed]
+              description: "`pending`: not made yet since the last change to a target. `done`: the host has the paths. `failed`: it is tried again, after one minute at first and at most an hour."
+            reason:
+              type: string
+              description: "With `failed`: the helper's reason, or why it could not be asked."
+            at:
+              type: string
+              format: date-time
+              description: With `done` and `failed`, when the recheck ended.
         durability:
           $ref: "#/components/schemas/Durability"
     SshRule:
@@ -4346,6 +4367,8 @@ components:
         - ssh_write_limit
         - ssh_write_refused
         - ssh_write_unknown
+        - ssh_compose_unavailable
+        - ssh_compose_unknown
         - outside_window
         - credential_windows_invalid
         - credential_redact_invalid
@@ -4429,6 +4452,7 @@ components:
                 - ssh_target_delete
                 - ssh_exec
                 - ssh_write_file
+                - ssh_compose_recheck
                 - ssh_target_loaded
             category:
               type: array
