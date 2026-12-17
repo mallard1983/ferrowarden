@@ -77,6 +77,15 @@ impl Checked {
     }
 }
 
+/// The last list made for a target.
+struct Rev {
+    sha384: [u8; 48],
+    rev: u64,
+    /// How many lists in a row the host did not take: the next revision
+    /// goes up by a second, doubled for each.
+    refused: u32,
+}
+
 /// How the last recheck of a target went.
 #[derive(Debug, Clone)]
 pub struct Recheck {
@@ -93,8 +102,8 @@ pub struct Recheck {
 /// The lists of every target, and how their rechecks went.
 #[derive(Default)]
 pub struct HostLists {
-    /// Target name -> the last list made for it, and its revision.
-    revs: Mutex<HashMap<String, ([u8; 48], u64)>>,
+    /// Target name -> the last list made for it and its revision.
+    revs: Mutex<HashMap<String, Rev>>,
     rechecks: Mutex<HashMap<String, Recheck>>,
     /// Counts the changes to the targets.
     changes: AtomicU64,
@@ -134,20 +143,40 @@ impl HostLists {
         }
         let sha384 = crate::digest::sha384(&json);
         let now = u64::try_from(Utc::now().timestamp_millis()).unwrap_or(0);
-        let rev = match revs.get(&target.name) {
-            Some((held, rev)) if *held == sha384 => *rev,
-            Some((_, rev)) => now.max(rev + 1),
-            None => now,
-        };
-        revs.insert(target.name.clone(), (sha384, rev));
-        Ok(HostList { json, sha384, rev })
+        let held = revs.entry(target.name.clone()).or_insert(Rev {
+            sha384: [0; 48],
+            rev: 0,
+            refused: 0,
+        });
+        if held.rev == 0 {
+            held.rev = now;
+        } else if held.sha384 != sha384 {
+            let step = 1000u64 << held.refused.min(40);
+            held.rev = now.max(held.rev.saturating_add(step));
+        }
+        held.sha384 = sha384;
+        Ok(HostList {
+            json,
+            sha384,
+            rev: held.rev,
+        })
     }
 
     /// The host holds another list under this revision or a higher one: the
-    /// next list gets a new revision, even when it says the same.
+    /// next list gets a new revision, even when it says the same. The host
+    /// does not say which revision it has (it may be one of before a restart
+    /// and a clock that was ahead), so each refusal in a row doubles the step.
     pub fn not_adopted(&self, target: &str) {
-        if let Some((sha384, _)) = lock(&self.revs).get_mut(target) {
-            *sha384 = [0; 48];
+        if let Some(held) = lock(&self.revs).get_mut(target) {
+            held.sha384 = [0; 48];
+            held.refused = held.refused.saturating_add(1);
+        }
+    }
+
+    /// The host took the list of `target`.
+    pub fn adopted(&self, target: &str) {
+        if let Some(held) = lock(&self.revs).get_mut(target) {
+            held.refused = 0;
         }
     }
 
@@ -185,6 +214,7 @@ impl HostLists {
 
     /// The host took the list, and its projects were checked against it.
     pub fn confirmed(&self, target: &str, what: Checked, change: u64) {
+        self.adopted(target);
         let done = Recheck {
             what,
             failed: None,
@@ -224,7 +254,30 @@ impl HostLists {
         news
     }
 
-    /// Forgets the rechecks of targets that are gone or have no helper.
+    /// Whether `target` is to be rechecked: it has the helper, or it had it
+    /// and its host has not yet confirmed the list of after that change (a
+    /// change that took away the last such rule and protected a path at once
+    /// still reaches the host).
+    pub fn wanted(&self, target: &Target) -> bool {
+        has_helper(target)
+            || (target.disabled.is_none() && lock(&self.rechecks).contains_key(&target.name))
+    }
+
+    /// The host confirmed the list of a target that has no helper any more:
+    /// it gets no more rechecks.
+    pub fn done_with(&self, target: &Target) {
+        if !has_helper(target) {
+            let mut rechecks = lock(&self.rechecks);
+            if rechecks
+                .get(&target.name)
+                .is_some_and(|r| r.failed.is_none())
+            {
+                rechecks.remove(&target.name);
+            }
+        }
+    }
+
+    /// Forgets the rechecks of targets that are gone or need none.
     pub fn keep_rechecks(&self, targets: &[&str]) {
         lock(&self.rechecks).retain(|name, _| targets.contains(&name.as_str()));
     }
@@ -233,7 +286,7 @@ impl HostLists {
     /// without the helper. `pending` until one was made for the targets as
     /// they are now.
     pub fn view(&self, target: &Target) -> Option<Value> {
-        if !has_helper(target) {
+        if !self.wanted(target) {
             return None;
         }
         let rechecks = lock(&self.rechecks);

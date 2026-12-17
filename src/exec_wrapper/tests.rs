@@ -5927,15 +5927,16 @@ touch "$d/finished"; echo ok"#,
         let (r, w) = sys::pipe().unwrap();
         let cfg = h.cfg.clone();
         let bytes = up(&h).encode().unwrap().to_vec();
-        let server = std::thread::spawn(move || {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
             let mut input = &bytes[..];
-            serve(&cfg, &mut input, w.as_raw_fd(), launch_ok())
+            let _ = tx.send(serve(&cfg, &mut input, w.as_raw_fd(), launch_ok()));
         });
-        let begun = Instant::now();
-        let ok = server.join().unwrap();
-        assert!(begun.elapsed() < Duration::from_secs(10));
-        assert!(!ok);
+        // Bounded: a wrapper that waited for the reader would never end, and
+        // the pipe is not read here.
+        let ok = rx.recv_timeout(Duration::from_secs(10));
         drop(r);
+        assert_eq!(ok, Ok(false), "the wrapper was held by its reader");
     }
 
     #[test]

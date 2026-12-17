@@ -778,6 +778,14 @@ async fn admit(
             .as_deref()
             .and_then(|name| target.profiles.get(name)),
     );
+    // The helper's answer is fixed words and the operator's names, which the
+    // wrapper has checked line by line: a redaction rule could only make it
+    // unreadable, after the project has changed.
+    let redact = if matched.compose.is_some() {
+        RedactSet::default()
+    } else {
+        redact
+    };
     audit.redact_rules = Some(redact.rule_count());
     let options = Options {
         card: !fields.cards.is_empty() || written.card,

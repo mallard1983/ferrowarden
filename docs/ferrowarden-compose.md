@@ -191,7 +191,7 @@ Ferrowarden sends a `--recheck` with the new list by itself, to every target tha
 
 **The change is saved at once and does not wait for the recheck.** Until the host has answered, containers that were started before can still have a newly protected path mounted. The target's [`compose_recheck`](api-reference.md#get-v1adminsshtargets) says `pending`, `done` or `failed` with the reason. A recheck that fails is tried again after a minute, then after twice as long each time, up to an hour. It needs the vault unlocked and the target's key to be a write key. Each one is an [`ssh_compose_recheck` event](events.md).
 
-A target that is deleted, or that loses its last such rule, gets no more rechecks. The host keeps the last list it was sent.
+A target that loses its last such rule gets one more recheck when that change also changed the list of its host, and then no more. A deleted target gets none. The host keeps the last list each target was sent, and works from all of them together, so a path stays protected on the host after the target that protected it is gone.
 
 ## What it does not protect against
 

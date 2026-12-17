@@ -37,7 +37,7 @@ use super::ssh_exec::{approval_fields, fetch_key_error, find_target};
 use crate::error::{FerroError, FerroResult};
 use crate::events::{Action, Reason, SecurityEvent};
 use crate::journal::Effect;
-use crate::ssh::compose::{has_helper, signed_call, Answer, Checked, HostList, ListError};
+use crate::ssh::compose::{signed_call, Answer, Checked, HostList, ListError};
 use crate::ssh::compose_ticket;
 use crate::ssh::exec::{run_guarded, ExecError, ExecOutcome, ExecRequest, Options};
 use crate::ssh::frame::{Compose, ExitStatus};
@@ -244,7 +244,8 @@ impl Rechecks {
                 return;
             }
         };
-        let helpers: Vec<Target> = all.into_iter().filter(has_helper).collect();
+        let lists = &state.ssh_compose;
+        let helpers: Vec<Target> = all.into_iter().filter(|t| lists.wanted(t)).collect();
         let names: Vec<&str> = helpers.iter().map(|t| t.name.as_str()).collect();
         state.ssh_compose.keep_rechecks(&names);
         for target in helpers {
@@ -300,7 +301,7 @@ async fn due(state: &Arc<AppState>, name: &str) -> Option<Due> {
     let target = targets::blocking(&state.ssh_targets, move |s| s.get(&wanted))
         .await
         .ok()
-        .filter(has_helper)?;
+        .filter(|t| state.ssh_compose.wanted(t))?;
     let list = match host_list(state, &target).await {
         Ok(list) => list,
         Err(e) => {
@@ -365,6 +366,7 @@ async fn recheck(state: &Arc<AppState>, name: &str, stop: watch::Receiver<bool>)
             match answer.refused {
                 None => {
                     state.ssh_compose.confirmed(&target.name, what, change);
+                    state.ssh_compose.done_with(target);
                     (event, true)
                 }
                 Some(why) => {

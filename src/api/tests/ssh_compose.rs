@@ -425,3 +425,42 @@ async fn the_task_goes_on_for_other_hosts_while_one_does_not_answer_and_stops() 
     tx.send(true).unwrap();
     tokio::time::timeout(PATIENCE, task).await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn a_change_that_takes_the_last_rule_away_and_protects_a_path_still_reaches_the_host() {
+    let c = co(|_| says("ok\n")).await;
+    c.recheck().await;
+    assert_eq!(c.sent(), 1);
+    let (status, j) = admin(
+        &c.app,
+        "PATCH",
+        "/v1/admin/ssh/targets/co",
+        Some(&json!({ "rules": [], "protected_paths": ["/srv/new"] }).to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{j}");
+    c.recheck().await;
+    assert_eq!(c.sent(), 2, "one last recheck");
+    assert_eq!(c.ticket(1).1, json!({ "protected": ["/srv/new"] }));
+    // And none after that.
+    c.protect("co", &["/srv/newer"]).await;
+    c.recheck().await;
+    assert_eq!(c.sent(), 2);
+    assert!(c.shown().await.is_null());
+}
+
+#[tokio::test]
+async fn a_list_the_host_refuses_again_and_again_climbs_faster_each_time() {
+    let c = co(|_| says("refused list_not_adopted\n")).await;
+    let mut revs = Vec::new();
+    for _ in 0..4 {
+        let (status, j) = c.run("up").await;
+        assert_eq!(status, StatusCode::OK, "{j}");
+        revs.push(c.ticket(revs.len()).0.list_rev);
+    }
+    let steps: Vec<u64> = revs.windows(2).map(|w| w[1] - w[0]).collect();
+    assert!(
+        steps[0] >= 1000 && steps[1] >= 2000 && steps[2] >= 4000,
+        "{steps:?}"
+    );
+}

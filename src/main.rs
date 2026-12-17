@@ -953,10 +953,14 @@ async fn run(
     }
     // A recheck in progress is given up at the stop; its outcome is written
     // before the journal's seal below.
+    let abort = rechecks.abort_handle();
     if tokio::time::timeout(SHUTDOWN_GRACE, rechecks)
         .await
         .is_err()
     {
+        // Ended, so that nothing is written to the journal after its seal:
+        // the next start reports its intent as an outcome unknown.
+        abort.abort();
         tracing::warn!("A Compose recheck did not stop within the shutdown grace period");
     }
     if let Some(task) = archiver {
