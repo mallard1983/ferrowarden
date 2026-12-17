@@ -21,7 +21,7 @@ use super::reason;
 
 /// Why the walk to a path stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum WalkError {
+pub(crate) enum WalkError {
     /// A component is not there.
     Missing,
     /// A component is a symlink or not a directory, or something on the way
@@ -31,16 +31,22 @@ pub(super) enum WalkError {
     Io,
 }
 
-pub(super) fn errno() -> i32 {
+pub(crate) fn errno() -> i32 {
     io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
 
-pub(super) fn cstring(name: &OsStr) -> Result<CString, i32> {
+/// The user the process runs as: the one that owns what it writes.
+pub(crate) fn effective_uid() -> u32 {
+    // SAFETY: no arguments, cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+pub(crate) fn cstring(name: &OsStr) -> Result<CString, i32> {
     CString::new(name.as_bytes()).map_err(|_| libc::EINVAL)
 }
 
 /// `openat`, retried on `EINTR`. The error is the errno.
-pub(super) fn openat(dir: RawFd, name: &OsStr, flags: i32, mode: u32) -> Result<OwnedFd, i32> {
+pub(crate) fn openat(dir: RawFd, name: &OsStr, flags: i32, mode: u32) -> Result<OwnedFd, i32> {
     let c = cstring(name)?;
     loop {
         // SAFETY: `c` is a NUL-terminated string that outlives the call.
@@ -63,7 +69,7 @@ pub(super) fn openat(dir: RawFd, name: &OsStr, flags: i32, mode: u32) -> Result<
     }
 }
 
-pub(super) fn fstat(fd: RawFd) -> Result<libc::stat, i32> {
+pub(crate) fn fstat(fd: RawFd) -> Result<libc::stat, i32> {
     // SAFETY: `st` is valid for writes and `fstat` fills it when it succeeds.
     unsafe {
         let mut st: libc::stat = std::mem::zeroed();
@@ -88,7 +94,7 @@ fn fstatat_nofollow(dir: RawFd, name: &OsStr) -> Result<libc::stat, i32> {
     }
 }
 
-pub(super) fn unlinkat(dir: RawFd, name: &OsStr) {
+pub(crate) fn unlinkat(dir: RawFd, name: &OsStr) {
     if let Ok(c) = cstring(name) {
         // SAFETY: `c` is NUL-terminated and outlives the call.
         unsafe {
@@ -106,7 +112,7 @@ fn walk_errno(e: i32) -> WalkError {
 }
 
 /// The name as text if it is a number (a process or a task of `/proc`).
-pub(super) fn numbered(name: &OsStr) -> Option<&str> {
+pub(crate) fn numbered(name: &OsStr) -> Option<&str> {
     name.to_str()
         .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
@@ -134,7 +140,7 @@ fn components(path: &Path) -> Option<Vec<&OsStr>> {
 /// there is one (so an entry that says `rwx` under an `r-x` mask grants no
 /// write). The other entry is not masked, and the owner's (`user_obj`) is the
 /// trusted user's own, which the caller has checked.
-pub(super) fn acl_grants_write(xattr: &[u8], trusted_uid: u32) -> bool {
+pub(crate) fn acl_grants_write(xattr: &[u8], trusted_uid: u32) -> bool {
     const USER: u16 = 2;
     const GROUP_OBJ: u16 = 4;
     const GROUP: u16 = 8;
@@ -165,14 +171,26 @@ pub(super) fn acl_grants_write(xattr: &[u8], trusted_uid: u32) -> bool {
     })
 }
 
+/// Why a private directory could not be opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DirError {
+    /// Not there (and not made: the caller did not ask for that).
+    Missing,
+    /// There, but not closed to everyone but the trusted user, not that
+    /// user's, or not a plain directory on a plain path.
+    Unsafe,
+    /// Anything else, including a failure to make it.
+    Io,
+}
+
 /// The tree the installer works in: `/` outside the tests.
-pub(super) struct Fs {
+pub(crate) struct Fs {
     root: PathBuf,
     trusted_uid: u32,
 }
 
 impl Fs {
-    pub(super) fn new(root: PathBuf, trusted_uid: u32) -> Self {
+    pub(crate) fn new(root: PathBuf, trusted_uid: u32) -> Self {
         Self { root, trusted_uid }
     }
 
@@ -216,7 +234,7 @@ impl Fs {
 
     /// Opens the directory at the absolute `path` (under the root), checking
     /// the root and every directory down to it, itself included.
-    pub(super) fn open_dir(&self, path: &Path) -> Result<OwnedFd, WalkError> {
+    pub(crate) fn open_dir(&self, path: &Path) -> Result<OwnedFd, WalkError> {
         let names = components(path).ok_or(WalkError::Unsafe)?;
         let root = cstring(self.root.as_os_str()).map_err(|_| WalkError::Io)?;
         // SAFETY: `root` is NUL-terminated and outlives the call.
@@ -246,10 +264,52 @@ impl Fs {
         Ok(cur)
     }
 
+    /// Opens the directory at `dir` (under the root) for reading and syncing,
+    /// after checking the walk to it and that it is closed to everyone but the
+    /// trusted user. With `create`, a missing directory is made (`0700`, in a
+    /// parent that must itself pass the walk) and its parent synced.
+    pub(crate) fn open_private_dir(&self, dir: &Path, create: bool) -> Result<OwnedFd, DirError> {
+        let walk = |e: WalkError| match e {
+            WalkError::Missing => DirError::Missing,
+            WalkError::Unsafe => DirError::Unsafe,
+            WalkError::Io => DirError::Io,
+        };
+        let fd = match self.open_dir(dir) {
+            Ok(fd) => fd,
+            Err(WalkError::Missing) if create => {
+                let name = dir.file_name().ok_or(DirError::Unsafe)?;
+                let parent_path = dir.parent().ok_or(DirError::Unsafe)?;
+                let parent = self.open_dir(parent_path).map_err(walk)?;
+                let c = cstring(name).map_err(|_| DirError::Io)?;
+                // SAFETY: `c` is NUL-terminated and outlives the call; the
+                // parent is an open directory.
+                let made = unsafe { libc::mkdirat(parent.as_raw_fd(), c.as_ptr(), 0o700) };
+                // Someone else made it first: it is looked at like any other.
+                if made != 0 && errno() != libc::EEXIST {
+                    return Err(DirError::Io);
+                }
+                let sync = Fs::reopen_dir(&parent).map_err(|_| DirError::Io)?;
+                // SAFETY: a plain call on a descriptor this function holds.
+                if unsafe { libc::fsync(sync.as_raw_fd()) } != 0 {
+                    return Err(DirError::Io);
+                }
+                self.open_dir(dir).map_err(walk)?
+            }
+            Err(e) => return Err(walk(e)),
+        };
+        // The walk checked who may write; a private directory is also closed to
+        // reading.
+        let st = fstat(fd.as_raw_fd()).map_err(|_| DirError::Io)?;
+        if st.st_mode & 0o077 != 0 {
+            return Err(DirError::Unsafe);
+        }
+        Fs::reopen_dir(&fd).map_err(|_| DirError::Io)
+    }
+
     /// Reads a regular file of the host's own whole, up to `max` bytes: it
     /// must be owned by the trusted user and not writable by group or other,
     /// in a directory that passes the walk. Longer is `Unsafe`.
-    pub(super) fn read_file(&self, path: &Path, max: usize) -> Result<Vec<u8>, WalkError> {
+    pub(crate) fn read_file(&self, path: &Path, max: usize) -> Result<Vec<u8>, WalkError> {
         let name = path.file_name().ok_or(WalkError::Unsafe)?;
         let parent = self.open_dir(path.parent().ok_or(WalkError::Unsafe)?)?;
         // Without blocking, so a FIFO put in the file's place cannot hold
@@ -287,7 +347,7 @@ impl Fs {
     ///
     /// It is opened without blocking and must be a regular file: a FIFO put
     /// where a file is expected is `Unsafe`, at once.
-    pub(super) fn read_plain(&self, path: &Path, max: usize) -> Result<Option<Vec<u8>>, WalkError> {
+    pub(crate) fn read_plain(&self, path: &Path, max: usize) -> Result<Option<Vec<u8>>, WalkError> {
         let full = self
             .root
             .join(path.strip_prefix("/").map_err(|_| WalkError::Unsafe)?);
@@ -321,14 +381,14 @@ impl Fs {
 
     /// The directory the tree is under (for tests that build one).
     #[cfg(test)]
-    pub(super) fn root(&self) -> &Path {
+    pub(crate) fn root(&self) -> &Path {
         &self.root
     }
 
     /// Whether a directory that needs no trust has any entry. A path that is
     /// not there (or not a directory) has none; one that cannot be read is
     /// `Io`.
-    pub(super) fn has_entry(&self, path: &Path) -> Result<bool, WalkError> {
+    pub(crate) fn has_entry(&self, path: &Path) -> Result<bool, WalkError> {
         let full = self
             .root
             .join(path.strip_prefix("/").map_err(|_| WalkError::Unsafe)?);
@@ -353,7 +413,7 @@ impl Fs {
     /// The names in a directory that needs no trust (the numbered entries of
     /// `/proc`, and the tasks of a process), at most `max` of them: more is
     /// `Unsafe`. Missing (or gone while it was listed) is `Missing`.
-    pub(super) fn list_plain(&self, path: &Path, max: usize) -> Result<Vec<OsString>, WalkError> {
+    pub(crate) fn list_plain(&self, path: &Path, max: usize) -> Result<Vec<OsString>, WalkError> {
         let full = self
             .root
             .join(path.strip_prefix("/").map_err(|_| WalkError::Unsafe)?);
@@ -382,7 +442,7 @@ impl Fs {
     /// Where the symlink at `path` (a `/proc/<pid>/fd` entry) leads, as the
     /// kernel says it. Missing, or gone while it was read (`ESRCH`), is
     /// `Ok(None)`.
-    pub(super) fn read_link_plain(&self, path: &Path) -> Result<Option<PathBuf>, WalkError> {
+    pub(crate) fn read_link_plain(&self, path: &Path) -> Result<Option<PathBuf>, WalkError> {
         let full = self
             .root
             .join(path.strip_prefix("/").map_err(|_| WalkError::Unsafe)?);
@@ -399,7 +459,7 @@ impl Fs {
 
     /// Opens a directory again for reading (an `O_PATH` descriptor can be
     /// walked through but not read or synced).
-    pub(super) fn reopen_dir(dir: &OwnedFd) -> Result<OwnedFd, i32> {
+    pub(crate) fn reopen_dir(dir: &OwnedFd) -> Result<OwnedFd, i32> {
         openat(
             dir.as_raw_fd(),
             OsStr::new("."),
@@ -418,7 +478,7 @@ impl Fs {
     /// `write_failed` (nothing is in place), and `write_unsynced` (the file
     /// is in place, but the directory could not be synced: it is not known
     /// to be on disk).
-    pub(super) fn install(
+    pub(crate) fn install(
         &self,
         path: &str,
         content: &[u8],
@@ -548,8 +608,99 @@ impl Fs {
     }
 }
 
+/// Replaces `name` in `dir` with `content`, so that a crash leaves the old
+/// file or the new one and never half of one: written to a new file next to
+/// it (`<temp_prefix><16 hex>`, root-only `0600`, owned by whoever the
+/// process runs as), synced, renamed onto the name, and the directory synced.
+/// `dir` must be a descriptor that can be synced (not `O_PATH`). `Err` means
+/// the new content is not known to be on disk; the temporary file is removed
+/// when it was made, and an old file that is there stays until the rename.
+pub(crate) fn write_atomic(
+    dir: &OwnedFd,
+    name: &OsStr,
+    temp_prefix: &str,
+    content: &[u8],
+) -> Result<(), ()> {
+    let mut random = [0u8; 8];
+    fill_random(&mut random).map_err(|_| ())?;
+    let temp = OsString::from(format!("{temp_prefix}{}", hex(&random)));
+    let fd = openat(
+        dir.as_raw_fd(),
+        &temp,
+        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW,
+        0o600,
+    )
+    .map_err(|_| ())?;
+    let mut file = File::from(fd);
+    // `fchmod` so the mode is `0600` whatever the process's umask says.
+    // SAFETY: a plain call on a descriptor this function owns.
+    let fixed = unsafe { libc::fchmod(file.as_raw_fd(), 0o600) } == 0;
+    let done = fixed && file.write_all(content).is_ok() && file.sync_all().is_ok();
+    drop(file);
+    let renamed = done
+        && match (cstring(&temp), cstring(name)) {
+            (Ok(from), Ok(to)) => {
+                let d = dir.as_raw_fd();
+                // SAFETY: both names are NUL-terminated and outlive the call.
+                unsafe { libc::renameat(d, from.as_ptr(), d, to.as_ptr()) == 0 }
+            }
+            _ => false,
+        };
+    if !renamed {
+        unlinkat(dir.as_raw_fd(), &temp);
+        return Err(());
+    }
+    // SAFETY: a plain call on a descriptor the caller holds.
+    if unsafe { libc::fsync(dir.as_raw_fd()) } != 0 {
+        return Err(());
+    }
+    Ok(())
+}
+
+/// Reads the whole file `name` of `dir` (a descriptor that can be read, not
+/// `O_PATH`), up to `max` bytes. `Ok(None)` is no such name. Anything else
+/// that is not as the installer leaves its own records is `Err`: not a
+/// regular file, not owned by `owner`, readable or writable by anyone else,
+/// linked from elsewhere, a symlink, longer than `max`, or unreadable. It
+/// never blocks on a FIFO put in a record's place.
+pub(crate) fn read_record(
+    dir: &OwnedFd,
+    name: &OsStr,
+    owner: u32,
+    max: usize,
+) -> Result<Option<Vec<u8>>, ()> {
+    let fd = match openat(
+        dir.as_raw_fd(),
+        name,
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        0,
+    ) {
+        Ok(fd) => fd,
+        Err(libc::ENOENT) => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    let st = fstat(fd.as_raw_fd()).map_err(|_| ())?;
+    if st.st_mode & libc::S_IFMT != libc::S_IFREG
+        || st.st_uid != owner
+        || st.st_mode & 0o077 != 0
+        || st.st_nlink != 1
+    {
+        return Err(());
+    }
+    let mut bytes = Vec::new();
+    File::from(fd)
+        .take(max as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| ())?;
+    // One byte more than allowed was read: a longer file is not ours.
+    if bytes.len() > max {
+        return Err(());
+    }
+    Ok(Some(bytes))
+}
+
 /// Random bytes from the kernel.
-pub(super) fn fill_random(buf: &mut [u8]) -> io::Result<()> {
+pub(crate) fn fill_random(buf: &mut [u8]) -> io::Result<()> {
     let mut done = 0;
     while done < buf.len() {
         // SAFETY: the pointer and length are of the unfilled part of `buf`.
@@ -565,7 +716,7 @@ pub(super) fn fill_random(buf: &mut [u8]) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     bytes.iter().fold(String::new(), |mut s, b| {
         let _ = write!(s, "{b:02x}");

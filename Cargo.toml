@@ -44,6 +44,15 @@ path = "src/bin/ferrowarden-exec.rs"
 name = "ferrowarden-install"
 path = "src/bin/ferrowarden-install.rs"
 
+# The root helper that runs registered Docker Compose projects (#98,
+# docs/design/ssh-v0.5.0.md, "Runtime access is root on its host"). It does not
+# link the server either: it includes src/ssh/ticket.rs,
+# src/ssh/compose_ticket.rs, src/install/, src/compose/ and the wrapper's
+# unix_http.rs, sockets.rs and pattern.rs by path.
+[[bin]]
+name = "ferrowarden-compose"
+path = "src/bin/ferrowarden-compose.rs"
+
 [dependencies]
 # Async runtime
 tokio = { version = "1", features = ["full"] }

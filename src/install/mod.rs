@@ -33,11 +33,15 @@
 //! `group_refused` again (the group is checked once more under the lock, and
 //! a change is refused); `ticket_expired` again (the clock is read once more
 //! under the lock, and held to a floor that never goes back: [`clockfloor`]);
-//! `ticket_spent`; `path_in_container_mount`, `mounts_unknown`; and the write
+//! `ticket_spent`; `path_in_container_mount`, `mounts_unknown`; the record of
+//! the file ([`written`]: `host_not_prepared` for a directory that is there
+//! but not closed to everyone else, `write_failed` when it cannot be made or
+//! written, and then the file is not touched); and the write
 //! (`no_parent`, `parent_unsafe`, `destination_unsafe`, `write_failed`, and
 //! `write_unsynced`: the file is in place but the directory could not be
 //! synced, so it is not known to be on disk; every other reason means
-//! nothing was written). Everything up to the lock is done without changing
+//! nothing was put at the destination, though the record of the file may
+//! already be there, with a hash that is not the destination's). Everything up to the lock is done without changing
 //! anything on the host; the ticket is spent (and stays spent) once the lock
 //! is held.
 
@@ -51,15 +55,16 @@ use zeroize::Zeroizing;
 
 use crate::ticket::{Ticket, MAX_CONTENT, MAX_TICKET, PUBLIC_KEY_LEN};
 
-mod accounts;
-mod clockfloor;
+pub(crate) mod accounts;
+pub(crate) mod clockfloor;
 mod daemons;
-mod fsx;
-mod hostconf;
-mod lock;
+pub(crate) mod fsx;
+pub(crate) mod hostconf;
+pub(crate) mod lock;
 mod mounts;
-mod spent;
+pub(crate) mod spent;
 mod stores;
+pub(crate) mod written;
 
 /// Why a call was refused: one of the codes in [`reason`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,6 +171,9 @@ pub struct Config {
     pub conf_dir: PathBuf,
     pub state_dir: PathBuf,
     pub spent_dir: PathBuf,
+    /// The record of what the installer wrote ([`written`]), made when it is
+    /// missing.
+    pub written_dir: PathBuf,
     pub lock_dir: PathBuf,
     pub lock: PathBuf,
     pub passwd: PathBuf,
@@ -222,6 +230,7 @@ impl Config {
             conf_dir: "/etc/ferrowarden-exec".into(),
             state_dir: "/var/lib/ferrowarden-install".into(),
             spent_dir: "/var/lib/ferrowarden-install/spent".into(),
+            written_dir: "/var/lib/ferrowarden-install/written".into(),
             lock_dir: "/run/ferrowarden-exec".into(),
             lock: "/run/ferrowarden-exec/protected.lock".into(),
             passwd: "/etc/passwd".into(),
@@ -317,7 +326,7 @@ fn read_some(fd: RawFd, buf: &mut [u8], deadline: Instant) -> Result<usize, ()> 
     }
 }
 
-fn read_exact(fd: RawFd, buf: &mut [u8], deadline: Instant) -> Result<(), ()> {
+pub(crate) fn read_exact(fd: RawFd, buf: &mut [u8], deadline: Instant) -> Result<(), ()> {
     let mut done = 0;
     while done < buf.len() {
         match read_some(fd, &mut buf[done..], deadline)? {
@@ -474,6 +483,7 @@ pub fn run(cfg: &Config, extra_args: usize, input: RawFd) -> Result<(), Refusal>
         &cfg.lock_dir,
         &cfg.lock,
         cfg.trusted_uid,
+        true,
         cfg.lock_limit,
     )?;
     #[cfg(test)]
@@ -533,7 +543,22 @@ pub fn run(cfg: &Config, extra_args: usize, input: RawFd) -> Result<(), Refusal>
     )
     .map_err(Refusal)?;
 
-    // 11. The write.
+    // 11. The record of the file, durable before the file is. A crash or a
+    // failed write after this leaves a record whose hash is not the file's,
+    // which a reader takes as "not written by Ferrowarden"; a record that
+    // could not be made leaves the file untouched. The directory is made
+    // when it is missing (a host installed before the record existed); one
+    // that is there but not root-only is not trusted.
+    let written_dir = fs.open_private_dir(&cfg.written_dir, true).map_err(|e| {
+        Refusal(match e {
+            fsx::DirError::Unsafe => reason::HOST_NOT_PREPARED,
+            fsx::DirError::Missing | fsx::DirError::Io => reason::WRITE_FAILED,
+        })
+    })?;
+    written::record(&written_dir, &ticket.path, &ticket.target, &ticket.sha384)
+        .or_else(|()| refuse(reason::WRITE_FAILED))?;
+
+    // 12. The write.
     fs.install(&ticket.path, &input.content, gid, mode, &mut |_| Ok(()))
         .map_err(Refusal)
 }

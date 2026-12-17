@@ -1,0 +1,304 @@
+//! The host checks on a made-up tree that the test's own user owns, with
+//! run users that are given as ids and need not exist.
+
+use std::os::unix::fs::{symlink, PermissionsExt};
+
+use super::*;
+use crate::compose::conf;
+
+const RUN_UID: u32 = 3_000_001;
+const RUN_GID: u32 = 3_000_002;
+const SUB_UID: u64 = 3_100_000;
+
+struct Tree {
+    _d: tempfile::TempDir,
+    root: std::path::PathBuf,
+    reg: Registration,
+    users: Vec<RunIds>,
+    lists: Vec<ProtectedList>,
+    written: Vec<String>,
+    mounts: Mounts,
+    write_uid: Option<u32>,
+    running: bool,
+}
+
+fn uid() -> u32 {
+    // SAFETY: no arguments, cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+fn mode(path: &Path, mode: u32) {
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+const REG: &str = "target a\ndirectory /srv/app\ncompose /srv/app/compose.yml\n\
+                   env /srv/app/.env\nroot /srv/app\ndata /srv/media\n";
+
+impl Tree {
+    fn new() -> Self {
+        let d = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(d.path()).unwrap();
+        let t = Self {
+            root,
+            _d: d,
+            reg: conf::Registration::parse("app", REG).unwrap(),
+            users: vec![RunIds {
+                name: "fwrun".into(),
+                uid: RUN_UID,
+                gids: vec![RUN_GID],
+                subuid: vec![(SUB_UID, 65536)],
+                subgid: vec![],
+            }],
+            lists: Vec::new(),
+            written: vec!["/srv/app/.env".into()],
+            mounts: Mounts::parse(b"1 0 8:1 / / rw - ext4 x rw\n").unwrap(),
+            write_uid: None,
+            running: false,
+        };
+        mode(&t.root, 0o755);
+        for dir in ["/srv/app/data", "/srv/app/conf/sub", "/srv/media"] {
+            t.dir(dir);
+        }
+        t.file("/srv/app/compose.yml", 0o644);
+        t.file("/srv/app/.env", 0o600);
+        t.file("/srv/app/conf/a.conf", 0o644);
+        t
+    }
+
+    fn at(&self, path: &str) -> std::path::PathBuf {
+        self.root.join(path.trim_start_matches('/'))
+    }
+
+    fn dir(&self, path: &str) {
+        let mut at = self.root.clone();
+        for name in path.trim_start_matches('/').split('/') {
+            at.push(name);
+            if !at.exists() {
+                std::fs::create_dir(&at).unwrap();
+                mode(&at, 0o755);
+            }
+        }
+    }
+
+    fn file(&self, path: &str, m: u32) {
+        std::fs::write(self.at(path), b"x").unwrap();
+        mode(&self.at(path), m);
+    }
+
+    fn fs(&self) -> HostFs<'_> {
+        HostFs {
+            fs_root: &self.root,
+            trusted_uid: uid(),
+            reg: &self.reg,
+            write_uid: self.write_uid,
+            users: &self.users,
+            lists: &self.lists,
+            written: &self.written,
+            own_dirs: &["/var/lib/ferrowarden-compose"],
+            mounts: &self.mounts,
+            deadline: Instant::now() + CHECK_TIME,
+            entries: std::cell::Cell::new(0),
+            running: self.running,
+        }
+    }
+
+    fn bind(&self, source: &str, read_only: bool) -> Result<BindFacts, &'static str> {
+        self.fs().bind(source, read_only).map_err(|r| r.0)
+    }
+
+    fn refused(&self, source: &str, why: &str) {
+        assert_eq!(self.bind(source, true).err(), Some(why), "{source}");
+    }
+}
+
+#[test]
+fn a_directory_of_the_project_passes() {
+    let t = Tree::new();
+    let f = t.bind("/srv/app/data", false).unwrap();
+    assert!(!f.covers_input);
+    // Mode 0755 all the way down: a run user can read it.
+    assert!(f.readable_by_run_user);
+    mode(&t.at("/srv/app/data"), 0o700);
+    assert!(!t.bind("/srv/app/data", false).unwrap().readable_by_run_user);
+    // Behind a closed directory it does not matter what its own mode is.
+    mode(&t.at("/srv/app/data"), 0o755);
+    mode(&t.at("/srv/app"), 0o700);
+    assert!(!t.bind("/srv/app/data", false).unwrap().readable_by_run_user);
+}
+
+#[test]
+fn the_source_lies_under_a_root() {
+    let t = Tree::new();
+    t.dir("/srv/other");
+    t.refused("/srv/other", reason::MOUNT_OUTSIDE_ROOTS);
+    t.refused("/srv", reason::MOUNT_OUTSIDE_ROOTS);
+    t.refused("/etc", reason::MOUNT_OUTSIDE_ROOTS);
+    t.refused("/srv/app/../other", reason::MOUNT_SOURCE_UNSAFE);
+    assert!(t.bind("/srv/media", false).is_ok());
+}
+
+#[test]
+fn a_mount_never_shows_a_protected_file() {
+    let mut t = Tree::new();
+    t.refused("/srv/app", reason::MOUNT_PROTECTED);
+    t.refused("/srv/app/.env", reason::MOUNT_PROTECTED);
+    // One the operator lists, in the directory or around it.
+    t.lists = vec![ProtectedList::parse(br#"{"protected":["/srv/app/**/key"]}"#).unwrap()];
+    t.refused("/srv/app/data", reason::MOUNT_PROTECTED);
+    t.lists = vec![ProtectedList::parse(br#"{"protected":["/srv/app/conf"]}"#).unwrap()];
+    t.refused("/srv/app/conf/sub", reason::MOUNT_PROTECTED);
+    assert!(t.bind("/srv/app/data", true).is_ok());
+    // Under another name.
+    t.mounts = Mounts::parse(
+        b"1 0 8:1 / / rw - ext4 x rw\n2 1 8:1 /srv/app/conf /srv/app/data rw - ext4 x rw\n",
+    )
+    .unwrap();
+    t.refused("/srv/app/data", reason::MOUNT_PROTECTED);
+}
+
+#[test]
+fn a_mount_never_shows_the_system_under_another_name() {
+    let mut t = Tree::new();
+    for inside in ["/etc", "/var/lib/ferrowarden-compose/x", "/run"] {
+        t.mounts = Mounts::parse(
+            format!("1 0 8:1 / / rw - ext4 x rw\n2 1 8:1 {inside} /srv/app/data rw - ext4 x rw\n")
+                .as_bytes(),
+        )
+        .unwrap();
+        t.refused("/srv/app/data", reason::MOUNT_SYSTEM);
+    }
+}
+
+#[test]
+fn what_a_run_user_can_change_is_not_mounted() {
+    let t = Tree::new();
+    mode(&t.at("/srv/app/conf/a.conf"), 0o666);
+    t.refused("/srv/app/conf", reason::MOUNT_CHANGEABLE);
+    mode(&t.at("/srv/app/conf/a.conf"), 0o644);
+    assert!(t.bind("/srv/app/conf", true).is_ok());
+    mode(&t.at("/srv/app/conf/sub"), 0o777);
+    t.refused("/srv/app/conf", reason::MOUNT_CHANGEABLE);
+    // The tree of a data directory is not walked; its own mode counts.
+    t.file("/srv/media/film", 0o666);
+    assert!(t.bind("/srv/media", true).is_ok());
+    mode(&t.at("/srv/media"), 0o777);
+    t.refused("/srv/media", reason::MOUNT_CHANGEABLE);
+}
+
+#[test]
+fn owners_and_groups_of_run_users_count_and_the_write_user_does_not() {
+    let user = |uid, gids: Vec<u32>| RunIds {
+        name: "u".into(),
+        uid,
+        gids,
+        subuid: vec![],
+        subgid: vec![],
+    };
+    let mut t = Tree::new();
+    // The tree belongs to the test's user; as a run user it can change it.
+    t.users = vec![user(uid(), vec![])];
+    t.refused("/srv/app/conf", reason::MOUNT_CHANGEABLE);
+    t.write_uid = Some(uid());
+    assert!(t.bind("/srv/app/conf", true).is_ok());
+    // By group.
+    // SAFETY: no arguments, cannot fail.
+    let gid = unsafe { libc::getegid() };
+    t.write_uid = None;
+    t.users = vec![user(RUN_UID, vec![gid])];
+    assert!(t.bind("/srv/app/conf", true).is_ok());
+    mode(&t.at("/srv/app/conf/a.conf"), 0o664);
+    t.refused("/srv/app/conf", reason::MOUNT_CHANGEABLE);
+}
+
+#[test]
+fn links_devices_and_open_parents_are_refused() {
+    let t = Tree::new();
+    symlink(t.at("/srv/media"), t.at("/srv/app/link")).unwrap();
+    t.refused("/srv/app/link", reason::MOUNT_SOURCE_UNSAFE);
+    t.refused("/srv/app/link/x", reason::MOUNT_SOURCE_UNSAFE);
+    t.refused("/srv/app/none", reason::MOUNT_SOURCE_MISSING);
+    let fifo = cstring(t.at("/srv/app/conf/fifo").as_os_str()).unwrap();
+    // SAFETY: a NUL-terminated path that outlives the call.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    t.refused("/srv/app/conf", reason::MOUNT_SPECIAL_FILE);
+    t.refused("/srv/app/conf/fifo", reason::MOUNT_SPECIAL_FILE);
+    mode(&t.at("/srv/app"), 0o777);
+    t.refused("/srv/app/data", reason::MOUNT_SOURCE_UNSAFE);
+}
+
+#[test]
+fn a_mount_that_holds_an_input_says_so() {
+    let mut t = Tree::new();
+    t.written.clear();
+    assert!(t.bind("/srv/app", true).unwrap().covers_input);
+    assert!(!t.bind("/srv/app/conf", true).unwrap().covers_input);
+}
+
+#[test]
+fn a_writable_mount_holds_nothing_the_system_runs() {
+    let t = Tree::new();
+    t.dir("/etc/systemd/system");
+    let unit = t.at("/etc/systemd/system/x.service");
+    let says = |text: &str| std::fs::write(&unit, text).unwrap();
+    says("[Service]\nExecStart=/srv/app/data2/run\n");
+    assert!(t.bind("/srv/app/data", false).is_ok());
+    says("[Service]\nExecStart=/srv/app/data/run --x\n");
+    assert_eq!(
+        t.bind("/srv/app/data", false).err(),
+        Some(reason::MOUNT_RUN_BY_SYSTEM)
+    );
+    assert!(t.bind("/srv/app/data", true).is_ok());
+}
+
+#[test]
+fn a_recheck_looks_at_what_is_shown_only() {
+    let mut t = Tree::new();
+    t.running = true;
+    mode(&t.at("/srv/app/data"), 0o777);
+    assert!(t.bind("/srv/app/data", false).is_ok());
+    assert!(t.bind("/srv/app/gone", false).is_ok());
+    t.refused("/srv/app", reason::MOUNT_PROTECTED);
+}
+
+#[test]
+fn inputs_are_closed_files_with_one_name() {
+    let t = Tree::new();
+    let read = |t: &Tree| t.fs().read_input("/srv/app/compose.yml").map_err(|r| r.0);
+    assert_eq!(&read(&t).ok().unwrap().content[..], b"x");
+    mode(&t.at("/srv/app/compose.yml"), 0o664);
+    assert_eq!(read(&t).err(), Some(reason::INPUT_UNSAFE));
+    mode(&t.at("/srv/app/compose.yml"), 0o644);
+    std::fs::hard_link(t.at("/srv/app/compose.yml"), t.at("/srv/media/second")).unwrap();
+    assert_eq!(read(&t).err(), Some(reason::INPUT_UNSAFE));
+    std::fs::remove_file(t.at("/srv/media/second")).unwrap();
+    mode(&t.at("/srv"), 0o775);
+    assert_eq!(read(&t).err(), Some(reason::INPUT_UNSAFE));
+    mode(&t.at("/srv"), 0o755);
+    std::fs::write(t.at("/srv/app/compose.yml"), vec![b'x'; MAX_INPUT + 1]).unwrap();
+    assert_eq!(read(&t).err(), Some(reason::INPUT_UNUSABLE));
+    std::fs::remove_file(t.at("/srv/app/compose.yml")).unwrap();
+    assert_eq!(read(&t).err(), Some(reason::INPUT_UNUSABLE));
+}
+
+#[test]
+fn a_changed_input_is_not_the_same() {
+    let t = Tree::new();
+    let path = "/srv/app/compose.yml";
+    let read = || t.fs().read_input(path).ok().unwrap();
+    let first = read();
+    assert!(first.same(&read()));
+    std::fs::write(t.at(path), b"y").unwrap();
+    assert!(!first.same(&read()));
+}
+
+#[test]
+fn a_written_file_with_a_second_name_is_refused() {
+    let mut t = Tree::new();
+    t.written.push("/srv/app/not-there".into());
+    assert!(t.fs().written_have_one_name().is_ok());
+    std::fs::hard_link(t.at("/srv/app/.env"), t.at("/srv/media/copy")).unwrap();
+    assert_eq!(
+        t.fs().written_have_one_name().err().map(|r| r.0),
+        Some(reason::PROTECTED_FILE_LINKED)
+    );
+}

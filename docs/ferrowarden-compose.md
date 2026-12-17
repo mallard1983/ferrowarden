@@ -1,0 +1,173 @@
+# ferrowarden-compose
+
+`ferrowarden-compose` (`src/bin/ferrowarden-compose.rs`, `src/compose/`, #98) is a root helper for an SSH target. It runs registered Docker Compose projects on a host that holds protected files, for a run user that has no Docker access of its own.
+
+**Status: the host side only.** Ferrowarden does not make the tickets it needs yet, `ferrowarden-exec` does not start it yet, and no release contains it. Until those parts are in, do not install it. The reasons behind the rules are in [the design](design/ssh-v0.5.0.md), "Runtime access is root on its host".
+
+## What it is for
+
+A user who can reach Docker is root on that host: they can start a container that mounts `/srv/app` and read `/srv/app/.env` in it. So on a host with protected files, `ferrowarden-exec` refuses every run while its run user has such access. This helper is the way to run Docker work there all the same. The operator registers a project, a person approves `up`, and the helper renders the project, checks what came out, and runs exactly that. The caller gives it a name and nothing else, and gets back the state of each service and nothing else.
+
+It is a boundary of its own. Any process of the run user can call it, through the wrapper or not, and gets the same answer.
+
+## What the host needs
+
+- Linux with Landlock ABI 6 (6.12 or later), as for the wrapper. Without it, `no_landlock`.
+- Docker, served by root on `/run/docker.sock`. Podman is not supported.
+- The Docker Compose plugin, 2.40 or later, at one of `/usr/local/lib/docker/cli-plugins/docker-compose`, `/usr/local/libexec/docker/cli-plugins/docker-compose`, `/usr/lib/docker/cli-plugins/docker-compose` or `/usr/libexec/docker/cli-plugins/docker-compose`, owned by root and writable by nobody else. The helper starts that file itself, not `docker`.
+- `ferrowarden-install` set up as [its page says](ferrowarden-exec.md#the-installer-ferrowarden-install): the two share `/etc/ferrowarden-exec/install.pub`, the lock directory `/run/ferrowarden-exec` and the record of written files.
+- `/var/lib/ferrowarden-compose` (root, `0700`).
+- `/etc/ferrowarden-exec/compose/`, with one registration per project.
+- Optionally `/etc/ferrowarden-exec/compose-docker/config.json`, a Docker client configuration with the registry logins. The directory must be root's.
+
+Every one of these must be owned by root, as must every directory above it, and writable by nobody else; otherwise the answer is `host_not_prepared`.
+
+Never install it on the host that runs Ferrowarden or the vault.
+
+## The registration
+
+`/etc/ferrowarden-exec/compose/<project>.conf`. The project's name is 1 to 63 lower-case letters, digits and `-`, starting and ending with a letter or digit, and may not contain `ferrowarden`, `vaultwarden`, `openbao`, `bao` or `vault`.
+
+```text
+target app-write
+write-user fwwrite
+directory /srv/app
+compose /srv/app/compose.yml
+include /srv/app/monitoring.yml
+env /srv/app/.env
+file /srv/app/tls.key
+root /srv/app/conf
+data /srv/app-data
+```
+
+| Line | How many | Meaning |
+|---|---|---|
+| `target <name>` | 1 or more | A Ferrowarden target whose tickets may act on the project |
+| `write-user <user>` | 0 or 1 | The one account besides root that may be able to change the project's files: a write target's run user, whose every change a person approved |
+| `directory <path>` | 1 | The project directory |
+| `compose <path>` | 1 | The compose file |
+| `include <path>` | any | Another compose file that it includes or extends |
+| `env <path>` | any | `.env`, or an `env_file` |
+| `file <path>` | any | The source of a `secrets:` or `configs:` entry |
+| `root <path>` | any | Where a bind mount's source may lie. None means the project directory |
+| `data <path>` | any | A directory of service data. Also a root; what is in it is not looked at (see [Bind mounts](#bind-mounts)) |
+
+**Every file Compose reads must be listed.** Compose renders the project inside a Landlock domain in which only the listed files (and the system's programs and libraries) can be read. One that is not listed, through `include`, `extends`, `env_file` or `label_file`, ends the call with `render_failed`. A `.env` in the project directory that is not listed is `dotenv_not_registered`, because leaving it out in silence would change what the project means.
+
+The inputs (`compose`, `include`, `env`, `file`) must lie under `directory`, and not in a `data` directory. `directory`, a `root` or a `data` directory may not be `/`, nor be, lie under or hold any of the system directories the installer refuses. A comment is a line that starts with `#`; anything else not understood is `registration_invalid`.
+
+## A call
+
+```text
+ferrowarden-compose <project> up|down|pull|start|stop|restart|status
+ferrowarden-compose --recheck
+```
+
+`status` needs nothing. Every other call reads a ticket and the operator's list of protected paths from stdin: `ticket_len: u32`, the ticket, `list_len: u32`, the list (big-endian lengths; at most 16 KiB and 4 MiB).
+
+The ticket names the target, the action, the project (none for a recheck), the SHA-384, size and revision of the list, a random ID, a validity window of at most 15 minutes and the approval it came from (none for a recheck). It is signed with ML-DSA-87, with the key of the install tickets and a context string of its own, so neither kind can pass for the other. The format is the module comment of `src/ssh/compose_ticket.rs`. The list is `{"protected": ["/srv/app/.env", …]}`, at most 1024 patterns in the grammar of a target's protected paths.
+
+In order, each failure answering `refused <reason>`:
+
+1. The arguments (`usage`), root (`not_root`), the host's files (`host_not_prepared`, `compose_unusable`).
+2. Stdin within 30 seconds (`bad_input`); the ticket's structure, signature and window (`bad_ticket`, `bad_signature`, `ticket_expired`, `ticket_not_yet_valid`); the list is the one the ticket names (`list_mismatch`); the ticket is for this project and action (`ticket_mismatch`) and for a target the registration names (`not_registered`, `registration_invalid`, `wrong_target`).
+3. Two locks within 30 seconds together (`lock_busy`): the helper's own, exclusively, so calls run one at a time; then `/run/ferrowarden-exec/protected.lock`, shared, so `write-file` writes nothing while the helper works.
+4. The clock floor, as in the installer, and the ticket is spent (`ticket_expired`, `ticket_spent`). It stays spent whatever happens after.
+5. The list is kept if it is newer than the one held for that target. The helper works from the newest list of every target together. The same revision with another content is `list_not_adopted`.
+6. A [recheck](#the-recheck) of everything the helper has started.
+7. The action itself.
+
+The whole call ends after 30 minutes at the latest, and Compose ends with it. `up` may have to pull images, and holds the shared lock meanwhile, so a `write-file` in that time can be refused with `lock_busy`; `pull` first avoids that, since it lets go of the shared lock before it pulls.
+
+**The answer** is `ok` or `refused <reason>`, followed by a line `removed <project> <service>` for each container a recheck removed (a refused call can have removed some) and, after `ok`, a line for each service:
+
+```text
+ok
+service db running healthy -
+service web exited none 1
+```
+
+that is, the service, its state, its health and its exit code. A name with any character other than letters, digits, `.`, `_` and `-` is shown as `?`. Nothing Compose or Docker prints is passed on, since it can hold values. It goes to `/var/lib/ferrowarden-compose/compose.log` (root, `0600`), which each call that uses a ticket empties first.
+
+## What `up` does
+
+1. It reads every registered input. Each must be a regular file with one name, of at most 1 MiB, that only root and the write user can change, as must every directory above it (`input_unusable`, `input_unsafe`).
+2. An input that is a **protected file** (one on an operator's list, or one `write-file` wrote) must be a file that `write-file` wrote through one of the project's targets, and be unchanged since. The [installer's record](ferrowarden-exec.md#the-installer-ferrowarden-install) says so. Otherwise it is `input_not_written_here`: Ferrowarden does not know the values in it, so it could not scrub them.
+3. Compose renders the project to JSON, with every profile on, an empty environment, no remote includes, and in the Landlock domain described above (`render_failed`).
+4. The values of the protected env files are read the same way: Compose renders a one-service project whose only `env_file` is the file, so there is no second parser that could disagree with Compose's.
+5. The rendered project is [checked](#what-a-project-may-contain).
+6. The inputs are read again, and must be the same files with the same content (`inputs_changed`; try again).
+7. The checked project is stored as a **generation**: a root-only directory under `/var/lib/ferrowarden-compose/generations/<project>/` with the rendered file and copies of the files handed to services as secrets and configs. Every service gets the label `dev.ferrowarden.compose.generation` and loses the `MKNOD` capability (a disk's device file made in a bind mount would hand the disk to a user of the host).
+8. `docker compose up --detach --remove-orphans` runs from that file, with a fixed environment (`compose_failed`).
+
+`start`, `stop`, `restart` and `down` use the stored generation and render nothing (`not_up` when there is none). A generation is deleted when no container of it is left. `down` keeps the named volumes. No action shows logs, the configuration or a shell.
+
+`up`, `start`, `stop`, `restart` and `down` are refused while a container that the helper did not start carries the project's name (`foreign_container`) or mounts one of its volumes (`volume_in_use`).
+
+## What a project may contain
+
+The check is an allow-list at every level: a key, a type or a value that it does not know refuses the call, so a new Compose feature is refused until someone has looked at it.
+
+- **Images** are pinned by digest, `name@sha256:…` (`image_not_pinned`); `build` is refused.
+- **No way into another container or the host**: no `privileged`, added capabilities, devices, shared PID, IPC, network, UTS, user or cgroup namespace, host networking, `volumes_from`, other runtime, provider, lifecycle hook, Docker socket, added group, or security option besides `no-new-privileges`. A `sysctls` key must start with `net.`.
+- **Volumes** are the project's own, with Docker's `local` driver and no options. An external one, or one with a `name`, is refused.
+- **Networks** use the `bridge` driver and no driver options. An external network is allowed, but not one called `host` or `container:…`.
+- **Secrets and configs** come from a registered `file`, or, for a config, from `content`.
+- **Logging** drivers are `json-file`, `local` and `none`.
+- `container_name` may not look like Ferrowarden or a vault, and a project may not set a label that starts with `com.docker.compose.` or `dev.ferrowarden.` (`label_reserved`).
+- At most 200 services and 1000 mounts.
+
+### Services that hold a secret
+
+A service **holds a secret** when
+
+- it is given a protected file as a secret or config, or names a protected env file as its `env_file`;
+- a value from a protected env file occurs anywhere in its rendered configuration, whole or inside a longer text such as a URL;
+- it shares a named volume with a service that holds one, directly or through others;
+- or the helper cannot tell. Every service of the project then counts: when a protected env file has a value shorter than 4 characters, or one with a space, a quote or a backslash in it (Compose may take such a value apart), and when a compose file is itself protected.
+
+Such a service may have no writable bind mount (`mount_writable_by_secret_holder`) and none that a run user can read (`mount_readable_by_run_user`). Its data goes in named volumes, which only root reads.
+
+A value from a protected env file may not be in a name that others see: a service, container, host, network, volume or image name, a label's key, a port (`secret_in_name`), or a top-level `x-` section (`secret_in_top_level`).
+
+The search finds a value as it is. One that the project's author encodes, or writes out in pieces, is not found. That file is changed only by a person or through an approved write.
+
+### Bind mounts
+
+A source must exist, lie under one of the registration's roots (`mount_outside_roots`), and be reached through directories that only root and the write user can change, with no link on the way (`mount_source_unsafe`). It may not
+
+- be, hold or lie in a protected path, by name or through another mount of the same file system (`mount_protected`), nor a system directory or one of the helper's own (`mount_system`);
+- be named by a systemd unit, a cron entry or a sudoers entry (`mount_run_by_system`). This is a search for the path in those files, so a comment counts;
+- lie inside a directory that another mount lets a container write to (`mount_in_writable_mount`): a process there could put a link in its place;
+- hold a registered input, unless it is read-only (`mount_covers_input`);
+- hold anything that a run user other than the write user can change (`mount_changeable_by_run_user`), or a socket, pipe or device (`mount_special_file`). To see that, the helper looks at every file in it, up to 200,000 in all (`mount_tree_too_big`).
+
+The last check is skipped for what lies in a `data` directory, which services change as they run. **By a `data` line the operator states that no run user can change or plant files in there in a way that matters to the services.** Everything else on this list still applies to it.
+
+## The recheck
+
+Before every action, and as a call of its own with `--recheck`, the helper looks at every generation that has containers, of every project. It removes the containers, running or stopped, of each one that would now be refused because
+
+- a protected path is now in, above or under one of its bind sources, or
+- a file it was made from is now protected and Ferrowarden did not write it.
+
+So a change to the protected list reaches containers that already run. The generation stays until the next `up` or `down`. If the check cannot be finished, nothing is removed and the call is `recheck_incomplete`. A recheck does not look again at who can change the files in a mount: that was settled when the project came up.
+
+Listing a file that a running project uses, and that Ferrowarden did not write, therefore takes that project down. Its volumes stay. Write the file with `write-file` first.
+
+## What it does not protect against
+
+- **Root**, and a person who approves a write that changes the project. The helper shows that a project follows the rules above, not that its images are harmless: a service that holds a secret can send it anywhere it can connect to.
+- **An edit by hand during a call.** Root's own edits are noticed by the file's inode, change time and hash, not prevented. Stop the project first.
+- **A container that root starts** while the helper works.
+- **Docker's own state.** Whoever can read `/var/lib/docker` or talk to the Docker socket sees every value.
+
+## Reasons
+
+Besides the reasons above, a wrong shape under a service key is `bad_<key>` (`bad_ports`, `bad_environment`), and most refused keys have a code of their own (`privileged`, `namespace_shared`, `volume_external`). The lists are `reason` in `src/compose/mod.rs`, `docker.rs`, `hostfs.rs` and `policy.rs`, and `BAD` in `src/compose/policy/shape.rs`. A reason never holds anything of the project or the host.
+
+## Tests
+
+`cargo test --bin ferrowarden-compose` (Linux) runs the unit tests: the rules on a rendered project against a fake host, the file checks in temporary trees, the registration, the list, the ticket and the generations.
+
+`bash scripts/compose-helper-test.sh` runs the whole helper as root with the real Docker Compose and a real Docker daemon, in a throwaway container with a daemon of its own (`docker/compose-helper-test.Dockerfile`, `src/compose/run/e2e.rs`). It brings a project with a secret up and down, replays a ticket, tries the ways out that the rules close, changes the protected list under a running project, and puts a foreign container in its way. The container is privileged, since a daemon inside a container needs that. CI runs it in the unit test job.

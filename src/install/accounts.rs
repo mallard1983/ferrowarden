@@ -20,7 +20,7 @@ use std::path::Path;
 use super::fsx::{numbered, Fs, WalkError};
 
 /// The most bytes of one of the files read.
-pub(super) const MAX_FILE: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_FILE: usize = 4 * 1024 * 1024;
 
 #[derive(Debug)]
 struct RunUser {
@@ -44,7 +44,7 @@ struct SubRange {
 }
 
 #[derive(Debug)]
-pub(super) struct Accounts {
+pub(crate) struct Accounts {
     run_users: Vec<RunUser>,
     groups: Vec<Group>,
     subgid: Vec<SubRange>,
@@ -132,10 +132,46 @@ fn parse_status(bytes: &[u8]) -> Option<Status> {
     })
 }
 
+/// The ids one run user can act as: its own, its groups', and those of its
+/// `/etc/subuid` and `/etc/subgid` ranges (`(start, count)`).
+// For `ferrowarden-compose`, which shares this file with the installer.
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub(crate) struct RunIds {
+    pub name: String,
+    pub uid: u32,
+    pub gids: Vec<u32>,
+    pub subuid: Vec<(u64, u64)>,
+    pub subgid: Vec<(u64, u64)>,
+}
+
+// For `ferrowarden-compose`, which shares this file with the installer.
+#[allow(dead_code)]
+impl RunIds {
+    /// Whether the user, or a container it runs, acts as `uid`.
+    pub(crate) fn owns(&self, uid: u32) -> bool {
+        self.uid == uid || within(&self.subuid, uid)
+    }
+
+    /// Whether the user, or a container it runs, has the group `gid`.
+    pub(crate) fn in_group(&self, gid: u32) -> bool {
+        self.gids.contains(&gid) || within(&self.subgid, gid)
+    }
+}
+
+// For `ferrowarden-compose`, which shares this file with the installer.
+#[allow(dead_code)]
+fn within(ranges: &[(u64, u64)], id: u32) -> bool {
+    let id = u64::from(id);
+    ranges
+        .iter()
+        .any(|(start, n)| id >= *start && id - start < *n)
+}
+
 impl Accounts {
     /// Parses the five files' text. A line that does not parse is an error:
     /// a run user must not hide behind one.
-    pub(super) fn parse(
+    pub(crate) fn parse(
         passwd: &str,
         group: &str,
         subgid: &str,
@@ -185,7 +221,7 @@ impl Accounts {
     /// name decides the number; then **every** row with that number is
     /// looked at, whatever its name, because a second row for the same gid
     /// gives it members as much as the first.
-    pub(super) fn group_gid(&self, name: &str) -> Result<u32, ()> {
+    pub(crate) fn group_gid(&self, name: &str) -> Result<u32, ()> {
         let gid = self.groups.iter().find(|g| g.name == name).ok_or(())?.gid;
         if gid == 0 {
             return Err(());
@@ -204,6 +240,36 @@ impl Accounts {
         Ok(gid)
     }
 
+    /// Every run user with all the ids it can act as, by the account files.
+    // For `ferrowarden-compose`, which shares this file with the installer.
+    #[allow(dead_code)]
+    pub(crate) fn run_ids(&self) -> Vec<RunIds> {
+        let ranges = |list: &[SubRange], user: &RunUser| {
+            let uid = user.uid.to_string();
+            list.iter()
+                .filter(|r| r.id == user.name || r.id == uid)
+                .map(|r| (r.start, r.count))
+                .collect()
+        };
+        self.run_users
+            .iter()
+            .map(|u| RunIds {
+                name: u.name.clone(),
+                uid: u.uid,
+                gids: std::iter::once(u.gid)
+                    .chain(
+                        self.groups
+                            .iter()
+                            .filter(|g| g.members.contains(&u.name))
+                            .map(|g| g.gid),
+                    )
+                    .collect(),
+                subuid: ranges(&self.subuid, u),
+                subgid: ranges(&self.subgid, u),
+            })
+            .collect()
+    }
+
     /// Whether `uid` is a run user's, or in a run user's `/etc/subuid` range.
     fn is_run_uid(&self, uid: u32) -> bool {
         self.run_users
@@ -217,7 +283,7 @@ impl Accounts {
     /// cannot be read, listed or parsed, or more than `max_entries` processes
     /// (or as many tasks in all), is `Err`: the group cannot be said to be
     /// free.
-    pub(super) fn process_holds(
+    pub(crate) fn process_holds(
         &self,
         fs: &Fs,
         proc_root: &Path,

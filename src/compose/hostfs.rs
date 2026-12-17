@@ -1,0 +1,559 @@
+//! What the host says about the files of a project: whether an input may be
+//! trusted, and what a bind mount would give a container.
+//!
+//! Every path is walked from `/` one component at a time without following a
+//! link, and every directory on the way must belong to root or the project's
+//! write user and be writable by nobody else. So nobody else can put another
+//! file, directory or link in the place of what was checked, between the check
+//! and the moment Docker opens the path by name.
+//!
+//! What a run user can do is judged generously, so that a doubt refuses: the
+//! owner of a file can do anything to it (it can change the mode), an id of a
+//! user's `/etc/subuid` range is that user, and an ACL that gives write to
+//! anyone gives it to a run user.
+
+use std::ffi::{CString, OsStr};
+use std::io::Read;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use sha2::{Digest, Sha384};
+use zeroize::Zeroizing;
+
+use super::conf::Registration;
+use super::list::ProtectedList;
+use super::mountinfo::{at_or_under, Mounts};
+use super::policy::{BindFacts, Host};
+use super::Refusal;
+use crate::install::accounts::RunIds;
+use crate::install::fsx::{acl_grants_write, cstring, errno, fstat, openat};
+use crate::install::hostconf::FORBIDDEN_ROOTS;
+
+/// The most bytes of one input file: what `write-file` can write.
+pub(crate) const MAX_INPUT: usize = 1024 * 1024;
+/// The most entries looked at in the trees of all bind sources together.
+const MAX_ENTRIES: usize = 200_000;
+/// The deepest a tree may go.
+const MAX_DEPTH: usize = 64;
+/// The most bytes read of one unit, cron or sudoers file.
+const MAX_SYSTEM_FILE: u64 = 1024 * 1024;
+/// The most unit, cron and sudoers files looked at.
+const MAX_SYSTEM_FILES: usize = 20_000;
+
+/// Where programs that root or another user runs by itself are named.
+pub(crate) const SYSTEM_TABLES: &[&str] = &[
+    "/etc/anacrontab",
+    "/etc/cron.d",
+    "/etc/cron.daily",
+    "/etc/cron.hourly",
+    "/etc/cron.monthly",
+    "/etc/cron.weekly",
+    "/etc/crontab",
+    "/etc/sudoers",
+    "/etc/sudoers.d",
+    "/etc/systemd",
+    "/lib/systemd/system",
+    "/run/systemd/system",
+    "/usr/lib/systemd/system",
+    "/usr/local/lib/systemd",
+    "/var/spool/cron",
+];
+
+pub(crate) mod reason {
+    /// An input is missing, not a plain file, or too large.
+    pub const INPUT_UNUSABLE: &str = "input_unusable";
+    /// An input, or a directory above it, can be changed by someone other
+    /// than root and the write user.
+    pub const INPUT_UNSAFE: &str = "input_unsafe";
+    pub const MOUNT_OUTSIDE_ROOTS: &str = "mount_outside_roots";
+    pub const MOUNT_PROTECTED: &str = "mount_protected";
+    pub const MOUNT_SYSTEM: &str = "mount_system";
+    pub const MOUNT_SOURCE_MISSING: &str = "mount_source_missing";
+    pub const MOUNT_SOURCE_UNSAFE: &str = "mount_source_unsafe";
+    pub const MOUNT_CHANGEABLE: &str = "mount_changeable_by_run_user";
+    pub const MOUNT_SPECIAL_FILE: &str = "mount_special_file";
+    pub const MOUNT_TREE_TOO_BIG: &str = "mount_tree_too_big";
+    pub const MOUNT_RUN_BY_SYSTEM: &str = "mount_run_by_system";
+    pub const PROTECTED_FILE_LINKED: &str = "protected_file_linked";
+    /// Something on the host could not be read or understood.
+    pub const HOST_UNREADABLE: &str = "host_unreadable";
+}
+
+fn refuse<T>(code: &'static str) -> Result<T, Refusal> {
+    Err(Refusal(code))
+}
+
+/// An input as it was when it was read.
+pub(crate) struct Captured {
+    pub content: Zeroizing<Vec<u8>>,
+    pub sha384: [u8; 48],
+    dev: u64,
+    ino: u64,
+    ctime: (i64, i64),
+}
+
+impl Captured {
+    /// Whether this is still the very same file with the same content.
+    pub(crate) fn same(&self, later: &Captured) -> bool {
+        self.dev == later.dev
+            && self.ino == later.ino
+            && self.ctime == later.ctime
+            && self.sha384 == later.sha384
+    }
+}
+
+/// Everything the checks of one project need to know of the host.
+pub(crate) struct HostFs<'a> {
+    /// Where `/` is: a temporary tree in tests.
+    pub fs_root: &'a Path,
+    /// Root, outside the tests.
+    pub trusted_uid: u32,
+    pub reg: &'a Registration,
+    /// The write user's uid, when the project has one.
+    pub write_uid: Option<u32>,
+    /// Every run user of the host.
+    pub users: &'a [RunIds],
+    /// The operator's protected paths, of every target the host knows.
+    pub lists: &'a [ProtectedList],
+    /// Every path the installer has written.
+    pub written: &'a [String],
+    /// The helper's and the installer's own directories.
+    pub own_dirs: &'a [&'a str],
+    pub mounts: &'a Mounts,
+    /// When the checks must have ended.
+    pub deadline: Instant,
+    /// Entries looked at so far.
+    pub entries: std::cell::Cell<usize>,
+    /// A recheck of containers that run already: only what a mount shows is
+    /// looked at. Who can change the files in it was settled when it was
+    /// started, and the containers have written there since.
+    pub running: bool,
+}
+
+/// The extended ACL of an open file, if it has one.
+fn acl(fd: RawFd) -> Result<Option<Vec<u8>>, Refusal> {
+    let path = CString::new(format!("/proc/self/fd/{fd}")).or(refuse(reason::HOST_UNREADABLE))?;
+    let mut buf = vec![0u8; 65536];
+    // SAFETY: both strings are NUL-terminated; `buf` is valid for its length.
+    let n = unsafe {
+        libc::getxattr(
+            path.as_ptr(),
+            c"system.posix_acl_access".as_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+        )
+    };
+    if n < 0 {
+        return match errno() {
+            libc::ENODATA | libc::ENOTSUP => Ok(None),
+            _ => refuse(reason::HOST_UNREADABLE),
+        };
+    }
+    buf.truncate(n as usize);
+    Ok(Some(buf))
+}
+
+fn kind(st: &libc::stat) -> libc::mode_t {
+    st.st_mode & libc::S_IFMT
+}
+
+/// Whether `user` may use the permission `bit` (4, 2 or 1) of a file.
+fn allows(user: &RunIds, st: &libc::stat, bit: libc::mode_t) -> bool {
+    user.owns(st.st_uid)
+        || (st.st_mode & (bit << 3) != 0 && user.in_group(st.st_gid))
+        || st.st_mode & bit != 0
+}
+
+/// What the walk to a path found on the way.
+struct Walked {
+    fd: OwnedFd,
+    st: libc::stat,
+    /// Whether some run user can search every directory above it.
+    reachable: bool,
+}
+
+enum WalkFault {
+    Missing,
+    Unsafe,
+    Failed,
+}
+
+impl HostFs<'_> {
+    fn trusted_owner(&self, uid: u32) -> bool {
+        uid == self.trusted_uid || self.write_uid == Some(uid)
+    }
+
+    /// Whether only root and the write user can change the file or directory.
+    fn closed(&self, fd: RawFd, st: &libc::stat) -> Result<bool, WalkFault> {
+        if !self.trusted_owner(st.st_uid) || st.st_mode & 0o022 != 0 {
+            return Ok(false);
+        }
+        match acl(fd) {
+            Ok(None) => Ok(true),
+            Ok(Some(a)) => Ok(!acl_grants_write(&a, self.trusted_uid)),
+            Err(_) => Err(WalkFault::Failed),
+        }
+    }
+
+    /// Opens `path` (`O_PATH`) without following a link, checking every
+    /// directory above it.
+    fn walk(&self, path: &str) -> Result<Walked, WalkFault> {
+        let names: Vec<&OsStr> = Path::new(path)
+            .strip_prefix("/")
+            .map_err(|_| WalkFault::Unsafe)?
+            .iter()
+            .collect();
+        if names.is_empty() {
+            return Err(WalkFault::Unsafe);
+        }
+        let root = cstring(self.fs_root.as_os_str()).map_err(|_| WalkFault::Failed)?;
+        // SAFETY: `root` is NUL-terminated and outlives the call.
+        let raw = unsafe {
+            libc::open(
+                root.as_ptr(),
+                libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if raw < 0 {
+            return Err(WalkFault::Failed);
+        }
+        // SAFETY: the call succeeded, so `raw` is a new descriptor.
+        let mut cur = unsafe { OwnedFd::from_raw_fd(raw) };
+        let mut able: Vec<&RunIds> = self.users.iter().collect();
+        for name in names {
+            let st = fstat(cur.as_raw_fd()).map_err(|_| WalkFault::Failed)?;
+            if kind(&st) != libc::S_IFDIR {
+                return Err(WalkFault::Unsafe);
+            }
+            if !self.closed(cur.as_raw_fd(), &st)? {
+                return Err(WalkFault::Unsafe);
+            }
+            // An ACL may let someone search it: then everyone can.
+            let has_acl = acl(cur.as_raw_fd())
+                .map_err(|_| WalkFault::Failed)?
+                .is_some();
+            able.retain(|u| has_acl || allows(u, &st, 1));
+            cur = openat(
+                cur.as_raw_fd(),
+                name,
+                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0,
+            )
+            .map_err(|e| match e {
+                libc::ENOENT | libc::ENOTDIR => WalkFault::Missing,
+                _ => WalkFault::Failed,
+            })?;
+        }
+        let st = fstat(cur.as_raw_fd()).map_err(|_| WalkFault::Failed)?;
+        Ok(Walked {
+            fd: cur,
+            st,
+            reachable: !able.is_empty(),
+        })
+    }
+
+    /// Reads a registered input whole. Only root and the write user may be
+    /// able to change it, and it may have one name only: a second name could
+    /// lie in a directory that was never checked.
+    pub(crate) fn read_input(&self, path: &str) -> Result<Captured, Refusal> {
+        let w = self.walk(path).map_err(|f| {
+            Refusal(match f {
+                WalkFault::Missing => reason::INPUT_UNUSABLE,
+                WalkFault::Unsafe => reason::INPUT_UNSAFE,
+                WalkFault::Failed => reason::HOST_UNREADABLE,
+            })
+        })?;
+        if kind(&w.st) != libc::S_IFREG {
+            return refuse(reason::INPUT_UNUSABLE);
+        }
+        let closed = self
+            .closed(w.fd.as_raw_fd(), &w.st)
+            .or(refuse(reason::HOST_UNREADABLE))?;
+        if !closed || w.st.st_nlink != 1 {
+            return refuse(reason::INPUT_UNSAFE);
+        }
+        let file = reopen(&w.fd, libc::O_RDONLY | libc::O_NONBLOCK)?;
+        let mut content = Zeroizing::new(Vec::with_capacity(MAX_INPUT + 1));
+        (&file)
+            .take(MAX_INPUT as u64 + 1)
+            .read_to_end(&mut content)
+            .or(refuse(reason::HOST_UNREADABLE))?;
+        if content.len() > MAX_INPUT {
+            return refuse(reason::INPUT_UNUSABLE);
+        }
+        // After the read: a change while it was read shows in the time.
+        let st = fstat(file.as_raw_fd()).or(refuse(reason::HOST_UNREADABLE))?;
+        let sha384 = Sha384::digest(&content[..]).into();
+        Ok(Captured {
+            content,
+            sha384,
+            dev: st.st_dev,
+            ino: st.st_ino,
+            ctime: (st.st_ctime, st.st_ctime_nsec),
+        })
+    }
+
+    /// Whether the operator's lists cover `path`.
+    pub(crate) fn listed(&self, path: &str) -> bool {
+        self.lists.iter().any(|l| l.covers(path))
+    }
+
+    /// Whether `path` is a protected file: one the operator lists or one the
+    /// installer wrote.
+    pub(crate) fn protected(&self, path: &str) -> bool {
+        self.listed(path) || self.written.iter().any(|w| w == path)
+    }
+
+    /// Refuses when a file the installer wrote has a second name: a check by
+    /// name and place could then miss it. (The installer makes files with one
+    /// link, and only root can add one.)
+    pub(crate) fn written_have_one_name(&self) -> Result<(), Refusal> {
+        for path in self.written {
+            let full = self.fs_root.join(path.trim_start_matches('/'));
+            match std::fs::symlink_metadata(&full) {
+                Ok(md) => {
+                    use std::os::unix::fs::MetadataExt;
+                    if md.is_file() && md.nlink() != 1 {
+                        return refuse(reason::PROTECTED_FILE_LINKED);
+                    }
+                }
+                Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => {}
+                Err(_) => return refuse(reason::HOST_UNREADABLE),
+            }
+        }
+        Ok(())
+    }
+
+    fn tick(&self) -> Result<(), Refusal> {
+        let n = self.entries.get() + 1;
+        self.entries.set(n);
+        if n > MAX_ENTRIES || Instant::now() >= self.deadline {
+            return refuse(reason::MOUNT_TREE_TOO_BIG);
+        }
+        Ok(())
+    }
+
+    /// Whether a run user other than the write user can change this one file
+    /// or directory.
+    fn changeable(&self, fd: RawFd, st: &libc::stat) -> Result<bool, Refusal> {
+        let others = self
+            .users
+            .iter()
+            .filter(|u| self.write_uid.is_none_or(|w| u.uid != w));
+        for user in others {
+            if allows(user, st, 2) {
+                return Ok(true);
+            }
+        }
+        // A mode that lets everybody write lets in whoever comes later too.
+        if st.st_mode & 0o002 != 0 {
+            return Ok(true);
+        }
+        Ok(acl(fd)?.is_some_and(|a| acl_grants_write(&a, self.trusted_uid)))
+    }
+
+    /// Checks everything under the directory `dir`.
+    fn check_tree(&self, dir: &OwnedFd, depth: usize) -> Result<(), Refusal> {
+        if depth > MAX_DEPTH {
+            return refuse(reason::MOUNT_TREE_TOO_BIG);
+        }
+        let list = reopen(dir, libc::O_RDONLY | libc::O_DIRECTORY)?;
+        let path = format!("/proc/self/fd/{}", list.as_raw_fd());
+        for entry in std::fs::read_dir(path).or(refuse(reason::HOST_UNREADABLE))? {
+            self.tick()?;
+            let name = entry.or(refuse(reason::HOST_UNREADABLE))?.file_name();
+            let fd = match openat(
+                dir.as_raw_fd(),
+                &name,
+                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0,
+            ) {
+                Ok(fd) => fd,
+                // Removed since it was listed.
+                Err(libc::ENOENT) => continue,
+                Err(_) => return refuse(reason::HOST_UNREADABLE),
+            };
+            let st = fstat(fd.as_raw_fd()).or(refuse(reason::HOST_UNREADABLE))?;
+            match kind(&st) {
+                // Its mode means nothing, and who could replace it is judged
+                // by the directory it is in.
+                libc::S_IFLNK => {}
+                libc::S_IFREG | libc::S_IFDIR => {
+                    if self.changeable(fd.as_raw_fd(), &st)? {
+                        return refuse(reason::MOUNT_CHANGEABLE);
+                    }
+                    if kind(&st) == libc::S_IFDIR {
+                        self.check_tree(&fd, depth + 1)?;
+                    }
+                }
+                _ => return refuse(reason::MOUNT_SPECIAL_FILE),
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a unit, a cron entry or a sudoers entry names something at or
+    /// under `source`. It is a search for the text, so a comment counts too.
+    fn run_by_system(&self, source: &str) -> Result<bool, Refusal> {
+        let mut left = MAX_SYSTEM_FILES;
+        for table in SYSTEM_TABLES {
+            let full = self.fs_root.join(table.trim_start_matches('/'));
+            if self.names_in(&full, source.as_bytes(), 0, &mut left)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn names_in(
+        &self,
+        path: &Path,
+        source: &[u8],
+        depth: usize,
+        left: &mut usize,
+    ) -> Result<bool, Refusal> {
+        let failed = || Refusal(reason::HOST_UNREADABLE);
+        *left = left.checked_sub(1).ok_or_else(failed)?;
+        if Instant::now() >= self.deadline {
+            return Err(failed());
+        }
+        // Links are followed: an enabled unit is one.
+        let md = match std::fs::metadata(path) {
+            Ok(md) => md,
+            Err(e)
+                if matches!(
+                    e.raw_os_error(),
+                    Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP)
+                ) =>
+            {
+                return Ok(false)
+            }
+            Err(_) => return Err(failed()),
+        };
+        if md.is_dir() {
+            if depth > 4 {
+                return Err(failed());
+            }
+            for entry in std::fs::read_dir(path).map_err(|_| failed())? {
+                let entry = entry.map_err(|_| failed())?.path();
+                if self.names_in(&entry, source, depth + 1, left)? {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        // `/dev/null` masks a unit.
+        if !md.is_file() {
+            return Ok(false);
+        }
+        if md.len() > MAX_SYSTEM_FILE {
+            return Err(failed());
+        }
+        let data = std::fs::read(path).map_err(|_| failed())?;
+        Ok(mentions(&data, source))
+    }
+}
+
+/// Whether `data` has the path `source`, or one under it, in it.
+fn mentions(data: &[u8], source: &[u8]) -> bool {
+    data.windows(source.len())
+        .enumerate()
+        .filter(|(_, w)| *w == source)
+        .any(|(i, _)| {
+            // `/srv/app2` is not under `/srv/app`.
+            data.get(i + source.len())
+                .is_none_or(|c| !(c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.')))
+        })
+}
+
+/// Opens the file an `O_PATH` descriptor holds, for reading.
+fn reopen(fd: &OwnedFd, flags: i32) -> Result<std::fs::File, Refusal> {
+    let path = format!("/proc/self/fd/{}", fd.as_raw_fd());
+    openat(
+        libc::AT_FDCWD,
+        OsStr::from_bytes(path.as_bytes()),
+        flags | libc::O_CLOEXEC,
+        0,
+    )
+    .map(std::fs::File::from)
+    .or(refuse(reason::HOST_UNREADABLE))
+}
+
+impl Host for HostFs<'_> {
+    fn bind(&self, source: &str, read_only: bool) -> Result<BindFacts, Refusal> {
+        if !crate::ticket::valid_path(source) || source.chars().any(char::is_control) {
+            return refuse(reason::MOUNT_SOURCE_UNSAFE);
+        }
+        if !self.reg.roots().iter().any(|r| at_or_under(source, r)) {
+            return refuse(reason::MOUNT_OUTSIDE_ROOTS);
+        }
+        // By name and by place: what would the container see?
+        if self.written.iter().any(|w| self.mounts.shows(source, w))
+            || self.lists.iter().any(|l| {
+                l.covers(source)
+                    || l.reaches_under(source)
+                    || l.patterns()
+                        .iter()
+                        .any(|p| self.mounts.pattern_aliased(source, p))
+            })
+        {
+            return refuse(reason::MOUNT_PROTECTED);
+        }
+        if FORBIDDEN_ROOTS
+            .iter()
+            .chain(self.own_dirs)
+            .any(|d| self.mounts.shows(source, d))
+        {
+            return refuse(reason::MOUNT_SYSTEM);
+        }
+        let covers_input = self.reg.inputs().any(|(_, p)| self.mounts.shows(source, p));
+        if self.running {
+            return Ok(BindFacts {
+                covers_input,
+                readable_by_run_user: false,
+            });
+        }
+        let w = self.walk(source).map_err(|f| {
+            Refusal(match f {
+                WalkFault::Missing => reason::MOUNT_SOURCE_MISSING,
+                WalkFault::Unsafe => reason::MOUNT_SOURCE_UNSAFE,
+                WalkFault::Failed => reason::HOST_UNREADABLE,
+            })
+        })?;
+        let is_dir = match kind(&w.st) {
+            libc::S_IFDIR => true,
+            libc::S_IFREG => false,
+            libc::S_IFLNK => return refuse(reason::MOUNT_SOURCE_UNSAFE),
+            _ => return refuse(reason::MOUNT_SPECIAL_FILE),
+        };
+        if self.changeable(w.fd.as_raw_fd(), &w.st)? {
+            return refuse(reason::MOUNT_CHANGEABLE);
+        }
+        let is_data = self.reg.data.iter().any(|d| at_or_under(source, d));
+        if is_dir && !is_data {
+            self.check_tree(&w.fd, 0)?;
+        }
+        if !read_only && self.run_by_system(source)? {
+            return refuse(reason::MOUNT_RUN_BY_SYSTEM);
+        }
+        let has_acl = acl(w.fd.as_raw_fd())?.is_some();
+        let readable = w.reachable
+            && (has_acl
+                || self
+                    .users
+                    .iter()
+                    .any(|u| allows(u, &w.st, 4) || (is_dir && allows(u, &w.st, 1))));
+        Ok(BindFacts {
+            covers_input,
+            readable_by_run_user: readable,
+        })
+    }
+}
+
+/// The time the checks of one call may take.
+pub(crate) const CHECK_TIME: Duration = Duration::from_secs(30);
+
+#[cfg(test)]
+mod tests;

@@ -17,22 +17,24 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use super::fsx::{errno, hex, openat, unlinkat};
 
 /// How long past its expiry an entry is kept, in seconds.
-pub(super) const KEEP_AFTER_EXPIRY: u64 = 3600;
+pub(crate) const KEEP_AFTER_EXPIRY: u64 = 3600;
 /// The most entries looked at in one pruning.
 /// The longest an entry can be: the 20 digits of a `u64` and the newline.
 const MAX_ENTRY_LEN: usize = 21;
 const PRUNE_MAX_ENTRIES: usize = 200_000;
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum SpendError {
+pub(crate) enum SpendError {
     /// This id was spent before.
     Spent,
     /// The entry could not be made or synced.
     Failed,
 }
 
-/// The names in a directory (not `.` or `..`).
-fn list(dir: &OwnedFd) -> io::Result<Vec<OsString>> {
+/// The names in a directory (not `.` or `..`), at most [`PRUNE_MAX_ENTRIES`]
+/// of them. A caller with a limit of its own, below that, refuses when the
+/// count passes it, so it never judges a directory it saw only part of.
+pub(crate) fn list(dir: &OwnedFd) -> io::Result<Vec<OsString>> {
     // SAFETY: `dup` takes a descriptor and returns a new one or -1.
     let copy = unsafe { libc::dup(dir.as_raw_fd()) };
     if copy < 0 {
@@ -97,7 +99,7 @@ fn parse_entry(bytes: &[u8]) -> Option<u64> {
 /// does not read as one (its whole content decimal digits and one newline: a
 /// partial write has no newline), is left alone. Failures are ignored: an
 /// entry that stays is only clutter.
-pub(super) fn prune(dir: &OwnedFd, now: u64) {
+pub(crate) fn prune(dir: &OwnedFd, now: u64) {
     let Ok(names) = list(dir) else { return };
     for name in names.iter().filter(|n| is_entry_name(n)) {
         let Ok(fd) = openat(
@@ -131,7 +133,7 @@ pub(super) fn prune(dir: &OwnedFd, now: u64) {
 
 /// Spends the ticket `id`, which is good until `expires`. The directory
 /// descriptor must be one that can be synced (not `O_PATH`).
-pub(super) fn spend(dir: &OwnedFd, id: &[u8; 16], expires: u64) -> Result<(), SpendError> {
+pub(crate) fn spend(dir: &OwnedFd, id: &[u8; 16], expires: u64) -> Result<(), SpendError> {
     let name = OsString::from(hex(id));
     let fd = match openat(
         dir.as_raw_fd(),

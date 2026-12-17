@@ -1,0 +1,1122 @@
+//! One call of `ferrowarden-compose`, from its arguments to its answer.
+//!
+//! The order, each failure being its reason:
+//!
+//! 1. the arguments, that it runs as root, and that the host's own files and
+//!    directories are root's (`usage`, `not_root`, `host_not_prepared`);
+//! 2. the ticket and the list on stdin, for everything but `status`
+//!    (`bad_input`, the ticket's own reasons, `list_mismatch`,
+//!    `ticket_mismatch`, `wrong_target`);
+//! 3. the locks: the helper's own, so one call runs at a time, then the
+//!    host's protected-file lock, shared, so no protected file is being
+//!    written (`lock_busy`);
+//! 4. the clock floor, and the ticket is spent (`ticket_expired`,
+//!    `ticket_spent`);
+//! 5. the ticket's list becomes the target's list;
+//! 6. every generation of every project is checked against the lists as they
+//!    are now, and the containers of one that no longer passes are removed;
+//! 7. the action.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+use sha2::{Digest, Sha384};
+use zeroize::Zeroizing;
+
+use super::conf::{self, InputKind, Registration};
+use super::docker::{self, Container, Docker, GENERATION_LABEL};
+use super::generation::{self, Generation, Record};
+use super::hostfs::{self, Captured, HostFs};
+use super::list::{self, ProtectedList};
+use super::mountinfo::{self, Mounts};
+use super::policy::{self, Verdict};
+use super::{reason, Refusal};
+use crate::compose_ticket::{self, Action, ComposeTicket};
+use crate::install::accounts::{self, Accounts, RunIds};
+use crate::install::{clockfloor, fsx, lock, read_exact, spent, written};
+
+/// The longest one call lives, in seconds. An `up` may have images to pull.
+pub(crate) const CALL_MAX_SECS: u64 = 1800;
+/// All of stdin must arrive within this.
+const INPUT_TIME: Duration = Duration::from_secs(30);
+/// Both locks must be taken within this.
+const LOCK_TIME: Duration = Duration::from_secs(30);
+/// The shortest value that is searched for: the scrubber's.
+const MIN_SECRET: usize = 4;
+/// The most bytes of a registration.
+const MAX_REGISTRATION: usize = 64 * 1024;
+
+/// The fixed places of the host. The binary uses [`Config::fixed`] and
+/// nothing can change it; tests build their own.
+#[derive(Clone)]
+pub(crate) struct Config {
+    pub trusted_uid: u32,
+    pub public_key: PathBuf,
+    pub conf_dir: PathBuf,
+    pub state_dir: PathBuf,
+    pub written_dir: PathBuf,
+    pub lock_dir: PathBuf,
+    pub protected_lock: PathBuf,
+    pub passwd: PathBuf,
+    pub group: PathBuf,
+    pub subuid: PathBuf,
+    pub subgid: PathBuf,
+    pub mountinfo: PathBuf,
+    pub plugins: Vec<PathBuf>,
+    pub socket: PathBuf,
+    pub docker_config: PathBuf,
+}
+
+impl Config {
+    pub(crate) fn fixed() -> Self {
+        Self {
+            trusted_uid: 0,
+            public_key: "/etc/ferrowarden-exec/install.pub".into(),
+            conf_dir: "/etc/ferrowarden-exec/compose".into(),
+            state_dir: STATE_DIR.into(),
+            written_dir: "/var/lib/ferrowarden-install/written".into(),
+            lock_dir: "/run/ferrowarden-exec".into(),
+            protected_lock: "/run/ferrowarden-exec/protected.lock".into(),
+            passwd: "/etc/passwd".into(),
+            group: "/etc/group".into(),
+            subuid: "/etc/subuid".into(),
+            subgid: "/etc/subgid".into(),
+            mountinfo: "/proc/self/mountinfo".into(),
+            plugins: docker::PLUGINS.iter().map(PathBuf::from).collect(),
+            socket: "/run/docker.sock".into(),
+            docker_config: "/etc/ferrowarden-exec/compose-docker".into(),
+        }
+    }
+}
+
+const STATE_DIR: &str = "/var/lib/ferrowarden-compose";
+/// Directories no container may see, besides the system's.
+const OWN_DIRS: &[&str] = &[
+    STATE_DIR,
+    "/var/lib/ferrowarden-install",
+    "/etc/ferrowarden-exec",
+];
+
+/// What the program was asked to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Call {
+    Status(String),
+    Change(String, Action),
+    Recheck,
+}
+
+impl Call {
+    /// `--recheck`, or a project and what to do with it.
+    pub(crate) fn parse(args: &[String]) -> Result<Self, Refusal> {
+        let usage = Refusal(reason::USAGE);
+        match args {
+            [flag] if flag == "--recheck" => Ok(Self::Recheck),
+            [project, what] if compose_ticket::valid_project(project) => match what.as_str() {
+                "status" => Ok(Self::Status(project.clone())),
+                word => match Action::parse(word) {
+                    Some(Action::Recheck) | None => Err(usage),
+                    Some(action) => Ok(Self::Change(project.clone(), action)),
+                },
+            },
+            _ => Err(usage),
+        }
+    }
+}
+
+/// One line of an answer: what became of a service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Line {
+    Service {
+        service: String,
+        state: String,
+        health: String,
+        exit_code: Option<i64>,
+    },
+    /// A container was removed because its mounts no longer pass.
+    Removed { project: String, service: String },
+}
+
+/// A word of an answer: what is not plain is not repeated.
+fn word(text: &str) -> &str {
+    let plain = !text.is_empty()
+        && text.len() <= 128
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if plain {
+        text
+    } else {
+        "?"
+    }
+}
+
+impl std::fmt::Display for Line {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Service {
+                service,
+                state,
+                health,
+                exit_code,
+            } => {
+                write!(
+                    f,
+                    "service {} {} {} ",
+                    word(service),
+                    word(state),
+                    word(health)
+                )?;
+                match exit_code {
+                    Some(n) => write!(f, "{n}"),
+                    None => f.write_str("-"),
+                }
+            }
+            Self::Removed { project, service } => {
+                write!(f, "removed {} {}", word(project), word(service))
+            }
+        }
+    }
+}
+
+fn refuse<T>(code: &'static str) -> Result<T, Refusal> {
+    Err(Refusal(code))
+}
+
+fn not_prepared<T, E>(_: E) -> Result<T, Refusal> {
+    refuse(reason::HOST_NOT_PREPARED)
+}
+
+/// The ticket and the list, as they arrive on stdin:
+/// `ticket_len u32 || ticket || list_len u32 || list`.
+struct Input {
+    ticket: Vec<u8>,
+    list: Vec<u8>,
+}
+
+fn read_input(fd: RawFd) -> Result<Input, Refusal> {
+    let deadline = Instant::now() + INPUT_TIME;
+    let part = |max: usize| -> Result<Vec<u8>, Refusal> {
+        let bad = Refusal(reason::BAD_INPUT);
+        let mut len = [0u8; 4];
+        read_exact(fd, &mut len, deadline).map_err(|()| bad)?;
+        let len = u32::from_be_bytes(len) as usize;
+        if len == 0 || len > max {
+            return Err(bad);
+        }
+        let mut out = vec![0u8; len];
+        read_exact(fd, &mut out, deadline).map_err(|()| bad)?;
+        Ok(out)
+    };
+    Ok(Input {
+        ticket: part(compose_ticket::MAX_TICKET)?,
+        list: part(compose_ticket::MAX_LIST as usize)?,
+    })
+}
+
+/// The host as this call found it.
+struct Host {
+    users: Vec<RunIds>,
+    mounts: Mounts,
+    lists: Vec<ProtectedList>,
+    written: Vec<written::Written>,
+    written_paths: Vec<String>,
+}
+
+struct Helper<'a> {
+    cfg: &'a Config,
+    fs: fsx::Fs,
+    state: OwnedFd,
+    docker: Docker,
+}
+
+fn now_unix() -> Result<u64, Refusal> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .or_else(not_prepared)
+}
+
+/// What came of a call. A refused one may have removed containers before it
+/// was refused, and whoever made it must hear of that.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Outcome {
+    pub lines: Vec<Line>,
+    pub refused: Option<Refusal>,
+}
+
+/// One call. `input` is the descriptor of stdin.
+pub(crate) fn run(cfg: &Config, args: &[String], input: RawFd) -> Outcome {
+    let mut removed = Vec::new();
+    match call(cfg, args, input, &mut removed) {
+        Ok(services) => {
+            removed.extend(services);
+            Outcome {
+                lines: removed,
+                refused: None,
+            }
+        }
+        Err(refusal) => Outcome {
+            lines: removed,
+            refused: Some(refusal),
+        },
+    }
+}
+
+/// The call itself: the services' lines. What a recheck removes is put in
+/// `removed` as it goes.
+fn call(
+    cfg: &Config,
+    args: &[String],
+    input: RawFd,
+    removed: &mut Vec<Line>,
+) -> Result<Vec<Line>, Refusal> {
+    let call = Call::parse(args)?;
+    // SAFETY: no arguments, cannot fail.
+    if unsafe { libc::geteuid() } != cfg.trusted_uid {
+        return refuse(reason::NOT_ROOT);
+    }
+    let helper = Helper::new(cfg)?;
+    if let Call::Status(project) = &call {
+        helper.registration(project)?;
+        return helper.status(project);
+    }
+
+    let key = helper
+        .fs
+        .read_file(&cfg.public_key, crate::ticket::PUBLIC_KEY_LEN + 1)
+        .or_else(not_prepared)?;
+    let input = read_input(input)?;
+    let ticket =
+        ComposeTicket::verify(&input.ticket, &key, now_unix()?).map_err(|e| Refusal(e.reason()))?;
+    if input.list.len() as u64 != ticket.list_size
+        || Sha384::digest(&input.list).as_slice() != ticket.list_sha384
+    {
+        return refuse(reason::LIST_MISMATCH);
+    }
+    let sent = ProtectedList::parse(&input.list).map_err(|_| Refusal(reason::BAD_INPUT))?;
+    let asked = match &call {
+        Call::Change(project, action) => (Some(project.as_str()), *action),
+        _ => (None, Action::Recheck),
+    };
+    if (ticket.project.as_deref(), ticket.action) != asked {
+        return refuse(reason::TICKET_MISMATCH);
+    }
+    let registration = match &call {
+        Call::Change(project, _) => Some(helper.registration(project)?),
+        _ => None,
+    };
+    // A recheck is for any target this host serves.
+    let serves = match &registration {
+        Some((reg, _)) => reg.serves(&ticket.target),
+        None => helper
+            .registrations()?
+            .iter()
+            .any(|(reg, _)| reg.serves(&ticket.target)),
+    };
+    if !serves {
+        return refuse(reason::WRONG_TARGET);
+    }
+
+    // The helper's own lock first, and only then the shared one: a call that
+    // waits for its turn does not keep `write-file` out meanwhile.
+    let until = Instant::now() + LOCK_TIME;
+    let own = cfg.state_dir.join("lock");
+    let _own = helper.lock(&cfg.state_dir, &own, true, until)?;
+    let shared = helper.lock(&cfg.lock_dir, &cfg.protected_lock, false, until)?;
+
+    let sync = fsx::Fs::reopen_dir(&helper.state).or_else(not_prepared)?;
+    let now = clockfloor::advance(&helper.state, &sync, cfg.trusted_uid, now_unix()?)
+        .or_else(not_prepared)?;
+    if now >= ticket.expires {
+        return refuse(reason::TICKET_EXPIRED);
+    }
+    let spent_dir = helper.state_subdir("spent")?;
+    spent::prune(&spent_dir, now);
+    match spent::spend(&spent_dir, &ticket.ticket_id, ticket.expires) {
+        Ok(()) => {}
+        Err(spent::SpendError::Spent) => return refuse(reason::TICKET_SPENT),
+        Err(spent::SpendError::Failed) => return refuse(reason::STATE_FAILED),
+    }
+    helper.start_log()?;
+
+    let lists = helper.state_subdir("lists")?;
+    list::adopt(&lists, &ticket.target, ticket.list_rev, &sent)
+        .map_err(|_| Refusal(reason::LIST_NOT_ADOPTED))?;
+    let host = helper.host(&lists)?;
+
+    helper.recheck(&host, removed)?;
+    if let (Some((reg, text)), Call::Change(_, action)) = (&registration, &call) {
+        helper.docker.check_version()?;
+        return helper.change(&host, reg, text, *action, shared);
+    }
+    Ok(Vec::new())
+}
+
+impl<'a> Helper<'a> {
+    fn new(cfg: &'a Config) -> Result<Self, Refusal> {
+        let fs = fsx::Fs::new(PathBuf::from("/"), cfg.trusted_uid);
+        fs.open_dir(&cfg.conf_dir).or_else(not_prepared)?;
+        let state = fs.open_dir(&cfg.state_dir).or_else(not_prepared)?;
+        let compose = cfg
+            .plugins
+            .iter()
+            .find(|p| p.exists())
+            .ok_or(Refusal(docker::reason::COMPOSE_UNUSABLE))?;
+        // The plugin runs as root, so it must be root's, as every directory
+        // above it.
+        let safe = compose
+            .parent()
+            .zip(compose.file_name())
+            .and_then(|(dir, name)| {
+                let dir = fs.open_dir(dir).ok()?;
+                let fd = fsx::openat(
+                    dir.as_raw_fd(),
+                    name,
+                    libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    0,
+                )
+                .ok()?;
+                let st = fsx::fstat(fd.as_raw_fd()).ok()?;
+                Some(
+                    st.st_mode & libc::S_IFMT == libc::S_IFREG
+                        && st.st_uid == cfg.trusted_uid
+                        && st.st_mode & 0o022 == 0,
+                )
+            });
+        if safe != Some(true) {
+            return refuse(docker::reason::COMPOSE_UNUSABLE);
+        }
+        // The registry logins are optional; a directory that is there must be
+        // root's, since its settings can name programs to run.
+        let config_dir = match fs.open_dir(&cfg.docker_config) {
+            Ok(_) => cfg.docker_config.clone(),
+            Err(fsx::WalkError::Missing) => PathBuf::from("/nonexistent"),
+            Err(_) => return refuse(reason::HOST_NOT_PREPARED),
+        };
+        Ok(Self {
+            docker: Docker {
+                compose: compose.clone(),
+                socket: cfg.socket.clone(),
+                trusted_uid: cfg.trusted_uid,
+                config_dir,
+                log: cfg.state_dir.join("compose.log"),
+            },
+            cfg,
+            fs,
+            state,
+        })
+    }
+
+    fn lock(
+        &self,
+        dir: &Path,
+        file: &Path,
+        exclusive: bool,
+        until: Instant,
+    ) -> Result<OwnedFd, Refusal> {
+        let left = until.saturating_duration_since(Instant::now());
+        lock::take(&self.fs, dir, file, self.cfg.trusted_uid, exclusive, left)
+            .map_err(|r| Refusal(r.0))
+    }
+
+    /// A directory of the state directory, made when it is missing.
+    fn state_subdir(&self, name: &str) -> Result<OwnedFd, Refusal> {
+        use std::os::unix::fs::DirBuilderExt;
+        let path = self.cfg.state_dir.join(name);
+        match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return not_prepared(e),
+        }
+        let fd = self.fs.open_dir(&path).or_else(not_prepared)?;
+        fsx::Fs::reopen_dir(&fd).or_else(not_prepared)
+    }
+
+    /// An empty log that only root can read: it may hold values.
+    fn start_log(&self) -> Result<(), Refusal> {
+        // data-inventory: compose-helper-log
+        match std::fs::remove_file(&self.docker.log) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return not_prepared(e),
+        }
+        generation::write_new(&self.docker.log, b"", 0o600)
+    }
+
+    fn base(&self) -> PathBuf {
+        self.cfg.state_dir.join("generations")
+    }
+
+    fn registration(&self, project: &str) -> Result<(Registration, String), Refusal> {
+        let path = self.cfg.conf_dir.join(format!("{project}.conf"));
+        let bytes = match self.fs.read_file(&path, MAX_REGISTRATION) {
+            Ok(b) => b,
+            Err(fsx::WalkError::Missing) => return refuse(reason::NOT_REGISTERED),
+            Err(_) => return refuse(reason::HOST_NOT_PREPARED),
+        };
+        let text = String::from_utf8(bytes).or(refuse(reason::REGISTRATION_INVALID))?;
+        let reg =
+            conf::Registration::parse(project, &text).or(refuse(reason::REGISTRATION_INVALID))?;
+        Ok((reg, text))
+    }
+
+    fn registrations(&self) -> Result<Vec<(Registration, String)>, Refusal> {
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(&self.cfg.conf_dir).or_else(not_prepared)? {
+            let name = entry.or_else(not_prepared)?.file_name();
+            let Some(project) = name.to_str().and_then(|n| n.strip_suffix(".conf")) else {
+                continue;
+            };
+            out.push(self.registration(project)?);
+        }
+        Ok(out)
+    }
+
+    fn host(&self, lists: &OwnedFd) -> Result<Host, Refusal> {
+        let text = |p: &Path| -> Result<String, Refusal> {
+            let bytes = self
+                .fs
+                .read_plain(p, accounts::MAX_FILE)
+                .or_else(not_prepared)?;
+            String::from_utf8(bytes.unwrap_or_default()).or_else(not_prepared)
+        };
+        let passwd = text(&self.cfg.passwd)?;
+        if passwd.is_empty() {
+            return refuse(reason::HOST_NOT_PREPARED);
+        }
+        let users = Accounts::parse(
+            &passwd,
+            &text(&self.cfg.group)?,
+            &text(&self.cfg.subgid)?,
+            &text(&self.cfg.subuid)?,
+            crate::install::RUN_SHELL,
+        )
+        .or_else(not_prepared)?
+        .run_ids();
+        let mounts = self
+            .fs
+            .read_plain(&self.cfg.mountinfo, mountinfo::MAX_BYTES)
+            .or_else(not_prepared)?
+            .ok_or(Refusal(reason::HOST_NOT_PREPARED))?;
+        let written = match self.fs.open_private_dir(&self.cfg.written_dir, false) {
+            Ok(dir) => written::all(&dir).or_else(not_prepared)?,
+            // Nothing was written yet.
+            Err(fsx::DirError::Missing) => Vec::new(),
+            Err(_) => return refuse(reason::HOST_NOT_PREPARED),
+        };
+        Ok(Host {
+            users,
+            mounts: Mounts::parse(&mounts).or_else(not_prepared)?,
+            lists: list::load_all(lists)
+                .or_else(not_prepared)?
+                .into_iter()
+                .map(|s| s.list)
+                .collect(),
+            written_paths: written.iter().map(|w| w.path.clone()).collect(),
+            written,
+        })
+    }
+
+    fn host_fs<'h>(
+        &self,
+        host: &'h Host,
+        reg: &'h Registration,
+        running: bool,
+    ) -> Result<HostFs<'h>, Refusal> {
+        let write_uid = match &reg.write_user {
+            None => None,
+            // It must be an account of the host that only runs the wrapper.
+            Some(name) => Some(
+                host.users
+                    .iter()
+                    .find(|u| &u.name == name)
+                    .ok_or(Refusal(reason::REGISTRATION_INVALID))?
+                    .uid,
+            ),
+        };
+        Ok(HostFs {
+            fs_root: Path::new("/"),
+            trusted_uid: self.cfg.trusted_uid,
+            reg,
+            write_uid,
+            users: &host.users,
+            lists: &host.lists,
+            written: &host.written_paths,
+            own_dirs: OWN_DIRS,
+            mounts: &host.mounts,
+            deadline: Instant::now() + hostfs::CHECK_TIME,
+            entries: std::cell::Cell::new(0),
+            running,
+        })
+    }
+
+    /// Checks every generation that has containers, and removes the
+    /// containers of each one that no longer passes.
+    fn recheck(&self, host: &Host, removed: &mut Vec<Line>) -> Result<(), Refusal> {
+        let base = self.base();
+        let projects = generation::projects(&base)?;
+        if projects.is_empty() {
+            return Ok(());
+        }
+        let containers = self.docker.containers()?;
+        for project in projects {
+            for g in generation::list(&base, &project)? {
+                let mut mine: Vec<&Container> = containers
+                    .iter()
+                    .filter(|c| c.generation() == Some(g.id.as_str()))
+                    .collect();
+                mine.sort_by_key(|c| c.service());
+                if mine.is_empty() || self.passes(host, &g)? {
+                    continue;
+                }
+                for c in mine {
+                    self.docker.remove(c)?;
+                    removed.push(Line::Removed {
+                        project: project.clone(),
+                        service: c.service().unwrap_or("?").to_owned(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a generation's mounts and files still pass. `Err` is a check
+    /// that could not be made: nothing is removed on a guess, and the call
+    /// ends without doing anything else.
+    fn passes(&self, host: &Host, g: &Generation) -> Result<bool, Refusal> {
+        let record = g.record()?;
+        let then = conf::Registration::parse(&record.project, &record.registration)
+            .or(refuse(reason::STATE_FAILED))?;
+        let reg = match self.registration(&record.project) {
+            Ok((reg, _)) => reg,
+            Err(Refusal(reason::NOT_REGISTERED)) => then.clone(),
+            Err(e) => return Err(e),
+        };
+        let fs = self.host_fs(host, &reg, true)?;
+        // A file the generation was made from and that is protected now: only
+        // one that `write-file` wrote through one of the project's targets
+        // may be, as for an `up`.
+        for (_, path) in then.inputs() {
+            let by_us = host
+                .written
+                .iter()
+                .any(|w| w.path == path && reg.serves(&w.target));
+            if fs.protected(path) && !by_us {
+                return Ok(false);
+            }
+        }
+        match policy::recheck(&record.verdict, &fs) {
+            Ok(()) => Ok(true),
+            Err(Refusal(hostfs::reason::HOST_UNREADABLE | hostfs::reason::MOUNT_TREE_TOO_BIG)) => {
+                refuse(reason::RECHECK_INCOMPLETE)
+            }
+            Err(_) => Ok(false),
+        }
+    }
+
+    fn change(
+        &self,
+        host: &Host,
+        reg: &Registration,
+        text: &str,
+        action: Action,
+        shared: OwnedFd,
+    ) -> Result<Vec<Line>, Refusal> {
+        let project = reg.project.as_str();
+        let base = self.base();
+        match action {
+            Action::Up => {
+                let (g, verdict) = self.prepare(host, reg, text)?;
+                self.no_stranger(project, &verdict)?;
+                let started = self.docker.compose(
+                    project,
+                    &g.rendered(),
+                    &["up", "--detach", "--remove-orphans", "--no-build"],
+                );
+                // Whatever came of it, a generation without a container goes.
+                self.sweep(project)?;
+                started?;
+            }
+            Action::Pull => {
+                let (g, _) = self.prepare(host, reg, text)?;
+                // What is pulled is pinned by digest in a file of root's own,
+                // and a pull reads no protected file: `write-file` need not
+                // wait for it.
+                drop(shared);
+                let pulled = self.docker.compose(project, &g.rendered(), &["pull"]);
+                g.remove()?;
+                pulled?;
+            }
+            Action::Down | Action::Start | Action::Stop | Action::Restart => {
+                let g = generation::list(&base, project)?
+                    .pop()
+                    .ok_or(Refusal(reason::NOT_UP))?;
+                self.no_stranger(project, &g.record()?.verdict)?;
+                let args: &[&str] = match action {
+                    Action::Down => &["down", "--remove-orphans"],
+                    Action::Start => &["start"],
+                    Action::Stop => &["stop"],
+                    _ => &["restart"],
+                };
+                let done = self.docker.compose(project, &g.rendered(), args);
+                self.sweep(project)?;
+                done?;
+            }
+            Action::Recheck => return refuse(reason::INTERNAL),
+        }
+        self.status(project)
+    }
+
+    /// Removes the generations of a project that no container is from.
+    fn sweep(&self, project: &str) -> Result<(), Refusal> {
+        let containers = self.docker.containers()?;
+        let used: BTreeSet<&str> = containers
+            .iter()
+            .filter_map(Container::generation)
+            .collect();
+        generation::sweep(&self.base(), project, &|id| used.contains(id))
+    }
+
+    /// Refuses when a container that is not from a generation of this project
+    /// carries the project's name or mounts one of its volumes: Compose would
+    /// take the first for its own, and the second could read what a service
+    /// that holds a secret wrote.
+    fn no_stranger(&self, project: &str, verdict: &Verdict) -> Result<(), Refusal> {
+        let ids: BTreeSet<String> = generation::list(&self.base(), project)?
+            .into_iter()
+            .map(|g| g.id)
+            .collect();
+        for c in self.docker.containers()? {
+            let ours =
+                c.project() == Some(project) && c.generation().is_some_and(|g| ids.contains(g));
+            if ours {
+                continue;
+            }
+            if c.project() == Some(project) {
+                return refuse(reason::FOREIGN_CONTAINER);
+            }
+            if c.volumes()
+                .any(|v| verdict.volumes.iter().any(|own| own == v))
+            {
+                return refuse(reason::VOLUME_IN_USE);
+            }
+        }
+        Ok(())
+    }
+
+    /// Renders the project, checks it, and stores it as a new generation.
+    fn prepare(
+        &self,
+        host: &Host,
+        reg: &Registration,
+        text: &str,
+    ) -> Result<(Generation, Verdict), Refusal> {
+        let fs = self.host_fs(host, reg, false)?;
+        fs.written_have_one_name()?;
+
+        // 1. The inputs as they are now.
+        let capture = || -> Result<BTreeMap<&str, (InputKind, Captured)>, Refusal> {
+            reg.inputs()
+                .map(|(kind, path)| Ok((path, (kind, fs.read_input(path)?))))
+                .collect()
+        };
+        let before = capture()?;
+
+        // 2. A protected input must be one Ferrowarden wrote, as it wrote it,
+        // through one of this project's targets: then it knows the values and
+        // scrubs them.
+        let mut all_hold = false;
+        let mut files: BTreeMap<String, bool> = BTreeMap::new();
+        let mut protected_env: BTreeSet<&str> = BTreeSet::new();
+        for (path, (kind, captured)) in &before {
+            let protected = fs.protected(path);
+            if protected {
+                let known = host.written.iter().any(|w| {
+                    w.path == *path && reg.serves(&w.target) && w.sha384 == captured.sha384
+                });
+                if !known {
+                    return refuse(reason::INPUT_NOT_WRITTEN_HERE);
+                }
+            }
+            match kind {
+                InputKind::File => {
+                    files.insert((*path).to_owned(), protected);
+                }
+                InputKind::Env if protected => {
+                    protected_env.insert(path);
+                }
+                InputKind::Env => {}
+                // It may have a secret anywhere in it.
+                InputKind::Compose | InputKind::Include => all_hold |= protected,
+            }
+        }
+
+        // 3. The render, and once more with the env files left as names.
+        let readable: Vec<&Path> = before
+            .iter()
+            .filter(|(_, (kind, _))| *kind != InputKind::File)
+            .map(|(path, _)| Path::new(*path))
+            .collect();
+        let directory = Path::new(&reg.directory);
+        // Compose reads the `.env` of the project directory when it is
+        // registered. One that is there and is not registered is a mistake
+        // the operator should hear of, not a file to leave out in silence.
+        let dotenv = directory.join(".env");
+        let has_dotenv = before.contains_key(dotenv.to_str().unwrap_or_default());
+        if !has_dotenv && dotenv.symlink_metadata().is_ok() {
+            return refuse(reason::DOTENV_NOT_REGISTERED);
+        }
+        let render = |resolve: bool| {
+            self.docker.render(
+                &reg.project,
+                directory,
+                Path::new(&reg.compose),
+                has_dotenv.then_some(dotenv.as_path()),
+                &readable,
+                resolve,
+            )
+        };
+        let json = render(true)?;
+        let mut rendered: Value =
+            serde_json::from_slice(&json).or(refuse(docker::reason::RENDER_FAILED))?;
+        let named = render(false)?;
+        let named: Value =
+            serde_json::from_slice(&named).or(refuse(docker::reason::RENDER_FAILED))?;
+
+        let g = Generation::create(&self.base(), &reg.project)?;
+        let made = self.fill(
+            host,
+            reg,
+            text,
+            &fs,
+            &g,
+            Found {
+                before: &before,
+                dotenv: before
+                    .get(dotenv.to_str().unwrap_or_default())
+                    .map(|(_, c)| c),
+                protected_env,
+                files,
+                all_hold,
+                rendered: &mut rendered,
+                named: &named,
+            },
+        );
+        let made = made.and_then(|verdict| {
+            // The inputs are still what was rendered. The lock keeps
+            // `write-file` out; this sees everyone else.
+            let after = capture()?;
+            let same = before
+                .iter()
+                .all(|(path, (_, c))| after.get(path).is_some_and(|(_, a)| c.same(a)));
+            if same {
+                Ok(verdict)
+            } else {
+                refuse(reason::INPUTS_CHANGED)
+            }
+        });
+        match made {
+            Ok(verdict) => Ok((g, verdict)),
+            Err(e) => {
+                // What was refused leaves nothing behind.
+                let _ = g.remove();
+                Err(e)
+            }
+        }
+    }
+
+    /// Checks the rendered project and writes it as the generation `g`.
+    fn fill(
+        &self,
+        host: &Host,
+        reg: &Registration,
+        text: &str,
+        fs: &HostFs<'_>,
+        g: &Generation,
+        found: Found<'_>,
+    ) -> Result<Verdict, Refusal> {
+        // 4. The values of the protected env files, as Compose reads them.
+        let mut secrets: Vec<Zeroizing<String>> = Vec::new();
+        let mut all_hold = found.all_hold;
+        for path in &found.protected_env {
+            let content = &found.before[path].1.content;
+            for value in self.env_values(g, content, found.dotenv)? {
+                if value.is_empty() {
+                    continue;
+                }
+                // Too short to look for, or one that Compose takes apart when
+                // it splits a `command` written as one string into words: it
+                // may be anywhere.
+                all_hold |= value.len() < MIN_SECRET
+                    || value
+                        .contains(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '\\'));
+                if value.len() >= MIN_SECRET {
+                    secrets.push(value);
+                }
+            }
+        }
+        let env_file_holders = env_file_users(found.named, &found.protected_env)?;
+
+        // 5. The checks.
+        let verdict = policy::check(
+            found.rendered,
+            &policy::Inputs {
+                project: &reg.project,
+                secrets: &secrets,
+                all_hold,
+                env_file_holders: &env_file_holders,
+                files: &found.files,
+            },
+            fs,
+        )?;
+        self.no_source_in_a_writable_mount(host, &reg.project, &verdict)?;
+
+        // 6. What is run: the checked file with the handed files replaced by
+        // copies, so nothing that changes later reaches a container.
+        let mut copies = 0;
+        for section in ["secrets", "configs"] {
+            let Some(Value::Object(entries)) = found.rendered.get_mut(section) else {
+                continue;
+            };
+            for entry in entries.values_mut() {
+                let Some(file) = entry.get_mut("file") else {
+                    continue;
+                };
+                let (_, captured) = file
+                    .as_str()
+                    .and_then(|f| found.before.get(f))
+                    .ok_or(Refusal(reason::INTERNAL))?;
+                let copy = g.file(copies);
+                copies += 1;
+                // Readable by whatever user the container runs as. The
+                // directory it is in is closed to every user of the host.
+                generation::write_new(&copy, &captured.content, 0o444)?;
+                let copy = copy.to_str().ok_or(Refusal(reason::INTERNAL))?;
+                *file = Value::String(copy.to_owned());
+            }
+        }
+        let Some(Value::Object(services)) = found.rendered.get_mut("services") else {
+            return refuse(reason::INTERNAL);
+        };
+        for service in services.values_mut() {
+            harden(service, &g.id)?;
+        }
+        let run = Zeroizing::new(serde_json::to_vec(found.rendered).or(refuse(reason::INTERNAL))?);
+        g.save(
+            &run,
+            &Record {
+                project: reg.project.clone(),
+                registration: text.to_owned(),
+                verdict: verdict.clone(),
+            },
+        )?;
+        Ok(verdict)
+    }
+
+    /// The values of one env file, read by Compose itself: a project of one
+    /// service that is given the file, rendered in both formats an `env_file`
+    /// can be read in. `dotenv` is what the project's own `.env` says, since a
+    /// line may refer to it.
+    fn env_values(
+        &self,
+        g: &Generation,
+        content: &[u8],
+        dotenv: Option<&Captured>,
+    ) -> Result<Vec<Zeroizing<String>>, Refusal> {
+        let at = |name: &str| g.dir.join(name);
+        let (env, project_env, file) = (at("read.env"), at("project.env"), at("read.json"));
+        generation::write_new(&env, content, 0o600)?;
+        generation::write_new(&project_env, dotenv.map_or(b"", |c| &c.content), 0o600)?;
+        let mut out = Vec::new();
+        for raw in [false, true] {
+            let mut entry = serde_json::json!({ "path": env });
+            if raw {
+                entry["format"] = "raw".into();
+            }
+            let project = serde_json::json!({
+                "services": { "read": { "image": "read", "env_file": [entry] } }
+            });
+            let project = serde_json::to_vec(&project).or(refuse(reason::INTERNAL))?;
+            generation::write_new(&file, &project, 0o600)?;
+            let json = self.docker.render(
+                "read",
+                &g.dir,
+                &file,
+                Some(&project_env),
+                &[&env, &project_env, &file],
+                true,
+            )?;
+            // data-inventory: compose-helper-generation
+            std::fs::remove_file(&file).or(refuse(reason::STATE_FAILED))?;
+            let json: Value =
+                serde_json::from_slice(&json).or(refuse(docker::reason::RENDER_FAILED))?;
+            match &json["services"]["read"]["environment"] {
+                Value::Null => {}
+                Value::Object(vars) => {
+                    for value in vars.values() {
+                        match value {
+                            Value::Null => {}
+                            // Compose writes `$` as `$$`.
+                            Value::String(v) => out.push(Zeroizing::new(v.replace("$$", "$"))),
+                            _ => return refuse(docker::reason::RENDER_FAILED),
+                        }
+                    }
+                }
+                _ => return refuse(docker::reason::RENDER_FAILED),
+            }
+        }
+        for path in [env, project_env] {
+            // data-inventory: compose-helper-generation
+            std::fs::remove_file(path).or(refuse(reason::STATE_FAILED))?;
+        }
+        Ok(out)
+    }
+
+    /// Refuses a bind source inside a directory that some container can write
+    /// to. A root process there could put a link in its place, and Docker
+    /// would follow it at the next start, to any file of the host.
+    fn no_source_in_a_writable_mount(
+        &self,
+        host: &Host,
+        project: &str,
+        verdict: &Verdict,
+    ) -> Result<(), Refusal> {
+        let mut others: Vec<Verdict> = Vec::new();
+        let base = self.base();
+        for other in generation::projects(&base)? {
+            if other != project {
+                for g in generation::list(&base, &other)? {
+                    others.push(g.record()?.verdict);
+                }
+            }
+        }
+        let all: Vec<&policy::Bind> = others
+            .iter()
+            .chain([verdict])
+            .flat_map(|v| v.binds.iter())
+            .collect();
+        for writable in all.iter().filter(|b| !b.read_only) {
+            for bind in &all {
+                let same_or_above = mountinfo::at_or_under(&writable.source, &bind.source);
+                if !same_or_above && host.mounts.shows(&writable.source, &bind.source) {
+                    return refuse(reason::MOUNT_IN_WRITABLE_MOUNT);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// What the project's containers are doing.
+    fn status(&self, project: &str) -> Result<Vec<Line>, Refusal> {
+        let mut lines = Vec::new();
+        for c in self.docker.containers()? {
+            if c.project() != Some(project) || c.generation().is_none() {
+                continue;
+            }
+            let Some(health) = self.docker.health(&c)? else {
+                continue;
+            };
+            lines.push(Line::Service {
+                service: c.service().unwrap_or("?").to_owned(),
+                state: c.state.clone(),
+                health: health.health,
+                exit_code: health.exit_code,
+            });
+        }
+        lines.sort_by_key(ToString::to_string);
+        Ok(lines)
+    }
+}
+
+/// What the render and the inputs gave.
+struct Found<'a> {
+    before: &'a BTreeMap<&'a str, (InputKind, Captured)>,
+    dotenv: Option<&'a Captured>,
+    protected_env: BTreeSet<&'a str>,
+    files: BTreeMap<String, bool>,
+    all_hold: bool,
+    rendered: &'a mut Value,
+    named: &'a Value,
+}
+
+/// The services whose `env_file` is one of `protected`, from the render that
+/// left the names in.
+fn env_file_users(named: &Value, protected: &BTreeSet<&str>) -> Result<BTreeSet<String>, Refusal> {
+    let bad = Refusal(docker::reason::RENDER_FAILED);
+    let services = named
+        .get("services")
+        .and_then(Value::as_object)
+        .ok_or(bad)?;
+    let mut out = BTreeSet::new();
+    for (name, service) in services {
+        match service.get("env_file") {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(files)) => {
+                for file in files {
+                    let path = file
+                        .get("path")
+                        .or(Some(file))
+                        .and_then(Value::as_str)
+                        .ok_or(bad)?;
+                    if protected.contains(path) {
+                        out.insert(name.clone());
+                    }
+                }
+            }
+            Some(_) => return Err(bad),
+        }
+    }
+    Ok(out)
+}
+
+/// Labels a service with its generation, and takes from it the right to make
+/// device files: a disk's device made in a bind mount, with a mode that lets
+/// everyone read it, would hand the whole disk to a run user of the host.
+fn harden(service: &mut Value, generation: &str) -> Result<(), Refusal> {
+    let service = service.as_object_mut().ok_or(Refusal(reason::INTERNAL))?;
+    let labels = service.entry("labels").or_insert(Value::Null);
+    if labels.is_null() {
+        *labels = serde_json::json!({});
+    }
+    let labels = labels.as_object_mut().ok_or(Refusal(reason::INTERNAL))?;
+    // These say which containers are whose, so a project may not set them.
+    if labels
+        .keys()
+        .any(|k| k.starts_with("dev.ferrowarden.") || k.starts_with("com.docker.compose."))
+    {
+        return refuse(reason::LABEL_RESERVED);
+    }
+    labels.insert(GENERATION_LABEL.into(), generation.into());
+    let drop = service.entry("cap_drop").or_insert(Value::Null);
+    if drop.is_null() {
+        *drop = serde_json::json!([]);
+    }
+    drop.as_array_mut()
+        .ok_or(Refusal(reason::INTERNAL))?
+        .push("MKNOD".into());
+    Ok(())
+}
+
+/// The answer: `ok` or `refused <reason>`, a line for each container that a
+/// recheck removed, and after `ok` one for each service.
+pub(crate) fn answer(outcome: &Outcome) -> String {
+    let mut out = match &outcome.refused {
+        None => String::from("ok\n"),
+        Some(Refusal(code)) => format!("refused {code}\n"),
+    };
+    for line in &outcome.lines {
+        out.push_str(&line.to_string());
+        out.push('\n');
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+mod e2e;

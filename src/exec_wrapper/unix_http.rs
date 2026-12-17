@@ -157,6 +157,20 @@ pub(crate) fn http_get(
     deadline: Instant,
     cap: usize,
 ) -> Result<Response, Incomplete> {
+    http(path, expected_peer, "GET", target, deadline, cap)
+}
+
+/// [`http_get`] with another method, and no body. `method` and `target` go
+/// into the request as they are: the caller makes them of fixed text and
+/// checked ids.
+pub(crate) fn http(
+    path: &Path,
+    expected_peer: u32,
+    method: &str,
+    target: &str,
+    deadline: Instant,
+    cap: usize,
+) -> Result<Response, Incomplete> {
     let fd = connect_unix(path, remaining(deadline)?)?.ok_or(Incomplete)?;
     if peer_uid(&fd)? != expected_peer {
         return Err(Incomplete);
@@ -165,7 +179,7 @@ pub(crate) fn http_get(
     stream
         .set_write_timeout(Some(remaining(deadline)?))
         .map_err(|_| Incomplete)?;
-    let request = format!("GET {target} HTTP/1.0\r\nHost: docker\r\n\r\n");
+    let request = format!("{method} {target} HTTP/1.0\r\nHost: docker\r\n\r\n");
     stream
         .write_all(request.as_bytes())
         .map_err(|_| Incomplete)?;

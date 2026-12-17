@@ -29,7 +29,7 @@ use super::fsx::{cstring, fill_random, fstat, hex, openat, unlinkat};
 use super::{reason, Refusal};
 
 /// The file's name in the state directory.
-pub(super) const NAME: &str = "clock";
+pub(crate) const NAME: &str = "clock";
 
 fn not_ready() -> Refusal {
     Refusal(reason::HOST_NOT_PREPARED)
@@ -118,7 +118,7 @@ fn write(state: &OwnedFd, sync_dir: &OwnedFd, value: u64) -> Result<(), Refusal>
 /// The floor after this call: `max(stored, now)`, written and synced. `state`
 /// is the walked state directory, `sync_dir` the same directory opened to be
 /// synced, `owner` who must own the file. Call it under the protected lock.
-pub(super) fn advance(
+pub(crate) fn advance(
     state: &OwnedFd,
     sync_dir: &OwnedFd,
     owner: u32,

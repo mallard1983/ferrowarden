@@ -1230,12 +1230,13 @@ fn the_floor_is_made_and_kept_and_the_plain_clock_decides_before_the_lock() {
         std::fs::read(&clock).unwrap(),
         format!("{NOW}\n").into_bytes()
     );
-    // No temporary file is left in the state directory.
+    // No temporary file is left in the state directory: only `spent`, the
+    // record directory and the clock.
     let names: Vec<_> = std::fs::read_dir(h.root.join("var/lib/ferrowarden-install"))
         .unwrap()
         .map(|e| e.unwrap().file_name())
         .collect();
-    assert_eq!(names.len(), 2, "{names:?}");
+    assert_eq!(names.len(), 3, "{names:?}");
 }
 
 #[test]
@@ -1530,4 +1531,205 @@ fn a_bad_runtime_via_docker_line_is_not_prepared() {
         refused(h.call(&h.signed(&t), b"x")),
         reason::HOST_NOT_PREPARED
     );
+}
+
+// ---- the record of what was written (`written`) ----
+
+impl Host {
+    /// The record directory as a reader (the compose helper) opens it.
+    fn written(&self) -> OwnedFd {
+        fsx::Fs::new(self.root.clone(), euid())
+            .open_private_dir(&self.cfg.written_dir, false)
+            .unwrap()
+    }
+
+    fn written_path(&self) -> PathBuf {
+        self.root.join("var/lib/ferrowarden-install/written")
+    }
+
+    fn sha(content: &[u8]) -> [u8; 48] {
+        Sha384::digest(content).into()
+    }
+}
+
+#[test]
+fn an_install_leaves_a_record_made_with_the_directory() {
+    let h = host();
+    assert!(!h.written_path().exists());
+    let content = b"setting = 1\n";
+    let t = h.ticket("/srv/fw-write/app.conf", content);
+    h.call(&h.signed(&t), content).unwrap();
+    let mode = std::fs::metadata(h.written_path())
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o7777, 0o700);
+    let w = written::lookup(&h.written(), "/srv/fw-write/app.conf")
+        .unwrap()
+        .unwrap();
+    assert_eq!(w.path, "/srv/fw-write/app.conf");
+    assert_eq!(w.target, TARGET);
+    assert_eq!(w.sha384, Host::sha(content));
+    assert_eq!(written::all(&h.written()).unwrap(), vec![w]);
+    let file = h
+        .written_path()
+        .join(written::name_of("/srv/fw-write/app.conf"));
+    assert_eq!(
+        std::fs::metadata(file).unwrap().permissions().mode() & 0o7777,
+        0o600
+    );
+}
+
+#[test]
+fn an_existing_record_directory_is_used_as_it_is() {
+    let h = host();
+    mkdir(&h.written_path(), 0o700);
+    let t = h.ticket("/srv/fw-write/a", b"x");
+    h.call(&h.signed(&t), b"x").unwrap();
+    assert_eq!(written::all(&h.written()).unwrap().len(), 1);
+}
+
+#[test]
+fn installing_again_replaces_the_record() {
+    let h = host();
+    let t = h.ticket("/srv/fw-write/a", b"one");
+    h.call(&h.signed(&t), b"one").unwrap();
+    let t = h.ticket("/srv/fw-write/a", b"two, longer");
+    h.call(&h.signed(&t), b"two, longer").unwrap();
+    let all = written::all(&h.written()).unwrap();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].sha384, Host::sha(b"two, longer"));
+    assert_eq!(h.read("srv/fw-write/a"), b"two, longer");
+    // A second path has a record of its own.
+    let t = h.ticket("/srv/fw-write/b", b"other");
+    h.call(&h.signed(&t), b"other").unwrap();
+    assert_eq!(written::all(&h.written()).unwrap().len(), 2);
+}
+
+#[test]
+fn a_failing_destination_leaves_the_old_file_and_a_record_that_does_not_match_it() {
+    let h = host();
+    let old = b"old content";
+    std::fs::write(h.root.join("srv/fw-write/a"), old).unwrap();
+    // A second link makes the destination one the installer refuses to replace.
+    std::fs::hard_link(h.root.join("srv/fw-write/a"), h.root.join("srv/fw-write/b")).unwrap();
+    let new = b"new content";
+    let t = h.ticket("/srv/fw-write/a", new);
+    assert_eq!(
+        refused(h.call(&h.signed(&t), new)),
+        reason::DESTINATION_UNSAFE
+    );
+    assert_eq!(h.read("srv/fw-write/a"), old);
+    let w = written::lookup(&h.written(), "/srv/fw-write/a")
+        .unwrap()
+        .unwrap();
+    // The record is ahead of the file: it says what was about to be put there.
+    assert_eq!(w.sha384, Host::sha(new));
+    assert_ne!(w.sha384, Host::sha(&h.read("srv/fw-write/a")));
+}
+
+#[test]
+fn a_missing_parent_leaves_a_record_and_no_file() {
+    let h = host();
+    let t = h.ticket("/srv/fw-write/no/such/dir/f", b"x");
+    assert_eq!(refused(h.call(&h.signed(&t), b"x")), reason::NO_PARENT);
+    assert!(!h.root.join("srv/fw-write/no").exists());
+    let w = written::lookup(&h.written(), "/srv/fw-write/no/such/dir/f")
+        .unwrap()
+        .unwrap();
+    assert_eq!(w.sha384, Host::sha(b"x"));
+}
+
+#[test]
+fn refusals_before_the_write_leave_no_record() {
+    let h = host();
+    // Content that is not the ticket's, a path no `allow` covers, the wrong target.
+    let t = h.ticket("/srv/fw-write/a", b"x");
+    assert_eq!(
+        refused(h.call(&h.signed(&t), b"y")),
+        reason::CONTENT_MISMATCH
+    );
+    let t = h.ticket("/srv/elsewhere/a", b"x");
+    assert_eq!(
+        refused(h.call(&h.signed(&t), b"x")),
+        reason::PATH_NOT_ALLOWED
+    );
+    let mut t = h.ticket("/srv/fw-write/a", b"x");
+    t.target = "other".into();
+    assert_eq!(refused(h.call(&h.signed(&t), b"x")), reason::WRONG_TARGET);
+    assert!(!h.written_path().exists());
+}
+
+#[test]
+fn a_record_that_cannot_be_written_refuses_and_leaves_the_file() {
+    let h = host();
+    std::fs::write(h.root.join("srv/fw-write/a"), b"old").unwrap();
+    // A directory in the record's place: the rename onto it fails.
+    mkdir(&h.written_path(), 0o700);
+    std::fs::create_dir(h.written_path().join(written::name_of("/srv/fw-write/a"))).unwrap();
+    let t = h.ticket("/srv/fw-write/a", b"new");
+    assert_eq!(refused(h.call(&h.signed(&t), b"new")), reason::WRITE_FAILED);
+    assert_eq!(h.read("srv/fw-write/a"), b"old");
+    // No temporary file stays behind.
+    let names: Vec<_> = std::fs::read_dir(h.written_path()).unwrap().collect();
+    assert_eq!(names.len(), 1);
+}
+
+#[test]
+fn an_unsafe_record_directory_is_host_not_prepared_and_the_file_is_untouched() {
+    for mode in [0o755, 0o750, 0o770, 0o777, 0o701] {
+        let h = host();
+        std::fs::write(h.root.join("srv/fw-write/a"), b"old").unwrap();
+        mkdir(&h.written_path(), mode);
+        let t = h.ticket("/srv/fw-write/a", b"new");
+        assert_eq!(
+            refused(h.call(&h.signed(&t), b"new")),
+            reason::HOST_NOT_PREPARED,
+            "{mode:o}"
+        );
+        assert_eq!(h.read("srv/fw-write/a"), b"old");
+        assert_eq!(std::fs::read_dir(h.written_path()).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn a_record_directory_that_is_a_link_or_a_file_is_host_not_prepared() {
+    let h = host();
+    mkdir(&h.root.join("elsewhere"), 0o700);
+    std::os::unix::fs::symlink(h.root.join("elsewhere"), h.written_path()).unwrap();
+    let t = h.ticket("/srv/fw-write/a", b"x");
+    assert_eq!(
+        refused(h.call(&h.signed(&t), b"x")),
+        reason::HOST_NOT_PREPARED
+    );
+    assert!(!h.root.join("srv/fw-write/a").exists());
+    assert_eq!(
+        std::fs::read_dir(h.root.join("elsewhere")).unwrap().count(),
+        0
+    );
+
+    let h = host();
+    std::fs::write(h.written_path(), b"").unwrap();
+    let t = h.ticket("/srv/fw-write/a", b"x");
+    assert_eq!(
+        refused(h.call(&h.signed(&t), b"x")),
+        reason::HOST_NOT_PREPARED
+    );
+    assert!(!h.root.join("srv/fw-write/a").exists());
+}
+
+#[test]
+fn the_installed_file_still_has_the_record_of_its_own_content() {
+    // What the compose helper asks: the file as it is now has the record's hash.
+    let h = host();
+    let content = b"some file content";
+    let t = h.ticket("/srv/fw-write/a", content);
+    h.call(&h.signed(&t), content).unwrap();
+    let w = written::lookup(&h.written(), "/srv/fw-write/a")
+        .unwrap()
+        .unwrap();
+    assert_eq!(w.sha384, Host::sha(&h.read("srv/fw-write/a")));
+    // A change by anyone afterwards is no longer "written by Ferrowarden".
+    std::fs::write(h.root.join("srv/fw-write/a"), b"edited").unwrap();
+    assert_ne!(w.sha384, Host::sha(&h.read("srv/fw-write/a")));
 }
