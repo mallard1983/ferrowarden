@@ -339,6 +339,8 @@ async fn due(state: &Arc<AppState>, name: &str) -> Option<Due> {
     };
     let what = Checked::of(&target, &list);
     if !state.ssh_compose.due(name, &what, change, Utc::now()) {
+        // The host has this list: a target that lost its helper is done.
+        state.ssh_compose.done_with(&target, &what, change);
         return None;
     }
     if state.is_locked().await {
@@ -390,8 +392,10 @@ async fn recheck(state: &Arc<AppState>, name: &str, stop: watch::Receiver<bool>)
             let event = with_answer(event, &answer);
             match answer.refused {
                 None => {
-                    state.ssh_compose.confirmed(&target.name, what, change);
-                    state.ssh_compose.done_with(target, change);
+                    state
+                        .ssh_compose
+                        .confirmed(&target.name, what.clone(), change);
+                    state.ssh_compose.done_with(target, &what, change);
                     (event, true)
                 }
                 Some(why) => {

@@ -163,30 +163,34 @@ fn a_list_sent_without_an_answer_makes_the_last_success_stale() {
 }
 
 #[test]
-fn a_retired_target_is_wanted_until_a_recheck_after_its_change() {
+fn a_retired_target_is_wanted_until_its_host_holds_the_list_of_now() {
     let lists = HostLists::default();
     let mut spec = spec("t", "t.lab", &[]);
     spec.rules = vec![rule("ls /srv")];
     let t = Target::from_spec(&spec, Profile::Compatible, Source::Api, None).unwrap();
     assert!(!lists.wanted(&t));
     lists.retire("t");
-    let at = lists.change();
     lists.targets_changed();
     assert!(lists.wanted(&t));
-    // A recheck from before the change does not cover it.
-    lists.done_with(&t, at);
+    // No recheck went through yet.
+    lists.done_with(&t, &what(1), lists.change());
     assert!(lists.wanted(&t));
-    // Made after it, but another change came while it ran: still owed.
+    // One went through, but another change came while it ran: still owed.
     let during = lists.change();
+    lists.confirmed("t", what(1), during);
     lists.targets_changed();
-    lists.done_with(&t, during);
+    lists.done_with(&t, &what(1), during);
     assert!(lists.wanted(&t));
-    lists.done_with(&t, lists.change());
+    // The next look finds the list unchanged: the host holds it, done.
+    let now = lists.change();
+    assert!(!lists.due("t", &what(1), now, Utc::now()));
+    lists.done_with(&t, &what(1), now);
     assert!(!lists.wanted(&t));
-    // Retired again later: an old completion does not clear it.
+    // Retired again: a success for another list does not clear it.
+    lists.confirmed("t", what(1), now);
     lists.retire("t");
     lists.targets_changed();
-    lists.done_with(&t, at + 1);
+    lists.done_with(&t, &what(2), lists.change());
     assert!(lists.wanted(&t));
 }
 

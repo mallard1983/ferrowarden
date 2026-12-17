@@ -273,19 +273,20 @@ impl HostLists {
         lock(&self.retiring).insert(target.to_string(), self.change());
     }
 
-    /// The host confirmed the list of `target` that was current at `change`.
-    /// One that has no helper any more gets no more rechecks, if that covers
-    /// the change that took its last rule away (an older one does not).
-    pub fn done_with(&self, target: &Target, change: u64) {
-        if has_helper(target) {
+    /// A target that has no helper any more gets no more rechecks once its
+    /// host holds the list of now: the last recheck went through for `what`,
+    /// the list as it is at `change`, and no target has changed since.
+    pub fn done_with(&self, target: &Target, what: &Checked, change: u64) {
+        if has_helper(target) || change != self.change() {
             return;
         }
         let mut retiring = lock(&self.retiring);
-        // And only if no target changed since it was made: another target
-        // of the host may have changed its list meanwhile.
-        if change == self.change() && retiring.get(&target.name).is_some_and(|at| change > *at) {
-            retiring.remove(&target.name);
-            lock(&self.rechecks).remove(&target.name);
+        let mut rechecks = lock(&self.rechecks);
+        let held = rechecks
+            .get(&target.name)
+            .is_some_and(|r| r.failed.is_none() && r.what == *what);
+        if held && retiring.remove(&target.name).is_some() {
+            rechecks.remove(&target.name);
         }
     }
 
