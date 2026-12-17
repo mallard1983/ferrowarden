@@ -508,6 +508,11 @@ fn e2e_an_input_that_becomes_protected_takes_its_containers() {
 #[ignore = "needs the host of scripts/compose-helper-test.sh"]
 fn e2e_a_file_ferrowarden_writes_later_asks_for_a_new_up() {
     let lab = Lab::new();
+    // A new version of a file that was protected already removes nothing.
+    assert_eq!(lab.call(Action::Up), Ok(strings(&BOTH_RUN)));
+    lab.written("/srv/app/key", &random_hex());
+    assert_eq!(lab.call(Action::Restart), Ok(strings(&BOTH_RUN)));
+    assert_eq!(lab.call(Action::Down), Ok(vec![]));
     // `plain` has a file that is not protected, and a directory others read.
     assert_eq!(lab.call(Action::Up), Ok(strings(&BOTH_RUN)));
     // Written now, with the same content: `plain` was never checked as a
@@ -518,7 +523,11 @@ fn e2e_a_file_ferrowarden_writes_later_asks_for_a_new_up() {
         *lab.removed.borrow(),
         strings(&["removed app holder", "removed app plain"])
     );
-    // What is left of it, its network, still goes.
+    // What is left of it, its network, still goes, also when a crash left a
+    // newer generation, without that network, that never ran.
+    sh("cd /var/lib/ferrowarden-compose/generations/app; \
+        new=99999999999999999999-0000000000000000; cp -a * $new; \
+        echo '{\"name\":\"app\",\"services\":{}}' > $new/compose.json");
     assert_eq!(lab.call(Action::Down), Ok(vec![]));
     assert_eq!(sh("docker network ls -q --filter name=app_"), "");
 }
