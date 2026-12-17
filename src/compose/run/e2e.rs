@@ -618,6 +618,18 @@ fn e2e_a_project_cannot_write_to_another_ones_files() {
     assert!(up("bb").is_ok());
     sh(&format!("mv /tmp/app.conf {registration}"));
     assert_eq!(up("app"), refused);
+    // A stopped container can be started again; one that is gone cannot, and
+    // what is left of a project nobody registers any more goes too.
+    sh("docker ps -q | xargs docker stop -t 0");
+    assert_eq!(up("app"), refused);
+    sh("docker ps -aq | xargs docker rm");
+    sh(&format!("mv {conf} /tmp/bb.conf"));
+    assert!(up("app").is_ok());
+    assert_eq!(sh("ls /var/lib/ferrowarden-compose/generations/bb"), "");
+    // A registration that cannot be read could name any file.
+    put(conf, b"what\n", 0o644);
+    assert_eq!(up("app"), Err(reason::OTHER_REGISTRATION_INVALID));
+    sh(&format!("mv /tmp/bb.conf {conf}"));
     bb("/srv/app/data:/s");
     assert!(up("bb").is_ok());
     assert!(up("app").is_ok());

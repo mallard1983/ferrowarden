@@ -43,6 +43,8 @@ pub(crate) mod reason {
     pub const LIST_NOT_ADOPTED: &str = "list_not_adopted";
     pub const NOT_REGISTERED: &str = "not_registered";
     pub const REGISTRATION_INVALID: &str = "registration_invalid";
+    /// The registration of some other project: what it protects is unknown.
+    pub const OTHER_REGISTRATION_INVALID: &str = "other_registration_invalid";
     /// A protected input that Ferrowarden did not write, or that changed
     /// since it did.
     pub const INPUT_NOT_WRITTEN_HERE: &str = "input_not_written_here";

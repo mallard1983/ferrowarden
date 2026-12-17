@@ -572,7 +572,18 @@ impl<'a> Helper<'a> {
                     .filter(|c| c.generation() == Some(g.id.as_str()))
                     .collect();
                 mine.sort_by_key(|c| c.service());
-                if mine.is_empty() || self.passes(host, &g)? {
+                if mine.is_empty() {
+                    // No call can name a project that is not registered, so
+                    // nothing else would ever clean up after it.
+                    if matches!(
+                        self.registration(&project),
+                        Err(Refusal(reason::NOT_REGISTERED))
+                    ) {
+                        g.remove()?;
+                    }
+                    continue;
+                }
+                if self.passes(host, &g)? {
                     continue;
                 }
                 for c in mine {
@@ -1042,12 +1053,20 @@ impl<'a> Helper<'a> {
         reg: &Registration,
         verdict: &Verdict,
     ) -> Result<(), Refusal> {
+        // A stopped container counts: it can be started again.
+        let containers = self.docker.containers()?;
+        let used: BTreeSet<&str> = containers
+            .iter()
+            .filter_map(Container::generation)
+            .collect();
         let mut others: Vec<Verdict> = Vec::new();
         let base = self.base();
         for other in generation::projects(&base)? {
             if other != reg.project {
                 for g in generation::list(&base, &other)? {
-                    others.push(g.record()?.verdict);
+                    if used.contains(g.id.as_str()) {
+                        others.push(g.record()?.verdict);
+                    }
                 }
             }
         }
@@ -1063,8 +1082,14 @@ impl<'a> Helper<'a> {
             })
         };
         let ours_in_theirs = others.iter().any(|v| shows_input_of(&v.binds, reg));
-        let theirs_in_ours = self
-            .registrations()?
+        // One that cannot be read may name any file, so it is not passed over.
+        let registered = self.registrations().map_err(|r| match r {
+            Refusal(reason::REGISTRATION_INVALID | reason::NOT_REGISTERED) => {
+                Refusal(reason::OTHER_REGISTRATION_INVALID)
+            }
+            other => other,
+        })?;
+        let theirs_in_ours = registered
             .iter()
             .any(|(of, _)| shows_input_of(&verdict.binds, of));
         if ours_in_theirs || theirs_in_ours {

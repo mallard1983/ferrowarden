@@ -54,7 +54,7 @@ data /srv/app-data
 
 **Every file Compose reads must be listed.** Compose renders the project inside a Landlock domain in which only the listed files (and the system's programs and libraries) can be read. One that is not listed, through `include`, `extends`, `env_file` or `label_file`, ends the call with `render_failed`. A `.env` in the project directory that is not listed is `dotenv_not_registered`, because leaving it out in silence would change what the project means.
 
-The inputs (`compose`, `include`, `env`, `file`) must lie under `directory`, and not in a `data` directory. `directory`, a `root` or a `data` directory may not be `/`, nor be, lie under or hold any of the system directories the installer refuses. A comment is a line that starts with `#`; anything else not understood is `registration_invalid`.
+The inputs (`compose`, `include`, `env`, `file`) must lie under `directory`, and not in a `data` directory. `directory`, a `root` or a `data` directory may not be `/`, nor be, lie under or hold any of the system directories the installer refuses. A comment is a line that starts with `#`; anything else not understood is `registration_invalid`. An `up` or `pull` also needs every other registration on the host to be valid (`other_registration_invalid`), since the project may not be able to write to any file that one names.
 
 ## A call
 
@@ -144,7 +144,7 @@ A source must exist, lie under one of the registration's roots (`mount_outside_r
 - be, hold or lie in a protected path, under any name that the host's mounts give it (`mount_protected`), nor a system directory or one of the helper's own (`mount_system`);
 - be named by a systemd unit, a cron entry or a sudoers entry (`mount_run_by_system`). This is a search for the path in those files, so a comment counts;
 - lie inside a directory that another mount lets a container write to (`mount_in_writable_mount`): a process there could put a link in its place;
-- hold a registered input, of this project or another, unless it is read-only (`mount_covers_input`). `up` is refused with the same reason while another project's running container can write to one of this project's inputs;
+- hold a registered input, of this project or another, unless it is read-only (`mount_covers_input`). `up` is refused with the same reason while a container of another project, running or stopped, can write to one of this project's inputs;
 - hold anything that a run user other than the write user can change (`mount_changeable_by_run_user`), or a socket, pipe or device (`mount_special_file`). To see that, the helper looks at every file in it, up to 200,000 in all (`mount_tree_too_big`).
 
 The last check is skipped for what lies in a `data` directory, which services change as they run. **By a `data` line the operator states that no run user can change or plant files in there in a way that matters to the services.** Everything else on this list still applies to it.
@@ -156,7 +156,7 @@ Before every action, and as a call of its own with `--recheck`, the helper looks
 - a protected path is now in, above or under one of its bind sources, or
 - a file it was made from is now protected and Ferrowarden did not write it.
 
-So a change to the protected list reaches containers that already run. The generation stays until the next `up` or `down`. If the check cannot be finished, nothing is removed and the call is `recheck_incomplete`. A recheck does not look again at who can change the files in a mount: that was settled when the project came up.
+So a change to the protected list reaches containers that already run. The generation stays until the next `up` or `down` (or, when its project is no longer registered, until the next recheck). If the check cannot be finished, nothing is removed and the call is `recheck_incomplete`. A recheck does not look again at who can change the files in a mount: that was settled when the project came up.
 
 Listing a file that a running project uses, and that Ferrowarden did not write, therefore takes that project down. Its volumes stay. Write the file with `write-file` first.
 
