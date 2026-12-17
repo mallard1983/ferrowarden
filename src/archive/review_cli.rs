@@ -1,7 +1,11 @@
 //! `ferrowarden audit verify | show`: read the audit archive back, with the
 //! reader's credentials and the age identity, join the host's local journal
-//! segments when given, check the whole chain ([`review::verify`]) and print
+//! segments when given, check the whole chain ([`review::Verifier`]) and print
 //! the report or the records (#35 part c). See docs/audit-archive.md.
+//!
+//! The sources are listed first, then read one segment at a time in order:
+//! a long journal is checked in the memory of a segment, and a segment the
+//! server archives and deletes while this runs is read from the archive.
 //!
 //! It runs where the reviewer keeps the identity (a workstation), not on the
 //! Ferrowarden host: it reads no `ferrowarden.toml` and needs no vault.
@@ -14,7 +18,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use serde_json::{json, Value};
 
 use super::age::decrypt::{decrypt, Identity};
-use super::review::{self, Origin, Record, Report, Segment};
+use super::review::{self, Origin, Record, Report, Segment, Verifier};
 use super::s3;
 use crate::config::secrets::{load_secret, Both};
 
@@ -23,8 +27,8 @@ use crate::config::secrets::{load_secret, Both};
 pub const ENV_READER_ACCESS_KEY_ID: &str = "FERROWARDEN_AUDIT_READER_ACCESS_KEY_ID";
 pub const ENV_READER_SECRET_ACCESS_KEY: &str = "FERROWARDEN_AUDIT_READER_SECRET_ACCESS_KEY";
 
-/// The most bytes read for one archived object: a segment is closed once it
-/// passes 64 MiB, so it is never far past that.
+/// The most bytes read for one segment, archived or local: a segment is
+/// closed once it passes 64 MiB, so it is never far past that.
 const MAX_OBJECT: usize = 128 * 1024 * 1024;
 
 /// How long one request to the store may take.
@@ -224,10 +228,14 @@ fn archive_from(
             _ => return Err(Fail::Usage("--path-style is true or false".into())),
         };
     }
-    let ca_file = args
-        .ca_file
-        .clone()
-        .or_else(|| env_or(None, "FERROWARDEN_AUDIT__S3__CA_FILE", get).map(PathBuf::from));
+    // From the server's setting, read as the server reads it (trimmed,
+    // blank is unset); a path given as an argument is taken as it is.
+    let ca_file = args.ca_file.clone().or_else(|| {
+        get("FERROWARDEN_AUDIT__S3__CA_FILE")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    });
     // The same rules as the server's: https, a bucket name S3 accepts, a
     // safe prefix.
     cfg.validate_location()
@@ -289,52 +297,73 @@ fn archive_from(
     }))
 }
 
-/// The journal id of a local directory's segments: the one their open
-/// records name. Segments of two journals in one directory are refused:
-/// the directory is not one the server wrote.
-fn local_journal_id(segments: &[Segment]) -> Result<Option<String>, Fail> {
-    let mut found: Option<String> = None;
-    for s in segments {
-        let Some(first) = s.data.split(|&b| b == b'\n').next() else {
-            continue;
-        };
-        let Ok(record) = serde_json::from_slice::<Value>(first) else {
-            continue;
-        };
-        let Some(id) = record["note"]["journal_id"]
-            .as_str()
-            .filter(|id| !id.is_empty())
-        else {
-            continue;
-        };
-        match &found {
-            Some(f) if f != id => {
-                return Err(Fail::Read(
-                    "the journal directory holds segments of more than one journal".into(),
-                ))
-            }
-            _ => found = Some(id.to_string()),
-        }
-    }
-    Ok(found)
+/// Where one copy of a segment is.
+enum Source {
+    /// A file in the journal directory, with the day of its first record
+    /// (where its archived copy would be).
+    Local {
+        path: PathBuf,
+        day: Option<(i32, u32, u32)>,
+    },
+    /// An archived object.
+    Archive { key: String, day: (i32, u32, u32) },
 }
 
-/// Every journal's segments: archived (fetched and decrypted) and local.
-/// An object that cannot be fetched stops the read; one that cannot be
-/// decrypted is a problem of its journal.
-async fn collect(
-    args: &Args,
-    archive: Option<&Archive>,
-) -> Result<
-    (
-        BTreeMap<String, Vec<Segment>>,
-        BTreeMap<String, Vec<review::Finding>>,
-    ),
-    Fail,
-> {
-    let mut journals: BTreeMap<String, Vec<Segment>> = BTreeMap::new();
-    let mut unreadable: BTreeMap<String, Vec<review::Finding>> = BTreeMap::new();
-    let mut stray = Vec::new();
+/// Every journal's segments by number, each with its copies; and the
+/// objects under `journal/` that are not segments.
+#[derive(Default)]
+struct Plan {
+    journals: BTreeMap<String, BTreeMap<u64, Vec<Source>>>,
+    stray: Vec<String>,
+}
+
+/// The first line of a local segment, at most `MAX_OBJECT` bytes; `None`
+/// when the file is gone.
+fn first_line(path: &Path) -> Result<Option<Vec<u8>>, Fail> {
+    use std::io::{BufRead, Read};
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(Fail::Read(format!(
+                "{} cannot be read: {}",
+                path.display(),
+                e.kind()
+            )))
+        }
+    };
+    let mut line = Vec::new();
+    std::io::BufReader::new(file)
+        .take(MAX_OBJECT as u64)
+        .read_until(b'\n', &mut line)
+        .map_err(|e| Fail::Read(format!("{} cannot be read: {}", path.display(), e.kind())))?;
+    Ok(Some(line))
+}
+
+/// The journal id and the day an open record names.
+fn open_note(line: &[u8]) -> (Option<String>, Option<(i32, u32, u32)>) {
+    use chrono::Datelike;
+    let Ok(record) = serde_json::from_slice::<Value>(line.trim_ascii_end()) else {
+        return (None, None);
+    };
+    let id = record["note"]["journal_id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .map(str::to_string);
+    let day = record["ts"]
+        .as_str()
+        .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+        .map(|t| {
+            let t = t.with_timezone(&Utc);
+            (t.year(), t.month(), t.day())
+        });
+    (id, day)
+}
+
+/// List the sources: the journal directory first, then the archive, so a
+/// segment archived (and deleted) in between is in the archive's list.
+async fn plan(args: &Args, archive: Option<&Archive>) -> Result<Plan, Fail> {
+    let mut plan = Plan::default();
 
     if let Some(dir) = &args.journal_dir {
         let list = crate::journal::list_segments(dir).map_err(|e| {
@@ -343,35 +372,45 @@ async fn collect(
                 e.kind()
             ))
         })?;
+        let mut id: Option<String> = None;
         let mut local = Vec::new();
         for (seq, path) in list {
-            let data = match std::fs::read(&path) {
-                Ok(data) => data,
-                // Archived and deleted while this ran: the archive, listed
-                // after this, has it.
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => {
+            let Some(line) = first_line(&path)? else {
+                // Archived and deleted since the directory was listed.
+                if archive.is_none() {
                     return Err(Fail::Read(format!(
-                        "{} cannot be read: {}",
-                        path.display(),
-                        e.kind()
-                    )))
+                        "{} was removed while this ran (the server archived it): give the archive too, or run again",
+                        path.display()
+                    )));
                 }
+                continue;
             };
-            local.push(Segment {
-                seq,
-                origin: Origin::Local(path.display().to_string()),
-                data,
-                key_day: None,
-                unreadable: None,
-            });
+            let (named, day) = open_note(&line);
+            if let Some(named) = named {
+                // Segments of two journals in one directory: not a
+                // directory the server wrote.
+                if id.as_ref().is_some_and(|i| *i != named) {
+                    return Err(Fail::Read(
+                        "the journal directory holds segments of more than one journal".into(),
+                    ));
+                }
+                id = Some(named);
+            }
+            local.push((seq, Source::Local { path, day }));
         }
-        if let Some(id) = local_journal_id(&local)? {
-            journals.entry(id).or_default().extend(local);
-        } else if !local.is_empty() {
-            return Err(Fail::Read(
-                "the journal directory's segments name no journal id".into(),
-            ));
+        match id {
+            Some(id) => {
+                let journal = plan.journals.entry(id).or_default();
+                for (seq, source) in local {
+                    journal.entry(seq).or_default().push(source);
+                }
+            }
+            None if !local.is_empty() => {
+                return Err(Fail::Read(
+                    "the journal directory's segments name no journal id".into(),
+                ))
+            }
+            None => {}
         }
     }
 
@@ -384,49 +423,112 @@ async fn collect(
             .map_err(|e| Fail::Read(format!("the archive cannot be listed: {e}")))?;
         for object in listing {
             let Some(key) = review::parse_key(&a.prefix, &object.key) else {
-                stray.push(object.key);
+                plan.stray.push(object.key);
                 continue;
             };
-            if args.journal.as_deref().is_some_and(|j| j != key.journal_id) {
-                continue;
-            }
-            let origin = Origin::Archive(object.key.clone());
-            let body = a
-                .client
-                .get(&object.key, MAX_OBJECT, REQUEST_TIMEOUT)
-                .await
-                .map_err(|e| Fail::Read(format!("{} cannot be read: {e}", object.key)))?;
-            let identities = &a.identities;
-            let (data, unreadable) = match decrypt(identities, &body) {
-                Ok(data) => (data, None),
-                Err(f) => (Vec::new(), Some(format!("cannot be decrypted: {f}"))),
-            };
-            journals.entry(key.journal_id).or_default().push(Segment {
-                seq: key.seq,
-                origin,
-                data,
-                key_day: Some(key.day),
-                unreadable,
-            });
+            plan.journals
+                .entry(key.journal_id)
+                .or_default()
+                .entry(key.seq)
+                .or_default()
+                .push(Source::Archive {
+                    key: object.key,
+                    day: key.day,
+                });
         }
     }
-    if !stray.is_empty() {
-        // Not under the archive's naming: reported once, for every journal.
-        let finding = review::Finding {
-            seq: None,
-            origin: None,
-            what: format!(
-                "{} object(s) under journal/ that are not archived segments, e.g. {:?}",
-                stray.len(),
-                stray[0]
-            ),
-        };
-        unreadable.entry(String::new()).or_default().push(finding);
-    }
     if let Some(j) = &args.journal {
-        journals.retain(|id, _| id == j);
+        plan.journals.retain(|id, _| id == j);
     }
-    Ok((journals, unreadable))
+    Ok(plan)
+}
+
+/// Fetch and decrypt one archived object. One that does not decrypt is a
+/// copy that cannot be read (a problem of its journal), not a failure.
+async fn fetch(a: &Archive, seq: u64, key: &str, day: (i32, u32, u32)) -> Result<Segment, Fail> {
+    let body = a
+        .client
+        .get(key, MAX_OBJECT, REQUEST_TIMEOUT)
+        .await
+        .map_err(|e| Fail::Read(format!("{key} cannot be read: {e}")))?;
+    let (data, unreadable) = match decrypt(&a.identities, &body) {
+        Ok(data) => (data, None),
+        Err(f) => (Vec::new(), Some(format!("cannot be decrypted: {f}"))),
+    };
+    Ok(Segment {
+        seq,
+        origin: Origin::Archive(key.to_string()),
+        data,
+        key_day: Some(day),
+        unreadable,
+    })
+}
+
+/// Every copy of one segment, read. A local file the server archived and
+/// deleted since it was listed is read from the archive.
+async fn load(
+    journal_id: &str,
+    seq: u64,
+    sources: &[Source],
+    archive: Option<&Archive>,
+) -> Result<Vec<Segment>, Fail> {
+    use std::io::Read;
+    let archived = sources.iter().any(|s| matches!(s, Source::Archive { .. }));
+    let mut copies = Vec::with_capacity(sources.len());
+    for source in sources {
+        match source {
+            Source::Archive { key, day } => {
+                let a = archive.expect("archive sources come from an archive");
+                copies.push(fetch(a, seq, key, *day).await?);
+            }
+            Source::Local { path, day } => {
+                let read = std::fs::File::open(path).and_then(|f| {
+                    let mut data = Vec::new();
+                    f.take(MAX_OBJECT as u64 + 1).read_to_end(&mut data)?;
+                    Ok(data)
+                });
+                match read {
+                    Ok(data) if data.len() > MAX_OBJECT => {
+                        return Err(Fail::Read(format!(
+                            "{} is larger than a segment can be",
+                            path.display()
+                        )))
+                    }
+                    Ok(data) => copies.push(Segment {
+                        seq,
+                        origin: Origin::Local(path.display().to_string()),
+                        data,
+                        key_day: None,
+                        unreadable: None,
+                    }),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound && archived => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        // Archived after the archive was listed: it is
+                        // under the day of its first record.
+                        let (Some(a), Some(day)) = (archive, day) else {
+                            return Err(Fail::Read(format!(
+                                "{} was removed while this ran (the server archived it): give the archive too, or run again",
+                                path.display()
+                            )));
+                        };
+                        let key = format!(
+                            "{}journal/{journal_id}/{:04}/{:02}/{:02}/segment-{seq:020}.jsonl.age",
+                            a.prefix, day.0, day.1, day.2
+                        );
+                        copies.push(fetch(a, seq, &key, *day).await?);
+                    }
+                    Err(e) => {
+                        return Err(Fail::Read(format!(
+                            "{} cannot be read: {}",
+                            path.display(),
+                            e.kind()
+                        )))
+                    }
+                }
+            }
+        }
+    }
+    Ok(copies)
 }
 
 /// Run `ferrowarden audit ...`; the process's exit status.
@@ -484,46 +586,69 @@ async fn run_parsed(
                 .into(),
         ));
     }
-    let (journals, mut unreadable) = collect(args, archive.as_ref()).await?;
-    let stray = unreadable.remove("").unwrap_or_default();
-    let mut ids: Vec<String> = journals.keys().cloned().collect();
-    for id in unreadable.keys() {
-        if !ids.contains(id) {
-            ids.push(id.clone());
-        }
-    }
-    ids.sort();
-    if ids.is_empty() {
+    let plan = plan(args, archive.as_ref()).await?;
+    // Objects under journal/ that are not segments: a problem of the
+    // archive, not of any one journal.
+    let archive_problems: Vec<String> = if plan.stray.is_empty() {
+        Vec::new()
+    } else {
+        vec![format!(
+            "{} object(s) under journal/ that are not archived segments, e.g. {:?}",
+            plan.stray.len(),
+            plan.stray[0]
+        )]
+    };
+    if plan.journals.is_empty() && archive_problems.is_empty() {
         return Err(Fail::Read(match &args.journal {
             Some(j) => format!("no segment of journal {j} was found"),
             None => "no journal segment was found".into(),
         }));
     }
 
-    let mut any_problem = !stray.is_empty();
-    let mut reports = Vec::new();
-    for id in &ids {
-        let segments = journals.get(id).cloned().unwrap_or_default();
-        let (mut report, records) = review::verify(id, segments);
-        if let Some(found) = unreadable.remove(id) {
-            report.problems.extend(found);
+    let show = args.command == "show";
+    let jsonl = args.format.as_deref() == Some("jsonl");
+    let mut any_problem = !archive_problems.is_empty();
+    if show {
+        for p in &archive_problems {
+            let _ = writeln!(err, "problem in the archive: {p}");
         }
-        report.problems.extend(stray.iter().cloned());
-        any_problem |= !report.ok();
-        if args.command == "show" {
+        if !jsonl {
+            print_header(out).map_err(write_fail)?;
+        }
+    }
+    let mut reports = Vec::new();
+    for (id, segments) in &plan.journals {
+        let mut verifier = Verifier::new(id);
+        for (seq, sources) in segments {
+            let copies = load(id, *seq, sources, archive.as_ref()).await?;
+            let records = verifier.feed(copies);
+            if show {
+                print_records(&records, &filter, jsonl, out).map_err(write_fail)?;
+            }
+        }
+        let (report, last) = verifier.finish();
+        if show {
+            print_records(last.as_slice(), &filter, jsonl, out).map_err(write_fail)?;
             for f in &report.problems {
                 let _ = writeln!(err, "problem in journal {id}: {f}");
             }
-            print_records(&records, &filter, args.format.as_deref(), out).map_err(write_fail)?;
         }
+        any_problem |= !report.ok();
         reports.push(report);
     }
-    if args.command == "verify" {
+    if !show {
         if args.json {
             let all: Vec<Value> = reports.iter().map(report_json).collect();
-            writeln!(out, "{}", json!({ "ok": !any_problem, "journals": all }))
-                .map_err(write_fail)?;
+            writeln!(
+                out,
+                "{}",
+                json!({ "ok": !any_problem, "problems": archive_problems, "journals": all })
+            )
+            .map_err(write_fail)?;
         } else {
+            for p in &archive_problems {
+                writeln!(out, "archive: PROBLEM: {p}").map_err(write_fail)?;
+            }
             for r in &reports {
                 print_report(r, out).map_err(write_fail)?;
             }
@@ -739,20 +864,20 @@ fn cell(v: &Value, width: usize) -> String {
     }
 }
 
+fn print_header(out: &mut impl std::io::Write) -> std::io::Result<()> {
+    writeln!(
+        out,
+        "{:<8} {:<24} {:<8} {:<22} {:<8} {:<20} {:<16} VERIFIED",
+        "SEQ", "TIME", "KIND", "ACTION", "OUTCOME", "KEY", "TARGET"
+    )
+}
+
 fn print_records(
     records: &[Record],
     filter: &Filter,
-    format: Option<&str>,
+    jsonl: bool,
     out: &mut impl std::io::Write,
 ) -> std::io::Result<()> {
-    let jsonl = format == Some("jsonl");
-    if !jsonl {
-        writeln!(
-            out,
-            "{:<8} {:<24} {:<8} {:<22} {:<8} {:<20} {:<16} VERIFIED",
-            "SEQ", "TIME", "KIND", "ACTION", "OUTCOME", "KEY", "TARGET"
-        )?;
-    }
     for r in records.iter().filter(|r| filter.keeps(&r.value)) {
         if jsonl {
             let mut v = r.value.clone();

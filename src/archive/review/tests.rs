@@ -311,3 +311,47 @@ async fn at_a_break_the_record_before_is_not_verified_either() {
     let r = records.iter().find(|r| r.seq == changed_seq).unwrap();
     assert!(!r.verified);
 }
+
+#[tokio::test]
+async fn a_start_that_reuses_a_cut_off_segments_name_is_accepted() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = journal(dir.path()).await;
+    let (before, _) = verify(&id, segments(dir.path(), 0));
+    let next = before.last_seq.unwrap() + 1;
+    // The process stopped during the first line of a new segment.
+    std::fs::write(
+        dir.path().join(format!("segment-{next:020}.jsonl")),
+        b"{\"v\":1,\"seq\"",
+    )
+    .unwrap();
+    drop(open(dir.path()));
+    let segs = segments(dir.path(), 0);
+    let last = segs.last().unwrap();
+    let first: Value =
+        serde_json::from_slice(last.data.split(|&b| b == b'\n').next().unwrap()).unwrap();
+    assert_eq!(last.seq, next);
+    assert_eq!(
+        first["note"]["previous_segment"],
+        format!("segment-{next:020}.jsonl")
+    );
+    let (report, _) = verify(&id, segs);
+    assert!(report.ok(), "{:?}", problems(&report));
+}
+
+#[test]
+fn the_highest_record_number_is_a_problem_not_a_panic() {
+    let line = format!(
+        "{{\"v\":1,\"seq\":{},\"ts\":\"2026-01-01T00:00:00Z\",\"prev\":\"{}\",\"kind\":\"open\",\"note\":{{\"journal_id\":\"ab\"}}}}\nnot json\n",
+        u64::MAX,
+        "0".repeat(96)
+    );
+    let segs = vec![Segment {
+        seq: u64::MAX,
+        origin: Origin::Local("x".into()),
+        data: line.into_bytes(),
+        key_day: None,
+        unreadable: None,
+    }];
+    let (report, _) = verify("ab", segs);
+    assert!(problems(&report).iter().any(|p| p.contains("highest")));
+}

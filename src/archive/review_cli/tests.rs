@@ -385,7 +385,20 @@ async fn verify_reads_the_archive_and_joins_the_local_segments() {
     let v: Value = serde_json::from_str(out.trim()).unwrap();
     let problems = v["journals"][0]["problems"].to_string();
     assert!(problems.contains("cannot be decrypted"), "{problems}");
-    assert!(problems.contains("not archived segments"), "{problems}");
+    let archive = v["problems"].to_string();
+    assert!(archive.contains("not archived segments"), "{archive}");
+
+    // Only an object that is not a segment: a problem (1), not "nothing
+    // found" (3).
+    let (code, out, _) = run_against(vec![(
+        "ferrowarden/journal/notes.txt".into(),
+        b"hello".to_vec(),
+    )])
+    .await;
+    assert_eq!(code, 1, "{out}");
+    let v: Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(v["ok"], false);
+    assert!(v["problems"].to_string().contains("not archived segments"));
 }
 
 #[tokio::test]

@@ -20,8 +20,10 @@
 //!   intents **still open** at the end (in flight, or a stop no start has
 //!   looked at yet).
 //!
-//! The functions here are pure: the CLI fetches and decrypts, then calls
-//! [`verify`].
+//! The functions here are pure: the CLI fetches and decrypts each segment
+//! in turn and gives it to a [`Verifier`], which keeps only the chain's
+//! state between segments, so a long journal is checked in the memory of
+//! one segment.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -189,15 +191,15 @@ pub fn segment_seq(name: &str) -> Option<u64> {
         .flatten()
 }
 
-struct Check<'a> {
-    journal_id: &'a str,
+struct Check {
+    journal_id: String,
     problems: Vec<Finding>,
     notices: Vec<Finding>,
     /// Set at the first problem: what comes after is not verified.
     broken: bool,
 }
 
-impl Check<'_> {
+impl Check {
     fn problem(&mut self, seq: Option<u64>, origin: &Origin, what: impl Into<String>) {
         self.broken = true;
         self.problems.push(Finding {
@@ -224,114 +226,183 @@ fn action_of(event: &Value) -> String {
 }
 
 /// Check one journal's segments, archived and local together, and give the
-/// report and every record read (in order).
+/// report and every record read (in order). All in memory: for tests and
+/// small journals; the CLI feeds a [`Verifier`] one segment at a time.
+#[cfg(test)]
 pub fn verify(journal_id: &str, mut segments: Vec<Segment>) -> (Report, Vec<Record>) {
-    let mut check = Check {
-        journal_id,
-        problems: Vec::new(),
-        notices: Vec::new(),
-        broken: false,
-    };
-
-    // Problems found before the chain is walked, reported when the walk
-    // reaches their segment: what comes before it stays verified.
-    let mut deferred: BTreeMap<u64, Vec<(Origin, String)>> = BTreeMap::new();
-    for s in &segments {
-        if let Some(why) = &s.unreadable {
-            deferred
-                .entry(s.seq)
-                .or_default()
-                .push((s.origin.clone(), why.clone()));
-        } else if let Some(what) = key_day_problem(s) {
-            // Every copy is checked, so a wrong copy cannot hide behind an
-            // identical one under the right date.
-            deferred
-                .entry(s.seq)
-                .or_default()
-                .push((s.origin.clone(), what));
-        }
-    }
-    // The same segment twice: archived and still local (the upload finished
-    // and the delete did not), or archived under two keys. They must be the
-    // same bytes. A readable copy is read before one that is not, and the
-    // archived (locked) copy before the local one.
-    segments.sort_by(|a, b| {
-        a.seq
-            .cmp(&b.seq)
-            .then_with(|| a.unreadable.is_some().cmp(&b.unreadable.is_some()))
-            .then_with(|| {
-                matches!(b.origin, Origin::Archive(_)).cmp(&matches!(a.origin, Origin::Archive(_)))
-            })
-    });
-    let mut merged: Vec<Segment> = Vec::with_capacity(segments.len());
+    segments.sort_by_key(|s| s.seq);
+    let mut v = Verifier::new(journal_id);
+    let mut records = Vec::new();
+    let mut group: Vec<Segment> = Vec::new();
     for s in segments {
-        match merged.last() {
-            Some(prev) if prev.seq == s.seq => {
-                if s.unreadable.is_some() {
-                    // Already a problem; the readable copy is read.
-                } else if prev.data == s.data {
-                    check.notice(
-                        Some(s.seq),
-                        Some(&s.origin),
-                        format!("also at {} (identical): the upload ended before the local copy was deleted, or the segment was archived twice", prev.origin),
-                    );
-                } else {
-                    let first = prev.origin.clone();
-                    deferred.entry(s.seq).or_default().push((
-                        s.origin.clone(),
-                        format!("differs from the copy at {first}: one of them was changed"),
-                    ));
-                }
-            }
-            _ => merged.push(s),
+        if group.first().is_some_and(|g| g.seq != s.seq) {
+            records.extend(v.feed(std::mem::take(&mut group)));
+        }
+        group.push(s);
+    }
+    if !group.is_empty() {
+        records.extend(v.feed(group));
+    }
+    let (report, last) = v.finish();
+    records.extend(last);
+    (report, records)
+}
+
+/// The chain's state between segments.
+pub struct Verifier {
+    check: Check,
+    segments: usize,
+    records: u64,
+    first_seq: Option<u64>,
+    last_seq: Option<u64>,
+    expected_seq: Option<u64>,
+    expected_prev: Option<Digest>,
+    /// Whether the pending set is known from the chain's start.
+    history_complete: bool,
+    pending: BTreeMap<String, (Option<u64>, String)>,
+    unknown: Vec<OpenChange>,
+    last_kind: Option<String>,
+    /// The segment before ended in a cut-off line: where, and its origin.
+    torn_before: Option<(u64, Origin)>,
+    previous_name: Option<String>,
+    first_ts: Option<String>,
+    last_ts: Option<String>,
+    /// The last segment could not be read.
+    last_unreadable: bool,
+    /// After a segment that could not be read: the next one is checked
+    /// from its own start, and that is not news.
+    after_unreadable: bool,
+    /// The newest record, held back one step: a break at the next record
+    /// makes it unverified too (it may be the changed one).
+    held: Option<Record>,
+}
+
+impl Verifier {
+    pub fn new(journal_id: &str) -> Self {
+        Self {
+            check: Check {
+                journal_id: journal_id.to_string(),
+                problems: Vec::new(),
+                notices: Vec::new(),
+                broken: false,
+            },
+            segments: 0,
+            records: 0,
+            first_seq: None,
+            last_seq: None,
+            expected_seq: None,
+            expected_prev: None,
+            history_complete: false,
+            pending: BTreeMap::new(),
+            unknown: Vec::new(),
+            last_kind: None,
+            torn_before: None,
+            previous_name: None,
+            first_ts: None,
+            last_ts: None,
+            last_unreadable: false,
+            after_unreadable: false,
+            held: None,
         }
     }
 
-    let mut records: Vec<Record> = Vec::new();
-    let mut expected_seq: Option<u64> = None;
-    let mut expected_prev: Option<Digest> = None;
-    // Whether the pending set is known from the chain's start.
-    let mut history_complete = false;
-    let mut pending: BTreeMap<String, (Option<u64>, String)> = BTreeMap::new();
-    let mut unknown: Vec<OpenChange> = Vec::new();
-    let mut last_kind: Option<String> = None;
-    let mut torn_before: Option<(u64, Origin)> = None;
-    let mut previous_name: Option<String> = None;
-    let mut first_ts = None;
-    let mut last_ts = None;
-    let mut end = End::Empty;
-    // After a segment that could not be read: the next one is checked from
-    // its own start, and that is not news.
-    let mut after_unreadable = false;
-
-    for (index, segment) in merged.iter().enumerate() {
-        let origin = &segment.origin;
-        for (where_, what) in deferred.remove(&segment.seq).unwrap_or_default() {
-            check.problem(Some(segment.seq), &where_, what);
+    /// Check the next segment: every copy of it there is (archived, local,
+    /// or not readable), all with the same number and higher than the
+    /// last one fed. The records it makes final, in order.
+    pub fn feed(&mut self, mut copies: Vec<Segment>) -> Vec<Record> {
+        let mut out = Vec::new();
+        let Some(seq) = copies.first().map(|c| c.seq) else {
+            return out;
+        };
+        debug_assert!(copies.iter().all(|c| c.seq == seq));
+        // Problems of the copies, reported before the walk: what comes
+        // before this segment stays verified.
+        let mut found: Vec<(Origin, String)> = Vec::new();
+        for c in &copies {
+            if let Some(why) = &c.unreadable {
+                found.push((c.origin.clone(), why.clone()));
+            } else if let Some(what) = key_day_problem(c) {
+                // Every copy is checked, so a wrong copy cannot hide behind
+                // an identical one under the right date.
+                found.push((c.origin.clone(), what));
+            }
         }
+        // The same segment twice: archived and still local (the upload
+        // finished and the delete did not), or archived under two keys.
+        // They must be the same bytes. A readable copy is read before one
+        // that is not, and the archived (locked) copy before the local one.
+        copies.sort_by(|a, b| {
+            a.unreadable
+                .is_some()
+                .cmp(&b.unreadable.is_some())
+                .then_with(|| {
+                    matches!(b.origin, Origin::Archive(_))
+                        .cmp(&matches!(a.origin, Origin::Archive(_)))
+                })
+        });
+        let mut copies = copies.into_iter();
+        let segment = copies.next().expect("one copy at least");
+        for other in copies {
+            if other.unreadable.is_some() {
+                // Already a problem; the readable copy is read.
+            } else if other.data == segment.data {
+                self.check.notice(
+                    Some(seq),
+                    Some(&other.origin),
+                    format!("also at {} (identical): the upload ended before the local copy was deleted, or the segment was archived twice", segment.origin),
+                );
+            } else {
+                found.push((
+                    other.origin.clone(),
+                    format!(
+                        "differs from the copy at {}: one of them was changed",
+                        segment.origin
+                    ),
+                ));
+            }
+        }
+        for (where_, what) in found {
+            self.check.problem(Some(seq), &where_, what);
+        }
+        self.segments += 1;
+        self.walk(&segment, &mut out);
+        out
+    }
+
+    fn emit(&mut self, record: Record, out: &mut Vec<Record>) {
+        self.records += 1;
+        if self.first_seq.is_none() {
+            self.first_seq = Some(record.seq);
+        }
+        self.last_seq = Some(record.seq);
+        if let Some(before) = self.held.replace(record) {
+            out.push(before);
+        }
+    }
+
+    fn walk(&mut self, segment: &Segment, out: &mut Vec<Record>) {
+        let origin = &segment.origin;
+        self.last_unreadable = segment.unreadable.is_some();
         if segment.unreadable.is_some() {
             // Nothing of it is known: the chain starts again after it.
-            expected_seq = None;
-            expected_prev = None;
-            history_complete = false;
-            previous_name = None;
-            torn_before = None;
-            after_unreadable = true;
-            if index + 1 == merged.len() {
-                end = End::Open;
-            }
-            continue;
+            self.expected_seq = None;
+            self.expected_prev = None;
+            self.history_complete = false;
+            self.previous_name = None;
+            self.torn_before = None;
+            self.after_unreadable = true;
+            return;
         }
         let (lines, torn) = lines(&segment.data);
 
         // How the segment begins: its number, and the link from the last.
-        match expected_seq {
+        match self.expected_seq {
             None => {
                 if segment.seq == 0 {
-                    expected_prev = Some(GENESIS);
-                    history_complete = true;
-                } else if !after_unreadable {
-                    check.notice(
+                    self.expected_prev = Some(GENESIS);
+                    self.history_complete = true;
+                } else if !self.after_unreadable {
+                    self.check.notice(
                         Some(segment.seq),
                         Some(origin),
                         "the chain is checked from here: the segments before it are not in the archive or on the disk (removed after their retention, or missing)",
@@ -339,16 +410,16 @@ pub fn verify(journal_id: &str, mut segments: Vec<Segment>) -> (Report, Vec<Reco
                 }
             }
             Some(want) if segment.seq > want => {
-                check.problem(
+                self.check.problem(
                     Some(want),
                     origin,
                     format!("records {want} to {} are missing", segment.seq - 1),
                 );
-                expected_prev = None;
-                history_complete = false;
+                self.expected_prev = None;
+                self.history_complete = false;
             }
             Some(want) if segment.seq < want => {
-                check.problem(
+                self.check.problem(
                     Some(segment.seq),
                     origin,
                     format!(
@@ -360,8 +431,8 @@ pub fn verify(journal_id: &str, mut segments: Vec<Segment>) -> (Report, Vec<Reco
             }
             Some(_) => {}
         }
-        after_unreadable = false;
-        if let Some((seq, torn_origin)) = torn_before.take() {
+        self.after_unreadable = false;
+        if let Some((seq, torn_origin)) = self.torn_before.take() {
             // The segment before ended in a cut-off line: only a start
             // (which reports it in its open record) may follow it.
             let first: Option<Value> = lines.first().and_then(|l| serde_json::from_slice(l).ok());
@@ -369,13 +440,13 @@ pub fn verify(journal_id: &str, mut segments: Vec<Segment>) -> (Report, Vec<Reco
                 .as_ref()
                 .is_some_and(|r| r["kind"] == "open" && r["note"]["previous_end"] == "torn");
             if reported {
-                check.notice(
+                self.check.notice(
                     Some(seq),
                     Some(&torn_origin),
                     "ends in a cut-off line (the process stopped during a write); the next start reported it",
                 );
             } else {
-                check.problem(
+                self.check.problem(
                     Some(seq),
                     &torn_origin,
                     "ends in a cut-off line that the next segment does not account for",
@@ -384,31 +455,37 @@ pub fn verify(journal_id: &str, mut segments: Vec<Segment>) -> (Report, Vec<Reco
         }
 
         if lines.is_empty() {
-            check.problem(None, origin, "the segment holds no whole record");
+            self.check
+                .problem(None, origin, "the segment holds no whole record");
         }
+        let own_name = format!("segment-{:020}.jsonl", segment.seq);
         for (n, line) in lines.iter().enumerate() {
             let record: Value = match serde_json::from_slice(line) {
                 Ok(v @ Value::Object(_)) => v,
                 _ => {
-                    check.problem(expected_seq, origin, "a line that is not a journal record");
-                    expected_prev = Some(sha384(line));
-                    if let Some(s) = expected_seq.as_mut() {
-                        *s += 1;
-                    }
+                    self.check.problem(
+                        self.expected_seq,
+                        origin,
+                        "a line that is not a journal record",
+                    );
+                    self.expected_prev = Some(sha384(line));
+                    self.expected_seq = self.expected_seq.and_then(|s| s.checked_add(1));
                     continue;
                 }
             };
             let seq = record["seq"].as_u64();
             let kind = record["kind"].as_str().unwrap_or_default().to_string();
             if record["v"].as_u64() != Some(VERSION) {
-                check.problem(seq, origin, "a record of an unknown format version");
+                self.check
+                    .problem(seq, origin, "a record of an unknown format version");
             }
             let Some(seq) = seq else {
-                check.problem(expected_seq, origin, "a record with no seq");
+                self.check
+                    .problem(self.expected_seq, origin, "a record with no seq");
                 continue;
             };
             if n == 0 && seq != segment.seq {
-                check.problem(
+                self.check.problem(
                     Some(seq),
                     origin,
                     format!(
@@ -417,9 +494,9 @@ pub fn verify(journal_id: &str, mut segments: Vec<Segment>) -> (Report, Vec<Reco
                     ),
                 );
             }
-            if let Some(want) = expected_seq {
+            if let Some(want) = self.expected_seq {
                 if seq != want && !(n == 0 && segment.seq != want) {
-                    check.problem(
+                    self.check.problem(
                         Some(seq),
                         origin,
                         format!("comes where record {want} should"),
@@ -427,23 +504,32 @@ pub fn verify(journal_id: &str, mut segments: Vec<Segment>) -> (Report, Vec<Reco
                 }
             }
             let prev = record["prev"].as_str().and_then(unhex_digest);
-            match (prev, expected_prev) {
-                (None, _) => check.problem(Some(seq), origin, "a record with no valid prev"),
+            match (prev, self.expected_prev) {
+                (None, _) => self
+                    .check
+                    .problem(Some(seq), origin, "a record with no valid prev"),
                 (Some(p), Some(want)) if p != want => {
-                    check.problem(
+                    self.check.problem(
                         Some(seq),
                         origin,
                         "does not link to the record before it: a record was changed, removed or inserted",
                     );
                     // The record before may be the changed one.
-                    if let Some(before) = records.last_mut() {
+                    if let Some(before) = self.held.as_mut() {
                         before.verified = false;
                     }
                 }
                 _ => {}
             }
             if n == 0 {
-                check_open(&mut check, &record, seq, origin, previous_name.as_deref());
+                check_open(
+                    &mut self.check,
+                    &record,
+                    seq,
+                    origin,
+                    self.previous_name.as_deref(),
+                    &own_name,
+                );
                 if record["kind"] == "open" {
                     // The intents the writer carried into this segment.
                     let carried: BTreeMap<String, String> = record["note"]["pending"]
@@ -454,11 +540,11 @@ pub fn verify(journal_id: &str, mut segments: Vec<Segment>) -> (Report, Vec<Reco
                             Some((p["op"].as_str()?.to_string(), action_of(&p["event"])))
                         })
                         .collect();
-                    if history_complete {
-                        let ours: Vec<&String> = pending.keys().collect();
+                    if self.history_complete {
+                        let ours: Vec<&String> = self.pending.keys().collect();
                         let theirs: Vec<&String> = carried.keys().collect();
                         if ours != theirs {
-                            check.problem(
+                            self.check.problem(
                                 Some(seq),
                                 origin,
                                 "the open intents it lists are not the ones the records before it left open",
@@ -466,20 +552,22 @@ pub fn verify(journal_id: &str, mut segments: Vec<Segment>) -> (Report, Vec<Reco
                         }
                     }
                     for (op, action) in carried {
-                        pending.entry(op).or_insert((None, action));
+                        self.pending.entry(op).or_insert((None, action));
                     }
                 }
             } else if kind == "open" {
-                check.problem(Some(seq), origin, "an open record inside a segment");
+                self.check
+                    .problem(Some(seq), origin, "an open record inside a segment");
             }
             let op = record["op"].as_str().map(str::to_string);
             match (kind.as_str(), op) {
                 ("intent", Some(op)) => {
-                    if pending
+                    if self
+                        .pending
                         .insert(op.clone(), (Some(seq), action_of(&record["event"])))
                         .is_some()
                     {
-                        check.problem(
+                        self.check.problem(
                             Some(seq),
                             origin,
                             "a second intent for an operation still open",
@@ -487,26 +575,30 @@ pub fn verify(journal_id: &str, mut segments: Vec<Segment>) -> (Report, Vec<Reco
                     }
                 }
                 ("outcome", Some(op)) => {
-                    if pending.remove(&op).is_none() && history_complete {
-                        check.problem(Some(seq), origin, "an outcome with no intent before it");
+                    if self.pending.remove(&op).is_none() && self.history_complete {
+                        self.check.problem(
+                            Some(seq),
+                            origin,
+                            "an outcome with no intent before it",
+                        );
                     }
                 }
-                ("unknown", Some(op)) => match pending.remove(&op) {
-                    Some((intent_seq, action)) => unknown.push(OpenChange {
+                ("unknown", Some(op)) => match self.pending.remove(&op) {
+                    Some((intent_seq, action)) => self.unknown.push(OpenChange {
                         op,
                         intent_seq,
                         closed_seq: Some(seq),
                         action,
                     }),
                     None => {
-                        if history_complete {
-                            check.problem(
+                        if self.history_complete {
+                            self.check.problem(
                                 Some(seq),
                                 origin,
                                 "an unknown outcome with no intent before it",
                             );
                         }
-                        unknown.push(OpenChange {
+                        self.unknown.push(OpenChange {
                             op,
                             intent_seq: None,
                             closed_seq: Some(seq),
@@ -515,7 +607,7 @@ pub fn verify(journal_id: &str, mut segments: Vec<Segment>) -> (Report, Vec<Reco
                     }
                 },
                 ("intent" | "outcome" | "unknown", None) => {
-                    check.problem(
+                    self.check.problem(
                         Some(seq),
                         origin,
                         format!("an {kind} record with no operation id"),
@@ -523,7 +615,7 @@ pub fn verify(journal_id: &str, mut segments: Vec<Segment>) -> (Report, Vec<Reco
                 }
                 ("open" | "event" | "seal", _) => {}
                 (other, _) => {
-                    check.problem(
+                    self.check.problem(
                         Some(seq),
                         origin,
                         format!("a record of unknown kind {other:?}"),
@@ -531,92 +623,107 @@ pub fn verify(journal_id: &str, mut segments: Vec<Segment>) -> (Report, Vec<Reco
                 }
             }
             if kind == "seal" && n + 1 != lines.len() {
-                check.problem(
+                self.check.problem(
                     Some(seq),
                     origin,
                     "records after a seal in the same segment",
                 );
             }
             if let Some(ts) = record["ts"].as_str() {
-                if first_ts.is_none() {
-                    first_ts = Some(ts.to_string());
+                if self.first_ts.is_none() {
+                    self.first_ts = Some(ts.to_string());
                 }
-                last_ts = Some(ts.to_string());
+                self.last_ts = Some(ts.to_string());
             } else {
-                check.problem(Some(seq), origin, "a record with no time");
+                self.check
+                    .problem(Some(seq), origin, "a record with no time");
             }
-            records.push(Record {
-                seq,
-                value: record,
-                verified: !check.broken,
-            });
-            expected_prev = Some(sha384(line));
-            expected_seq = Some(seq + 1);
-            last_kind = Some(kind);
+            let verified = !self.check.broken;
+            self.emit(
+                Record {
+                    seq,
+                    value: record,
+                    verified,
+                },
+                out,
+            );
+            self.expected_prev = Some(sha384(line));
+            self.expected_seq = seq.checked_add(1);
+            if self.expected_seq.is_none() {
+                self.check.problem(
+                    Some(seq),
+                    origin,
+                    "the record number is the highest there can be: no record can follow it",
+                );
+            }
+            self.last_kind = Some(kind);
         }
         if lines.is_empty() {
             // Nothing to continue from: the next segment is checked from
             // its own start.
-            expected_prev = None;
-            history_complete = false;
+            self.expected_prev = None;
+            self.history_complete = false;
         }
-        previous_name = Some(format!("segment-{:020}.jsonl", segment.seq));
-        let is_last = index + 1 == merged.len();
+        self.previous_name = Some(own_name);
         if torn {
-            if is_last {
-                end = End::Torn;
-                let what = if matches!(origin, Origin::Local(_)) {
-                    "the newest segment ends in a cut-off line: a write in progress, or a stop the next start will report"
-                } else {
-                    "the newest archived segment ends in a cut-off line, and no later segment is here to account for it"
-                };
-                check.notice(expected_seq, Some(origin), what);
-            } else {
-                torn_before = Some((expected_seq.unwrap_or(segment.seq), origin.clone()));
-            }
-        } else if is_last {
-            end = if last_kind.as_deref() == Some("seal") {
-                End::Sealed
-            } else {
-                End::Open
-            };
+            self.torn_before = Some((self.expected_seq.unwrap_or(segment.seq), origin.clone()));
         }
     }
 
-    let open_at_end = pending
-        .into_iter()
-        .map(|(op, (intent_seq, action))| OpenChange {
-            op,
-            intent_seq,
-            closed_seq: None,
-            action,
-        })
-        .collect();
-    let report = Report {
-        journal_id: journal_id.to_string(),
-        segments: merged.len(),
-        records: records.len() as u64,
-        first_seq: records.first().map(|r| r.seq),
-        last_seq: records.last().map(|r| r.seq),
-        first_ts,
-        last_ts,
-        end,
-        problems: check.problems,
-        notices: check.notices,
-        unknown,
-        open_at_end,
-    };
-    (report, records)
+    /// The report, and the record held back.
+    pub fn finish(mut self) -> (Report, Option<Record>) {
+        let end = if self.segments == 0 {
+            End::Empty
+        } else if let Some((seq, origin)) = self.torn_before.take() {
+            let what = if matches!(origin, Origin::Local(_)) {
+                "the newest segment ends in a cut-off line: a write in progress, or a stop the next start will report"
+            } else {
+                "the newest archived segment ends in a cut-off line, and no later segment is here to account for it"
+            };
+            self.check.notice(Some(seq), Some(&origin), what);
+            End::Torn
+        } else if !self.last_unreadable && self.last_kind.as_deref() == Some("seal") {
+            End::Sealed
+        } else {
+            End::Open
+        };
+        let open_at_end = self
+            .pending
+            .into_iter()
+            .map(|(op, (intent_seq, action))| OpenChange {
+                op,
+                intent_seq,
+                closed_seq: None,
+                action,
+            })
+            .collect();
+        let report = Report {
+            journal_id: self.check.journal_id,
+            segments: self.segments,
+            records: self.records,
+            first_seq: self.first_seq,
+            last_seq: self.last_seq,
+            first_ts: self.first_ts,
+            last_ts: self.last_ts,
+            end,
+            problems: self.check.problems,
+            notices: self.check.notices,
+            unknown: self.unknown,
+            open_at_end,
+        };
+        (report, self.held)
+    }
 }
 
 /// The first record of a segment must be its `open` record, naming this
 /// journal and the segment before it.
 fn check_open(
-    check: &mut Check<'_>,
+    check: &mut Check,
     record: &Value,
     seq: u64,
     origin: &Origin,
     previous: Option<&str>,
+    own_name: &str,
 ) {
     if record["kind"] != "open" {
         check.problem(
@@ -632,7 +739,15 @@ fn check_open(
         None => check.problem(Some(seq), origin, "the open record names no journal"),
     }
     if let (Some(want), Some(named)) = (previous, record["note"]["previous_segment"].as_str()) {
-        if named != want {
+        // A start after a segment that holds no whole record (its first
+        // line was cut off) writes its own segment under that segment's
+        // name, and says so: the segment before it is then its own name.
+        let reused = named == own_name
+            && matches!(
+                record["note"]["previous_end"].as_str(),
+                Some("torn" | "broken")
+            );
+        if named != want && !reused {
             check.problem(
                 Some(seq),
                 origin,
