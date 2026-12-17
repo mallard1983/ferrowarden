@@ -77,7 +77,11 @@ fn a_service_is_labelled_and_cannot_make_devices() {
     harden(&mut s, "g1").unwrap();
     assert_eq!(s["labels"]["a"], "b");
     assert_eq!(s["cap_drop"], serde_json::json!(["ALL", "MKNOD"]));
-    for label in [GENERATION_LABEL, "com.docker.compose.project"] {
+    for label in [
+        GENERATION_LABEL,
+        NETWORK_LABEL,
+        "com.docker.compose.project",
+    ] {
         let mut s = serde_json::json!({ "labels": { label: "x" } });
         assert_eq!(
             harden(&mut s, "g1").err().map(|r| r.0),
@@ -102,4 +106,22 @@ fn the_users_of_a_protected_env_file_are_found() {
     ] {
         assert!(env_file_users(&bad, &BTreeSet::new()).is_err());
     }
+}
+
+#[test]
+fn a_network_of_the_project_is_labelled_and_an_external_one_is_not() {
+    let label = |mut n: Value| label_network(&mut n).map(|()| n["labels"][NETWORK_LABEL].clone());
+    for own in [
+        Value::Null,
+        serde_json::json!({"name": "app_default"}),
+        serde_json::json!({"external": false, "labels": {"a": "b"}}),
+    ] {
+        assert_eq!(label(own), Ok(Value::String("1".into())));
+    }
+    assert_eq!(
+        label(serde_json::json!({"name": "x", "external": true})),
+        Ok(Value::Null)
+    );
+    let taken = serde_json::json!({"labels": {NETWORK_LABEL: "1"}});
+    assert_eq!(label(taken), Err(Refusal(reason::LABEL_RESERVED)));
 }

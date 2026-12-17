@@ -102,7 +102,7 @@ that is, the service, its state, its health and its exit code. A name with any c
 
 The names of the volumes that services holding a secret mount are kept in `/var/lib/ferrowarden-compose/volumes/<project>` before anything starts.
 
-`start`, `stop`, `restart` and `down` use the stored generation that the project's containers are from, and render nothing (`not_up` when there is none). An `up` that is refused leaves the containers as the recheck before it left them. One that fails once Compose has started (`compose_failed`) is not undone. A generation is deleted when no container of it is left. After a `down` that failed, or that had to leave a network because a container from elsewhere is attached to it, it is kept (with the values in it) so that another `down` can finish. `down` keeps the named volumes. No action shows logs, the configuration or a shell.
+`start`, `stop`, `restart` and `down` use the stored generation that the project's containers are from, and render nothing (`not_up` when there is none). An `up` that is refused leaves the containers as the recheck before it left them. One that fails once Compose has started (`compose_failed`) is not undone. A generation is deleted when no container of it is left. `down` keeps the named volumes. It removes the networks that the helper made for the project, those of earlier versions too (they carry the label `dev.ferrowarden.compose.network`); one that a container from elsewhere is attached to stays until a later `down`. No action shows logs, the configuration or a shell.
 
 `up`, `start`, `stop`, `restart` and `down` are refused while a container that the helper did not start carries the project's name (`foreign_container`) or mounts one of its volumes (`volume_in_use`).
 

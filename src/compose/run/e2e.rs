@@ -534,30 +534,26 @@ fn e2e_a_file_ferrowarden_writes_later_asks_for_a_new_up() {
 
 #[test]
 #[ignore = "needs the host of scripts/compose-helper-test.sh"]
-fn e2e_down_removes_the_networks_of_older_generations() {
+fn e2e_down_removes_the_networks_of_earlier_versions() {
     let lab = Lab::new();
-    assert_eq!(lab.call(Action::Up), Ok(strings(&BOTH_RUN)));
-    // As after an upgrade that was cut short: an older generation, with a
-    // network that the one in use does not have.
-    let older = serde_json::json!({
-        "name": "app",
-        "services": {"holder": {"image": IMAGE, "networks": {"old": null}}},
-        "networks": {"old": {"name": "app_old"}},
-    });
-    let dir = "/var/lib/ferrowarden-compose/generations/app";
-    let old = format!("{dir}/00000000000000000001-0000000000000000");
-    sh(&format!("cp -a {dir}/* {old}"));
-    put(
-        &format!("{old}/compose.json"),
-        older.to_string().as_bytes(),
-        0o600,
-    );
-    sh(
-        "docker network create --label com.docker.compose.project=app \
-            --label com.docker.compose.network=old app_old",
-    );
+    sh("docker network inspect ext >/dev/null 2>&1 || \
+        docker network create --label com.docker.compose.project=app ext");
+    let with = |service: &str, top: &str| {
+        let line = "    command: [sleep, '600']\n";
+        let compose = lab
+            .services("")
+            .replace(line, &format!("{line}    networks: {service}\n"));
+        lab.project(&format!("{compose}networks: {top}\n"));
+        assert_eq!(lab.call(Action::Up), Ok(strings(&BOTH_RUN)));
+    };
+    let networks = || sh("docker network ls --format '{{.Name}}' --filter name=app_");
+    with("[old, ext]", "{old: {}, ext: {external: true}}");
+    with("[new]", "{new: {}}");
+    assert!(networks().contains("app_old"));
     assert_eq!(lab.call(Action::Down), Ok(vec![]));
-    assert_eq!(sh("docker network ls -q --filter name=app_"), "");
+    assert_eq!(networks(), "");
+    // Not the project's, whatever its label says.
+    sh("docker network rm ext");
 }
 
 #[test]

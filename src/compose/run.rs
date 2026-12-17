@@ -28,7 +28,7 @@ use sha2::{Digest, Sha384};
 use zeroize::Zeroizing;
 
 use super::conf::{self, InputKind, Registration};
-use super::docker::{self, Container, Docker, GENERATION_LABEL};
+use super::docker::{self, Container, Docker, GENERATION_LABEL, NETWORK_LABEL};
 use super::generation::{self, Generation, Record};
 use super::hostfs::{self, Captured, HostFs};
 use super::list::{self, ProtectedList};
@@ -703,18 +703,19 @@ impl<'a> Helper<'a> {
                     self.no_stranger(project, &g.record()?.verdict)?;
                 }
                 let mut g = in_use.pop();
-                let mut others = Vec::new();
                 if action == Action::Down {
-                    // The networks of every generation go, those of the one
-                    // in use first.
-                    others = generation::list(&self.base(), project)?;
-                    g = g.or_else(|| others.last().cloned());
-                }
-                let g = g.ok_or(Refusal(reason::NOT_UP))?;
-                others.retain(|o| o.id != g.id);
-                if action == Action::Down {
-                    // It may be one without containers, not looked at above.
-                    self.no_stranger(project, &g.record()?.verdict)?;
+                    // One whose containers a recheck removed will do, and so
+                    // will a network that is left.
+                    self.no_stranger(project, &Verdict::default())?;
+                    g = match g {
+                        None => generation::list(&self.base(), project)?.pop(),
+                        g => g,
+                    };
+                    if g.is_none() && self.docker.networks(project)?.is_empty() {
+                        return refuse(reason::NOT_UP);
+                    }
+                } else if g.is_none() {
+                    return refuse(reason::NOT_UP);
                 }
                 let args: &[&str] = match action {
                     Action::Down => &["down", "--remove-orphans"],
@@ -722,18 +723,19 @@ impl<'a> Helper<'a> {
                     Action::Stop => &["stop"],
                     _ => &["restart"],
                 };
-                let done = std::iter::once(&g)
-                    .chain(&others)
-                    .try_for_each(|g| self.docker.compose(project, &g.rendered(), args));
-                // A network that something else is attached to stays. Then, and
-                // when Compose failed, another `down` needs the generations to
-                // finish.
-                let unfinished = action == Action::Down
-                    && (done.is_err() || self.docker.has_networks(project)?);
-                if !unfinished {
-                    self.sweep(project)?;
-                }
+                let done = g.map_or(Ok(()), |g| {
+                    self.docker.compose(project, &g.rendered(), args)
+                });
+                self.sweep(project)?;
                 done?;
+                if action == Action::Down {
+                    // Compose removed those of one generation. Others are left
+                    // when an earlier version had them, or when a container
+                    // from elsewhere was attached at the time.
+                    for id in self.docker.networks(project)? {
+                        self.docker.remove_network(&id)?;
+                    }
+                }
             }
             Action::Recheck => return refuse(reason::INTERNAL),
         }
@@ -1035,6 +1037,11 @@ impl<'a> Helper<'a> {
         for service in services.values_mut() {
             harden(service, &g.id)?;
         }
+        if let Some(Value::Object(networks)) = found.rendered.get_mut("networks") {
+            for network in networks.values_mut() {
+                label_network(network)?;
+            }
+        }
         let run = Zeroizing::new(serde_json::to_vec(found.rendered).or(refuse(reason::INTERNAL))?);
         g.save(
             &run,
@@ -1247,19 +1254,7 @@ fn env_file_users(named: &Value, protected: &BTreeSet<&str>) -> Result<BTreeSet<
 /// everyone read it, would hand the whole disk to a run user of the host.
 fn harden(service: &mut Value, generation: &str) -> Result<(), Refusal> {
     let service = service.as_object_mut().ok_or(Refusal(reason::INTERNAL))?;
-    let labels = service.entry("labels").or_insert(Value::Null);
-    if labels.is_null() {
-        *labels = serde_json::json!({});
-    }
-    let labels = labels.as_object_mut().ok_or(Refusal(reason::INTERNAL))?;
-    // These say which containers are whose, so a project may not set them.
-    if labels
-        .keys()
-        .any(|k| k.starts_with("dev.ferrowarden.") || k.starts_with("com.docker.compose."))
-    {
-        return refuse(reason::LABEL_RESERVED);
-    }
-    labels.insert(GENERATION_LABEL.into(), generation.into());
+    add_label(service, GENERATION_LABEL, generation)?;
     let drop = service.entry("cap_drop").or_insert(Value::Null);
     if drop.is_null() {
         *drop = serde_json::json!([]);
@@ -1267,6 +1262,40 @@ fn harden(service: &mut Value, generation: &str) -> Result<(), Refusal> {
     drop.as_array_mut()
         .ok_or(Refusal(reason::INTERNAL))?
         .push("MKNOD".into());
+    Ok(())
+}
+
+/// Labels a network that Compose will make, so `down` knows it. One that is
+/// `external` is someone else's.
+fn label_network(network: &mut Value) -> Result<(), Refusal> {
+    if network.is_null() {
+        *network = serde_json::json!({});
+    }
+    let network = network.as_object_mut().ok_or(Refusal(reason::INTERNAL))?;
+    if network.get("external") == Some(&Value::Bool(true)) {
+        return Ok(());
+    }
+    add_label(network, NETWORK_LABEL, "1")
+}
+
+fn add_label(
+    of: &mut serde_json::Map<String, Value>,
+    name: &str,
+    value: &str,
+) -> Result<(), Refusal> {
+    let labels = of.entry("labels").or_insert(Value::Null);
+    if labels.is_null() {
+        *labels = serde_json::json!({});
+    }
+    let labels = labels.as_object_mut().ok_or(Refusal(reason::INTERNAL))?;
+    // These say which containers and networks are whose, so a project may not set them.
+    if labels
+        .keys()
+        .any(|k| k.starts_with("dev.ferrowarden.") || k.starts_with("com.docker.compose."))
+    {
+        return refuse(reason::LABEL_RESERVED);
+    }
+    labels.insert(name.into(), value.into());
     Ok(())
 }
 

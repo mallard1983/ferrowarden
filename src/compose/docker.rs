@@ -46,6 +46,9 @@ pub(crate) const PLUGINS: &[&str] = &[
 ];
 /// The label that says which `up` made a container.
 pub(crate) const GENERATION_LABEL: &str = "dev.ferrowarden.compose.generation";
+/// On every network that an `up` makes. It is the same each time: Compose
+/// makes a network anew when its labels change.
+pub(crate) const NETWORK_LABEL: &str = "dev.ferrowarden.compose.network";
 /// The most bytes of a rendered project, and of what Docker answers.
 const MAX_OUTPUT: usize = 16 * 1024 * 1024;
 /// The longest a render may take.
@@ -197,10 +200,12 @@ impl Docker {
         Ok(info.driver)
     }
 
-    /// Whether Docker has a network that Compose made for the project.
-    pub(crate) fn has_networks(&self, project: &str) -> Result<bool, Refusal> {
+    /// The ids of the networks an `up` of the helper made for the project.
+    pub(crate) fn networks(&self, project: &str) -> Result<Vec<String>, Refusal> {
         #[derive(serde::Deserialize)]
         struct Network {
+            #[serde(rename = "Id")]
+            id: String,
             #[serde(rename = "Labels", default)]
             labels: Option<std::collections::BTreeMap<String, String>>,
         }
@@ -209,12 +214,28 @@ impl Docker {
             .ok_or(Refusal(reason::DOCKER_UNAVAILABLE))?;
         let all: Vec<Network> =
             serde_json::from_slice(&body).or(refuse(reason::DOCKER_UNAVAILABLE))?;
-        Ok(all.iter().any(|n| {
-            n.labels
-                .as_ref()
-                .and_then(|l| l.get("com.docker.compose.project"))
-                .is_some_and(|p| p == project)
-        }))
+        let ids: Vec<String> = all
+            .into_iter()
+            .filter(|n| {
+                let label = |name: &str| n.labels.as_ref().and_then(|l| l.get(name));
+                label(NETWORK_LABEL).is_some()
+                    && label("com.docker.compose.project").is_some_and(|p| p == project)
+            })
+            .map(|n| n.id)
+            .collect();
+        if ids.iter().any(|id| !is_id(id)) {
+            return refuse(reason::DOCKER_UNAVAILABLE);
+        }
+        Ok(ids)
+    }
+
+    /// Removes a network by its id. One that has gone already is fine, and one
+    /// that a container is attached to stays.
+    pub(crate) fn remove_network(&self, id: &str) -> Result<(), Refusal> {
+        match self.delete(&format!("/networks/{id}"))? {
+            204 | 403 | 404 => Ok(()),
+            _ => refuse(reason::DOCKER_UNAVAILABLE),
+        }
     }
 
     /// Whether Docker has a volume of this name. One with a name that does not
@@ -242,19 +263,25 @@ impl Docker {
 
     /// Stops and removes one container. One that has gone already is fine.
     pub(crate) fn remove(&self, c: &Container) -> Result<(), Refusal> {
-        let resp = http(
-            &self.socket,
-            self.trusted_uid,
-            "DELETE",
-            &format!("/containers/{}?force=true", c.id),
-            Instant::now() + REMOVE_TIME,
-            MAX_OUTPUT,
-        )
-        .or(refuse(reason::DOCKER_UNAVAILABLE))?;
-        match resp.status {
+        match self.delete(&format!("/containers/{}?force=true", c.id))? {
             204 | 404 => Ok(()),
             _ => refuse(reason::DOCKER_UNAVAILABLE),
         }
+    }
+
+    /// The status of the answer to a `DELETE`.
+    fn delete(&self, target: &str) -> Result<u16, Refusal> {
+        let deadline = Instant::now() + REMOVE_TIME;
+        http(
+            &self.socket,
+            self.trusted_uid,
+            "DELETE",
+            target,
+            deadline,
+            MAX_OUTPUT,
+        )
+        .map(|resp| resp.status)
+        .or(refuse(reason::DOCKER_UNAVAILABLE))
     }
 
     /// The command every run of Compose starts from.
