@@ -180,12 +180,17 @@ pub async fn forward(
     // outcomes, never values.
     if let Ok(resp) = &result {
         for r in resp.captures.iter().flatten() {
-            state.events.emit(
-                sessions::capture_event(r, &gate.capture_items)
-                    .request(&ctx)
-                    .key(&agent)
-                    .url(&req.url),
-            );
+            let event = sessions::capture_event(r, &gate.capture_items)
+                .request(&ctx)
+                .key(&agent)
+                .url(&req.url);
+            // A session was stored: journaled. A failed capture stored
+            // nothing, and the forward it was part of has its own record.
+            if r.status == sessions::CaptureStatus::Captured {
+                state.emit_noted(event);
+            } else {
+                state.events.emit(event);
+            }
         }
     }
     if !session_names.is_empty() {
@@ -252,13 +257,19 @@ pub async fn forward(
     } else {
         event
     };
-    state.events.emit(match &result {
+    let event = match &result {
         Ok(resp) => event
             .response_bytes(resp.upstream_bytes)
             .status(resp.status)
             .tls(resp.tls),
         Err(e) => event.failed_with(e).status(e.status_code().as_u16()),
-    });
+    };
+    // A credential went out: its use is in the audit journal before the
+    // answer. The journal never refuses a forward.
+    if gate.credential_sent {
+        state.journal.note_forward(&event).await;
+    }
+    state.events.emit(event);
 
     result.map(Json)
 }
@@ -929,6 +940,7 @@ async fn run_forward(
         tls: state.forward_tls.clone(),
     };
 
+    gate.credential_sent = !used.vault.is_empty() || !used.sessions.is_empty();
     let up = send_request(
         &req.method,
         &subst_target,

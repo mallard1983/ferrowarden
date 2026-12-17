@@ -12,7 +12,7 @@ fn event(action: Action) -> SecurityEvent {
 }
 
 fn open(dir: &Path) -> Journal {
-    Journal::open(dir, 1 << 30, Arc::new(EventLog::buffer_only(100)))
+    crate::journal::test_util::open(dir, 1 << 30, Arc::new(EventLog::buffer_only(100)))
         .unwrap()
         .0
 }

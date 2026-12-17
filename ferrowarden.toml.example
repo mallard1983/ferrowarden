@@ -369,7 +369,8 @@ tls_key_file = "/run/certs/server.key"
 
 # ── Audit journal ───────────────────────────────────────────────────────────
 #
-# A local, append-only, hash-chained record of the audit-critical changes,
+# A local, append-only, hash-chained record: each forward that sent a
+# credential (about 1 KB), sign-ins, expiries, and the audit-critical changes,
 # written before each change is answered (docs/events.md, "The audit journal").
 # On when it has a directory: `journal_dir`, or `audit` in the directory of
 # `keys_file`. A journal that cannot be written refuses the changes that grant

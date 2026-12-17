@@ -1043,7 +1043,7 @@ impl DeleteCause {
 /// Record one removed session: a `session_delete` event with the key, the
 /// session name and the cause. One event per session, never the value.
 pub fn emit_deleted(state: &AppState, removed: &Removed, cause: DeleteCause) {
-    state.events.emit(
+    state.emit_noted(
         SecurityEvent::new(Action::SessionDelete)
             .key_named(&removed.key_id, &removed.key_name)
             .detail_str("session", &removed.name)
@@ -1070,7 +1070,7 @@ pub fn clear_all(state: &AppState, cause: DeleteCause) {
 /// Remove the expired sessions and record each as `session_expire`.
 pub fn sweep_once(state: &AppState, now: DateTime<Utc>) {
     for removed in state.sessions.sweep(now) {
-        state.events.emit(
+        state.emit_noted(
             SecurityEvent::new(Action::SessionExpire)
                 .key_named(&removed.key_id, &removed.key_name)
                 .detail_str("session", &removed.name),

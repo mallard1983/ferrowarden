@@ -47,7 +47,7 @@ pub async fn delete_session(
     if !state.sessions.remove(&agent.id, &name, Utc::now()) {
         return Err(FerroError::UnknownSession(truncate(&name, 64)));
     }
-    state.events.emit(
+    state.emit_noted(
         SecurityEvent::new(Action::SessionDelete)
             .request(&ctx)
             .key(&agent)

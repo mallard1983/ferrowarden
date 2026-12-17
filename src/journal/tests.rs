@@ -11,7 +11,7 @@ fn event(action: Action) -> SecurityEvent {
 }
 
 fn open(dir: &Path, log: &Arc<EventLog>) -> (Journal, Recovery) {
-    Journal::open(dir, 1 << 30, log.clone()).unwrap()
+    test_util::open(dir, 1 << 30, log.clone()).unwrap()
 }
 
 /// The segment files of `dir`, oldest first.
@@ -268,7 +268,9 @@ async fn a_failing_journal_refuses_what_widens_and_lets_what_reduces_through() {
     assert!(reduce.id().is_some());
     journal.outcome(reduce, &event(Action::KeyRevoke)).await;
     assert!(journal.record(&event(Action::Shutdown)).await.is_err());
-    assert_eq!(journal.failures(), 4);
+    // Two intents, the refusal queued behind the first (nobody waits for
+    // it), the revocation's outcome and the event.
+    assert_eq!(journal.failures(), 5);
     assert!(journal.is_failing());
     assert!(journal.status().failing);
 
@@ -289,7 +291,9 @@ async fn a_failing_journal_refuses_what_widens_and_lets_what_reduces_through() {
     assert!(op.id().is_some());
     journal.outcome(op, &event(Action::KeyCreate)).await;
     assert!(!journal.is_failing());
-    assert_eq!(journal.failures(), 4);
+    // Two intents, the refusal queued behind the first (nobody waits for
+    // it), the revocation's outcome and the event.
+    assert_eq!(journal.failures(), 5);
     assert_eq!(verify_chain(dir.path()), Ok(()));
 }
 
@@ -608,4 +612,272 @@ async fn the_first_segment_is_anchored_to_the_start_of_the_chain_whatever_it_say
     std::fs::write(&paths[0], data.replacen(&zeros, &"1".repeat(96), 1)).unwrap();
     let (_, recovery) = open(dir.path(), &log);
     assert!(recovery.broken_at.is_some());
+}
+
+// ── Notes and batches (#136) ──────────────────────────────────────────────────
+
+/// The actions recorded, in order (`open` and `seal` have none).
+fn actions(dir: &Path) -> Vec<String> {
+    records(dir)
+        .iter()
+        .filter_map(|r| r["event"]["event"]["action"].as_str().map(str::to_string))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_note_is_on_the_disk_before_the_outcome_of_the_change_that_follows_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (journal, _) = open(dir.path(), &events());
+    let op = journal
+        .intent(Effect::Reduces, &event(Action::KeyRevoke))
+        .await
+        .unwrap();
+    journal.note(&event(Action::GrantRevoked));
+    journal.outcome(op, &event(Action::KeyRevoke)).await;
+    assert_eq!(
+        actions(dir.path()),
+        ["key_revoke", "grant_revoked", "key_revoke"]
+    );
+    assert_eq!(verify_chain(dir.path()), Ok(()));
+    assert_eq!(journal.failures(), 0);
+}
+
+/// Records that waited together are written in order, in one chain, and
+/// every caller is answered.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // the held lock is the slow disk
+async fn records_that_wait_together_keep_their_order_and_their_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    let (journal, _) = open(dir.path(), &events());
+    let journal = Arc::new(journal);
+    let slow = lock(journal.writer.as_ref().unwrap());
+    for _ in 0..300 {
+        journal.note(&event(Action::SessionExpire));
+    }
+    let change = {
+        let journal = journal.clone();
+        tokio::spawn(async move {
+            let op = journal
+                .intent(Effect::Widens, &event(Action::KeyCreate))
+                .await
+                .unwrap();
+            journal.outcome(op, &event(Action::KeyCreate)).await;
+        })
+    };
+    tokio::task::yield_now().await;
+    drop(slow);
+    change.await.unwrap();
+    let all = actions(dir.path());
+    assert_eq!(all.len(), 302);
+    assert!(all[..300].iter().all(|a| a == "session_expire"));
+    assert_eq!(all[300..], ["key_create", "key_create"]);
+    assert_eq!(verify_chain(dir.path()), Ok(()));
+    assert_eq!(journal.failures(), 0);
+}
+
+/// Notes fill only their share of the queue: a change still finds a place,
+/// and what was lost is counted and reported.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // the held lock is the slow disk
+async fn notes_cannot_crowd_out_a_change_and_a_lost_one_is_counted() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = events();
+    let (journal, _) = open(dir.path(), &log);
+    let journal = Arc::new(journal);
+    let slow = lock(journal.writer.as_ref().unwrap());
+    for _ in 0..NOTE_QUEUE + 7 {
+        journal.note(&event(Action::SessionExpire));
+    }
+    assert_eq!(journal.failures(), 7);
+    assert!(journal.is_failing());
+    let change = {
+        let journal = journal.clone();
+        tokio::spawn(async move {
+            journal
+                .intent(Effect::Widens, &event(Action::KeyCreate))
+                .await
+                .map(|_| ())
+        })
+    };
+    tokio::task::yield_now().await;
+    drop(slow);
+    assert!(change.await.unwrap().is_ok(), "the change found a place");
+    // The writer thread reports the loss after a batch: the seal is a job
+    // after the first one.
+    journal.seal().await.unwrap();
+    let all = actions(dir.path());
+    assert_eq!(all.len(), NOTE_QUEUE + 1);
+    assert_eq!(all[NOTE_QUEUE], "key_create");
+    assert_eq!(verify_chain(dir.path()), Ok(()));
+    let reported = log
+        .recent(100)
+        .iter()
+        .filter(|e| e.event.action == Action::JournalFailed)
+        .count();
+    assert_eq!(reported, 1);
+}
+
+#[tokio::test]
+async fn a_batch_that_fails_leaves_no_record_and_every_one_is_counted() {
+    let dir = tempfile::tempdir().unwrap();
+    let (journal, _) = open(dir.path(), &events());
+    journal.fail_writes(true);
+    for _ in 0..3 {
+        journal.note(&event(Action::SessionExpire));
+    }
+    // In the queue's order: once the seal is answered, the three were tried
+    // and counted.
+    assert!(journal.seal().await.is_err());
+    assert_eq!(journal.failures(), 4);
+    journal.fail_writes(false);
+    journal.record(&event(Action::Shutdown)).await.unwrap();
+    assert_eq!(actions(dir.path()), ["shutdown"]);
+    assert_eq!(verify_chain(dir.path()), Ok(()));
+}
+
+/// A disk that hangs holds one forward up for a moment, and the next ones not
+/// at all. Time is paused, so a wait that is made shows on the clock.
+#[tokio::test(start_paused = true)]
+#[allow(clippy::await_holding_lock)] // the held lock is the hung disk
+async fn a_hung_disk_holds_a_forward_up_once_and_for_a_bounded_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let (journal, _) = open(dir.path(), &events());
+    let hung = lock(journal.writer.as_ref().unwrap());
+    let start = tokio::time::Instant::now();
+    journal.note_forward(&event(Action::Forward)).await;
+    assert!(start.elapsed() >= NOTE_WAIT && start.elapsed() < 2 * NOTE_WAIT);
+    let start = tokio::time::Instant::now();
+    journal.note_forward(&event(Action::Forward)).await;
+    assert_eq!(start.elapsed(), Duration::ZERO);
+    assert!(journal.is_failing());
+    // The disk comes back: both were kept.
+    drop(hung);
+    tokio::time::resume();
+    journal.record(&event(Action::Shutdown)).await.unwrap();
+    assert_eq!(actions(dir.path()), ["forward", "forward", "shutdown"]);
+}
+
+/// The stream's queue overflows and its sink fails: the stream loses the
+/// events and says so, and the journal has every one.
+#[tokio::test]
+async fn what_the_stream_loses_the_journal_keeps() {
+    use crate::events::sinks::{Sink, SinkKind};
+    let dir = tempfile::tempdir().unwrap();
+    let log = Arc::new(EventLog::with_sinks(
+        100,
+        1,
+        vec![Sink::new("syslog", SinkKind::Failing)],
+    ));
+    let (journal, _) = open(dir.path(), &log);
+    // No await in between: the stream's writer cannot run, so its queue of
+    // one overflows.
+    for _ in 0..5 {
+        let e = event(Action::GrantExpired);
+        journal.note(&e);
+        log.emit(e);
+    }
+    assert_eq!(log.dropped_total(), 4);
+    assert!(!log.flush().await.is_complete());
+    assert!(log.sink_failures().iter().any(|(_, n)| *n > 0));
+    journal.seal().await.unwrap();
+    assert_eq!(actions(dir.path()).len(), 5);
+    assert_eq!(journal.failures(), 0);
+}
+
+/// The writer thread is not a Tokio thread. The alarm it raises itself, while
+/// the stream's queue is full and the journal listens for dropped events,
+/// must not end it.
+#[tokio::test]
+async fn the_writer_thread_outlives_an_alarm_the_stream_drops() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = Arc::new(EventLog::with_sinks(100, 1, Vec::new()));
+    let (journal, _) = open(dir.path(), &log);
+    let journal = Arc::new(journal);
+    journal.record_events_dropped();
+    // The test's one thread does not yield here, so the stream's writer
+    // cannot empty its queue of one.
+    log.emit(event(Action::StatusRead));
+    let before = log.dropped_total();
+    journal.fail_writes(true);
+    journal.note(&event(Action::SessionExpire));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while log.dropped_total() == before && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(log.dropped_total() > before, "the alarm was dropped");
+    journal.fail_writes(false);
+    journal.record(&event(Action::Shutdown)).await.unwrap();
+    assert!(actions(dir.path()).contains(&"shutdown".to_string()));
+}
+
+// ── A process that is killed ──────────────────────────────────────────────────
+
+const KILL_DIR: &str = "FW_TEST_KILL_DIR";
+const KILL_AT: &str = "FW_TEST_KILL_AT";
+
+/// Not a test of its own: the process that [`killed_at`] starts and kills.
+/// Without the variables it does nothing.
+#[tokio::test]
+async fn the_process_that_is_killed() {
+    let (Ok(dir), Ok(at)) = (std::env::var(KILL_DIR), std::env::var(KILL_AT)) else {
+        return;
+    };
+    let dir = Path::new(&dir);
+    let (journal, _) = open(&dir.join("audit"), &events());
+    let op = journal
+        .intent(Effect::Widens, &event(Action::KeyCreate))
+        .await
+        .unwrap();
+    std::fs::write(dir.join("change"), b"made").unwrap();
+    if at == "after_the_answer" {
+        journal.outcome(op, &event(Action::KeyCreate)).await;
+        journal.note_forward(&event(Action::Forward)).await;
+    }
+    // The stream's event would be emitted now: the kill comes first.
+    std::fs::write(dir.join("ready"), b"").unwrap();
+    std::thread::sleep(Duration::from_secs(120));
+}
+
+/// Run this test binary as a second process up to `at`, kill it (SIGKILL; on
+/// Windows TerminateProcess), and open its journal as the next start does.
+fn killed_at(dir: &Path, at: &str) -> Recovery {
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "journal::tests::the_process_that_is_killed"])
+        .env(KILL_DIR, dir)
+        .env(KILL_AT, at)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !dir.join("ready").exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let ready = dir.join("ready").exists();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(ready, "the process got to where it is killed");
+    assert!(dir.join("change").exists());
+    open(&dir.join("audit"), &events()).1
+}
+
+#[tokio::test]
+async fn a_process_killed_between_a_change_and_its_outcome_leaves_it_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let recovery = killed_at(dir.path(), "before_the_outcome");
+    assert_eq!(recovery.previous_end, PreviousEnd::Unsealed);
+    assert_eq!(recovery.unknown.len(), 1);
+    assert_eq!(recovery.unknown[0].1["event"]["action"], "key_create");
+    assert_eq!(verify_chain(&dir.path().join("audit")), Ok(()));
+}
+
+#[tokio::test]
+async fn a_process_killed_before_the_streams_event_lost_nothing_of_the_journal() {
+    let dir = tempfile::tempdir().unwrap();
+    let recovery = killed_at(dir.path(), "after_the_answer");
+    assert!(recovery.unknown.is_empty());
+    assert_eq!(
+        actions(&dir.path().join("audit")),
+        ["key_create", "key_create", "forward"]
+    );
+    assert_eq!(verify_chain(&dir.path().join("audit")), Ok(()));
 }

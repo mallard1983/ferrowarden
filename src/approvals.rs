@@ -3161,6 +3161,9 @@ pub struct GateTrace {
     /// How many redaction rules (`ferrowarden_redact`) applied to the answer:
     /// a number, never a rule.
     pub redact_rules: usize,
+    /// The request was about to go out with a credential or a session in it:
+    /// its event goes in the audit journal, whatever the target answered.
+    pub credential_sent: bool,
 }
 
 /// The `approval` detail of a `forward` event that was stopped by the gate, or
@@ -3888,9 +3891,11 @@ fn announce(state: &AppState, ctx: &RequestContext, view: &PendingView, token: &
         state.approvals.note_no_notifier_once();
     }
     let link = state.config.ui.approval_link(&view.id, token.as_str());
-    state
-        .events
-        .emit_with_link(requested_event(ctx, view), link);
+    let event = requested_event(ctx, view);
+    // The journal's record, like every sink's, is without the link. A note
+    // never logs, so it may be made under the lock.
+    state.journal.note(&event);
+    state.events.emit_with_link(event, link);
 }
 
 // ── Events ────────────────────────────────────────────────────────────────────
@@ -4048,15 +4053,15 @@ impl ClearCause {
 
 fn record_cleared(state: &AppState, cleared: Cleared, cause: ClearCause) {
     for v in &cleared.pending {
-        state.events.emit(expired_event(v, cause.as_str()));
+        state.emit_noted(expired_event(v, cause.as_str()));
     }
     // An approved one-shot nobody used: its removal is recorded like a
     // pending approval's, so that every approval can be followed to its end.
     for v in &cleared.approved {
-        state.events.emit(expired_event(v, cause.as_str()));
+        state.emit_noted(expired_event(v, cause.as_str()));
     }
     for g in &cleared.grants {
-        state.events.emit(
+        state.emit_noted(
             SecurityEvent::new(Action::GrantRevoked)
                 .key_named(&g.key_id, &g.key_name)
                 .credentials(&g.items)
@@ -4102,10 +4107,10 @@ pub fn clear_all(state: &AppState, cause: ClearCause) {
 pub fn sweep_once(state: &AppState, now: DateTime<Utc>) {
     let swept = state.approvals.sweep(now);
     for v in swept.expired.iter().chain(&swept.approved) {
-        state.events.emit(expired_event(v, "timeout"));
+        state.emit_noted(expired_event(v, "timeout"));
     }
     for g in &swept.grants {
-        state.events.emit(
+        state.emit_noted(
             SecurityEvent::new(Action::GrantExpired)
                 .key_named(&g.key_id, &g.key_name)
                 .credentials(&g.items)
