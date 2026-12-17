@@ -999,6 +999,43 @@ services:
       - vault-internal
     restart: "no"
 
+  # The audit review tool (`ferrowarden audit verify|show`, #35 part c) of the
+  # image built from this checkout, as a reviewer runs it: with the reader's
+  # credentials and the age identity (secrets-test, read-only), the archive's
+  # store over the internal CA and the first Ferrowarden's journal directory
+  # (the audit directory of its keys volume, read-only, at /journal; the files
+  # are the Ferrowarden user's, hence its uid). The end-to-end test of the archive
+  # runs it (`docker compose run --rm -T archive-review verify --json ...`,
+  # with the endpoint and the rest on the command line). The reader's
+  # credential files are named by the environment and never printed.
+  archive-review:
+    profiles: ["setup"]
+    image: ferrowarden:test
+    build: .
+    user: "999:999"
+    entrypoint: ["/app/ferrowarden", "audit"]
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    environment:
+      FERROWARDEN_AUDIT_READER_ACCESS_KEY_ID_FILE: "/secrets/archive_reader_access_key_id"
+      FERROWARDEN_AUDIT_READER_SECRET_ACCESS_KEY_FILE: "/secrets/archive_reader_secret_access_key"
+    volumes:
+      - ./secrets-test:/secrets:ro
+      - internal-ca-public:/ca-public:ro
+      # Only the journal directory of the volume, not the key file beside it.
+      - type: volume
+        source: ferrowarden-keys
+        target: /journal
+        read_only: true
+        volume:
+          subpath: audit
+    networks:
+      - vault-internal
+    restart: "no"
+
   # Makes the age identity of the archive (a post-quantum one,
   # `age-keygen -pq`) and its recipients file in secrets-test/, once. The
   # identity is what decrypts the archive: Ferrowarden never has it, only the

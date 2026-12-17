@@ -336,5 +336,7 @@ pub fn encrypt(recipients: &[Recipient], plaintext: &[u8]) -> Result<Vec<u8>, Er
     Ok(out)
 }
 
+pub mod decrypt;
+
 #[cfg(test)]
 pub(crate) mod tests;

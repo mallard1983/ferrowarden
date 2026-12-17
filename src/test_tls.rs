@@ -60,7 +60,10 @@ pub async fn serve() -> TlsServer {
 #[derive(Debug, Clone)]
 pub struct Received {
     pub method: String,
+    /// The request target without its query.
     pub path: String,
+    /// The query as sent, without the `?` (empty if none).
+    pub query: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
 }
@@ -74,9 +77,27 @@ impl Received {
     }
 }
 
+/// An answer the [`serve_replies`] server gives: status, headers and body.
+#[derive(Debug, Clone, Default)]
+pub struct Reply {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
 /// Like [`serve`], but every request is read whole (its `Content-Length`
-/// body included) and answered with the status `respond` gives it.
+/// body included) and answered with the status `respond` gives it, and no
+/// body.
 pub async fn serve_handler(respond: Arc<dyn Fn(&Received) -> u16 + Send + Sync>) -> TlsServer {
+    serve_replies(Arc::new(move |r: &Received| Reply {
+        status: respond(r),
+        ..Reply::default()
+    }))
+    .await
+}
+
+/// Like [`serve_handler`], with the whole answer chosen by `respond`.
+pub async fn serve_replies(respond: Arc<dyn Fn(&Received) -> Reply + Send + Sync>) -> TlsServer {
     let (ca, ca_key, ca_params) = make_ca();
     let issuer = Issuer::new(ca_params, ca_key);
     let leaf_key = KeyPair::generate().unwrap();
@@ -119,7 +140,9 @@ pub async fn serve_handler(respond: Arc<dyn Fn(&Received) -> u16 + Send + Sync>)
                 let mut lines = head.split("\r\n");
                 let mut first = lines.next().unwrap_or_default().split(' ');
                 let method = first.next().unwrap_or_default().to_string();
-                let path = first.next().unwrap_or_default().to_string();
+                let target = first.next().unwrap_or_default();
+                let (path, query) = target.split_once('?').unwrap_or((target, ""));
+                let (path, query) = (path.to_string(), query.to_string());
                 let headers: Vec<(String, String)> = lines
                     .filter_map(|l| l.split_once(':'))
                     .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
@@ -139,16 +162,25 @@ pub async fn serve_handler(respond: Arc<dyn Fn(&Received) -> u16 + Send + Sync>)
                     }
                     body.extend_from_slice(&chunk[..n]);
                 }
-                let status = respond(&Received {
+                let reply = respond(&Received {
                     method,
                     path,
+                    query,
                     headers,
                     body,
                 });
-                let reply = format!(
-                    "HTTP/1.1 {status} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                let mut out = format!(
+                    "HTTP/1.1 {} X\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    reply.status,
+                    reply.body.len()
                 );
-                let _ = tls.write_all(reply.as_bytes()).await;
+                for (k, v) in &reply.headers {
+                    out.push_str(&format!("{k}: {v}\r\n"));
+                }
+                out.push_str("\r\n");
+                let mut bytes = out.into_bytes();
+                bytes.extend_from_slice(&reply.body);
+                let _ = tls.write_all(&bytes).await;
                 let _ = tls.shutdown().await;
             });
         }

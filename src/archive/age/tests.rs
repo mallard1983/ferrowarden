@@ -1,195 +1,18 @@
-//! The age encryption checked two ways: a test-only identity decrypts the
-//! age test kit's hybrid vectors (files other implementations made, from
+//! The age encryption checked two ways: the review's decryption
+//! (`decrypt.rs`) decrypts the age test kit's hybrid vectors (files other implementations made, from
 //! c2sp.org/CCTV/age, in `testdata/`), and decrypts what [`encrypt`] makes.
 //! Stock `age` 1.3 decrypting an uploaded segment is in the integration
 //! suite.
 
+pub(crate) use super::decrypt::{Failure, Identity};
 use super::*;
-use aws_lc_rs::agreement::PrivateKey;
-use ml_kem::{Decapsulate, DecapsulationKey768, KeyExport};
 use sha2::Digest as _;
-use shake::{ExtendableOutput, Shake256, Update, XofReader};
 
-/// An `AGE-SECRET-KEY-PQ-1…` identity: the 32-byte seed X-Wing expands.
-pub(crate) struct Identity {
-    mlkem: DecapsulationKey768,
-    x25519: [u8; 32],
-    x25519_public: Vec<u8>,
-}
-
-impl Identity {
-    fn parse(s: &str) -> Self {
-        let (hrp, seed) = bech32::decode(s).expect("bech32");
-        assert_eq!(hrp, "age-secret-key-pq-");
-        Self::from_seed(&seed)
-    }
-
-    pub(crate) fn from_seed(seed: &[u8]) -> Self {
-        assert_eq!(seed.len(), 32);
-        let mut expanded = [0u8; 96];
-        let mut xof = Shake256::default();
-        xof.update(seed);
-        xof.finalize_xof().read(&mut expanded);
-        let mlkem = DecapsulationKey768::from_seed(
-            ml_kem::Seed::try_from(&expanded[..64]).expect("64 bytes"),
-        );
-        let x25519: [u8; 32] = expanded[64..].try_into().unwrap();
-        let x25519_public = PrivateKey::from_private_key(&X25519, &x25519)
-            .unwrap()
-            .compute_public_key()
-            .unwrap()
-            .as_ref()
-            .to_vec();
-        Self {
-            mlkem,
-            x25519,
-            x25519_public,
-        }
-    }
-
-    pub(crate) fn recipient(&self) -> Recipient {
-        let mut bytes = self.mlkem.encapsulation_key().to_bytes().to_vec();
-        bytes.extend_from_slice(&self.x25519_public);
-        Recipient::from_bytes(&bytes).unwrap()
-    }
-
-    /// HPKE `OpenBase` of one stanza: `Ok(None)` when it is not for this
-    /// identity, `Err` for a stanza that breaks the format.
-    fn unwrap(&self, args: &[&str], body: &[u8]) -> Result<Option<Vec<u8>>, Failure> {
-        if args.first() != Some(&STANZA_TYPE) {
-            return Ok(None);
-        }
-        if args.len() != 2 {
-            return Err(Failure::Header);
-        }
-        let enc = STANDARD_NO_PAD
-            .decode(args[1])
-            .map_err(|_| Failure::Header)?;
-        if enc.len() != ENC_LEN || body.len() != 32 {
-            return Err(Failure::Header);
-        }
-        let (ct_m, ct_x) = enc.split_at(MLKEM_CT_LEN);
-        let ss_m = self
-            .mlkem
-            .decapsulate(&ml_kem::ml_kem_768::Ciphertext::try_from(ct_m).unwrap());
-        // An all-zero X25519 result is refused, and is a header failure.
-        let ss_x = agreement::agree(
-            &PrivateKey::from_private_key(&X25519, &self.x25519).unwrap(),
-            UnparsedPublicKey::new(&X25519, ct_x),
-            Failure::Header,
-            |k| Ok(k.to_vec()),
-        )?;
-        let ss = combine(ss_m.as_slice(), &ss_x, ct_x, &self.x25519_public);
-        let (key, nonce) = key_schedule(&ss);
-        let mut buf = body.to_vec();
-        match aead(key.as_ref()).unwrap().open_in_place(
-            Nonce::assume_unique_for_key(nonce),
-            Aad::empty(),
-            &mut buf,
-        ) {
-            Ok(file_key) => Ok(Some(file_key.to_vec())),
-            Err(_) => Ok(None),
-        }
-    }
-}
-
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-pub(crate) enum Failure {
-    Header,
-    NoMatch,
-    Payload,
-}
-
-/// Decrypt a binary age file: the file key and the plaintext.
+/// The file key and the plaintext, with one identity: the shape the
+/// test kit's vectors check.
 pub(crate) fn decrypt(identity: &Identity, file: &[u8]) -> Result<(Vec<u8>, Vec<u8>), Failure> {
-    let mut lines = Vec::new();
-    let mut at = 0;
-    // The header: lines up to and including the MAC line.
-    loop {
-        let end = file[at..]
-            .iter()
-            .position(|&b| b == b'\n')
-            .ok_or(Failure::Header)?;
-        let line = std::str::from_utf8(&file[at..at + end]).map_err(|_| Failure::Header)?;
-        lines.push((at, line));
-        at += end + 1;
-        if line.starts_with("---") {
-            break;
-        }
-    }
-    if lines[0].1 != "age-encryption.org/v1" {
-        return Err(Failure::Header);
-    }
-    let mut file_key = None;
-    let mut i = 1;
-    let mut stanzas = 0;
-    while lines[i].1.starts_with("-> ") {
-        let args: Vec<&str> = lines[i].1[3..].split(' ').collect();
-        if args.iter().any(|a| a.is_empty()) {
-            return Err(Failure::Header);
-        }
-        i += 1;
-        let mut body = String::new();
-        loop {
-            let line = lines.get(i).ok_or(Failure::Header)?.1;
-            if line.starts_with("---") || line.starts_with("-> ") || line.len() > 64 {
-                return Err(Failure::Header);
-            }
-            body.push_str(line);
-            i += 1;
-            if line.len() < 64 {
-                break;
-            }
-        }
-        let body = STANDARD_NO_PAD.decode(&body).map_err(|_| Failure::Header)?;
-        stanzas += 1;
-        if let Some(key) = identity.unwrap(&args, &body)? {
-            file_key.get_or_insert(key);
-        }
-    }
-    if stanzas == 0 || i != lines.len() - 1 {
-        return Err(Failure::Header);
-    }
-    let file_key = file_key.ok_or(Failure::NoMatch)?;
-    if file_key.len() != FILE_KEY_LEN {
-        return Err(Failure::Header);
-    }
-    let (mac_at, mac_line) = lines[i];
-    let mac = mac_line
-        .strip_prefix("--- ")
-        .and_then(|m| STANDARD_NO_PAD.decode(m).ok())
-        .ok_or(Failure::Header)?;
-    if mac != header_mac(&file_key, &file[..mac_at + 3]) {
-        return Err(Failure::Header);
-    }
-
-    let payload = &file[at..];
-    if payload.len() < PAYLOAD_NONCE_LEN {
-        return Err(Failure::Payload);
-    }
-    let (nonce, chunks) = payload.split_at(PAYLOAD_NONCE_LEN);
-    let key = aead(hkdf32(Some(nonce), &file_key, b"payload").as_ref()).unwrap();
-    let mut plaintext = Vec::new();
-    let sealed: Vec<&[u8]> = chunks.chunks(CHUNK + 16).collect();
-    if sealed.is_empty() {
-        return Err(Failure::Payload);
-    }
-    for (n, chunk) in sealed.iter().enumerate() {
-        let last = n == sealed.len() - 1;
-        let mut buf = chunk.to_vec();
-        let open = key
-            .open_in_place(
-                Nonce::assume_unique_for_key(chunk_nonce(n as u64, last)),
-                Aad::empty(),
-                &mut buf,
-            )
-            .map_err(|_| Failure::Payload)?;
-        if open.is_empty() && !(last && n == 0) {
-            return Err(Failure::Payload);
-        }
-        plaintext.extend_from_slice(open);
-    }
-    Ok((file_key, plaintext))
+    super::decrypt::decrypt_with_key(std::slice::from_ref(identity), file)
+        .map(|(key, plaintext)| (key.to_vec(), plaintext))
 }
 
 fn unhex(s: &str) -> Vec<u8> {
@@ -275,7 +98,7 @@ fn the_age_test_kit_hybrid_vectors_decrypt_as_expected() {
                 .find_map(|l| l.strip_prefix(&format!("{key}: ")))
                 .map(str::to_string)
         };
-        let identity = Identity::parse(&field("identity").unwrap());
+        let identity = Identity::parse(&field("identity").unwrap()).unwrap();
         let got = decrypt(&identity, file);
         match field("expect").unwrap().as_str() {
             "success" => {
@@ -302,7 +125,8 @@ fn the_test_kit_identity_gives_the_recipient_age_keygen_prints() {
     // from it: the recipient encoding round-trips.
     let identity = Identity::parse(
         "AGE-SECRET-KEY-PQ-1HZLGZUPT4ETPKDEV8HSGFDCYZ4E522W0A7PU2LHT8EH9W6YLNC3SW78XKG",
-    );
+    )
+    .unwrap();
     let recipient = identity.recipient();
     let encoded = recipient.encode();
     assert!(encoded.starts_with("age1pq1"));
@@ -315,9 +139,9 @@ fn the_test_kit_identity_gives_the_recipient_age_keygen_prints() {
 
 #[test]
 fn what_encrypt_makes_decrypts_for_every_recipient() {
-    let a = Identity::from_seed(&[1u8; 32]);
-    let b = Identity::from_seed(&[2u8; 32]);
-    let other = Identity::from_seed(&[3u8; 32]);
+    let a = Identity::from_seed(&[1u8; 32]).unwrap();
+    let b = Identity::from_seed(&[2u8; 32]).unwrap();
+    let other = Identity::from_seed(&[3u8; 32]).unwrap();
     for len in [0usize, 1, CHUNK - 1, CHUNK, CHUNK + 1, 3 * CHUNK + 17] {
         let plaintext: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
         let file = encrypt(&[a.recipient(), b.recipient()], &plaintext).unwrap();
@@ -331,7 +155,7 @@ fn what_encrypt_makes_decrypts_for_every_recipient() {
 
 #[test]
 fn a_changed_byte_anywhere_is_caught() {
-    let id = Identity::from_seed(&[7u8; 32]);
+    let id = Identity::from_seed(&[7u8; 32]).unwrap();
     let file = encrypt(&[id.recipient()], b"one journal segment\n").unwrap();
     let header_end = file.windows(4).position(|w| w == b"--- ").unwrap();
     for at in [5, 30, header_end + 10, file.len() - 3] {
@@ -345,7 +169,7 @@ fn a_changed_byte_anywhere_is_caught() {
 
 #[test]
 fn recipients_that_are_not_post_quantum_or_not_valid_are_refused() {
-    let id = Identity::from_seed(&[9u8; 32]);
+    let id = Identity::from_seed(&[9u8; 32]).unwrap();
     let good = id.recipient().encode();
     for bad in [
         // An X25519 recipient (the age spec's example).
@@ -369,9 +193,51 @@ fn recipients_that_are_not_post_quantum_or_not_valid_are_refused() {
 
 #[test]
 fn the_short_form_shows_the_ends_only() {
-    let r = Identity::from_seed(&[4u8; 32]).recipient();
+    let r = Identity::from_seed(&[4u8; 32]).unwrap().recipient();
     let short = r.short();
     assert!(short.starts_with("age1pq1"));
     assert!(short.chars().count() < 30);
     assert_eq!(format!("{r:?}"), format!("Recipient({short})"));
+}
+
+#[test]
+fn an_identity_file_takes_comments_and_refuses_what_is_not_a_pq_identity() {
+    let seed = crate::test_values::random_bytes::<32>();
+    let line = bech32::encode("age-secret-key-pq-", &seed).to_ascii_uppercase();
+    let file = format!("# created: now\n# public key: ...\n\n{line}\n");
+    let ids = Identity::parse_file(&file).unwrap();
+    assert_eq!(ids.len(), 1);
+    assert_eq!(
+        ids[0].recipient(),
+        Identity::from_seed(&seed).unwrap().recipient()
+    );
+    // The secret never shows in a debug print.
+    assert_eq!(format!("{:?}", ids[0]), "Identity([redacted])");
+
+    assert!(Identity::parse_file("# nothing\n\n").is_err());
+    // An X25519 identity (made here, as age-keygen without -pq would).
+    let x25519 = bech32::encode("age-secret-key-", &crate::test_values::random_bytes::<32>())
+        .to_ascii_uppercase();
+    let err = Identity::parse_file(&format!("{x25519}\n"))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("post-quantum"), "{err}");
+    let err = Identity::parse_file("\nnot a key\n")
+        .unwrap_err()
+        .to_string();
+    assert!(err.starts_with("line 2:"), "{err}");
+    // A recipient is not an identity.
+    let r = ids[0].recipient().encode();
+    assert!(Identity::parse(&r).is_err());
+}
+
+#[test]
+fn any_of_several_identities_decrypts() {
+    let a = Identity::from_seed(&crate::test_values::random_bytes::<32>()).unwrap();
+    let b = Identity::from_seed(&crate::test_values::random_bytes::<32>()).unwrap();
+    let file = encrypt(&[b.recipient()], b"segment").unwrap();
+    assert_eq!(
+        super::decrypt::decrypt(&[a, b], &file).unwrap(),
+        b"segment".to_vec()
+    );
 }

@@ -141,6 +141,7 @@ pub const DEPLOYMENT_NAMES: &[&str] = &[
     "archive-setup",
     "archive-aws",
     "archive-keygen",
+    "archive-review",
     "age-tools",
     // Volumes.
     "vaultwarden-data",
