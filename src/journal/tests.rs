@@ -717,6 +717,36 @@ async fn notes_cannot_crowd_out_a_change_and_a_lost_one_is_counted() {
     assert_eq!(reported, 1);
 }
 
+/// A segment is only ended between batches, so a batch is bounded in bytes
+/// too: large records that waited together are several.
+#[test]
+fn a_batch_is_bounded_in_records_and_in_bytes() {
+    let batches = |count: usize, size: usize| {
+        let (queue, jobs) = std::sync::mpsc::channel();
+        for _ in 0..count {
+            let job = Job::Append(Append {
+                kind: Kind::Event,
+                op: None,
+                action: Action::SessionExpire,
+                value: json!("x".repeat(size)),
+                note: true,
+                reply: None,
+            });
+            queue.send(job).unwrap();
+        }
+        let (reply, _answer) = oneshot::channel();
+        queue.send(Job::Seal { reply }).unwrap();
+        let (mut next, mut sizes) = (None, Vec::new());
+        while let Some(Job::Append(first)) = next.take().or_else(|| jobs.try_recv().ok()) {
+            sizes.push(gather(first, &jobs, &mut next).len());
+        }
+        sizes
+    };
+    assert_eq!(batches(300, 10), [256, 44]);
+    assert_eq!(batches(10, BATCH_MAX_BYTES / 4), [4, 4, 2]);
+    assert_eq!(batches(2, 2 * BATCH_MAX_BYTES), [1, 1]);
+}
+
 #[tokio::test]
 async fn a_batch_that_fails_leaves_no_record_and_every_one_is_counted() {
     let dir = tempfile::tempdir().unwrap();

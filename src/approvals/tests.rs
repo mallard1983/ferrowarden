@@ -3638,3 +3638,20 @@ fn a_one_shot_approved_for_later_is_kept_until_then_and_its_usual_lifetime_after
         Use::Missing
     ));
 }
+
+/// A clear that comes between the end of a grant's minutes and the sweep
+/// says what ended it: the minutes.
+#[test]
+fn a_cleared_grant_whose_minutes_had_run_out_expired() {
+    let s = store();
+    let ask = Ask::new("k1", "https://pve.example.com:8006/x");
+    let (id, _, _g) = pending_id(ask.check(&s, &["a"], &cfg(), t0()));
+    approve(&s, &id, 1, t0());
+    let cleared = s.clear_key("k1");
+    let grant = &cleared.grants[0];
+    let just_before = grant.expires - chrono::Duration::milliseconds(1);
+    let revoked = cleared_grant_event(grant, ClearCause::KeyRevoke, just_before);
+    assert_eq!(revoked.event.action, Action::GrantRevoked);
+    let expired = cleared_grant_event(grant, ClearCause::KeyRevoke, grant.expires);
+    assert_eq!(expired.event.action, Action::GrantExpired);
+}

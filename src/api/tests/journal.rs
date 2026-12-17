@@ -233,10 +233,14 @@ async fn a_forward_whose_target_does_not_answer_is_journaled_too() {
     let dir = tempfile::tempdir().unwrap();
     let up = service().await;
     let (app, state, _, token) = forwarding(dir.path(), &up).await;
-    // A port nobody listens on, for which the credential is good.
-    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let gone = format!("http://{}", free.local_addr().unwrap());
-    drop(free);
+    // A target the credential is good for, which hangs up on every caller.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gone = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((caller, _)) = listener.accept().await {
+            drop(caller);
+        }
+    });
     {
         let mut creds = state.credentials.write().await;
         creds.insert(
@@ -255,6 +259,55 @@ async fn a_forward_whose_target_does_not_answer_is_journaled_too() {
     let journaled = of_kind(&all, "event", "forward");
     assert_eq!(journaled.len(), 1);
     assert_eq!(journaled[0]["event"]["event"]["outcome"], "failure");
+}
+
+/// A placeholder in a part that is not sent on: no credential went out.
+#[tokio::test]
+async fn a_placeholder_that_is_not_sent_is_not_journaled() {
+    let dir = tempfile::tempdir().unwrap();
+    let up = service().await;
+    let (app, _, _, token) = forwarding(dir.path(), &up).await;
+    for headers in [
+        json!({"X-FW-Test": "{{vault:svc}}"}),
+        json!({"Range": "{{vault:svc}}"}),
+        json!({"Connection": "X-Mine", "X-Mine": "{{vault:svc}}"}),
+    ] {
+        let mut body = with_credential(&up);
+        body["request"]["headers"] = headers;
+        assert_eq!(fwd(&app, &token, body).await.0, StatusCode::OK);
+    }
+    assert!(of_kind(&records(dir.path()), "event", "forward").is_empty());
+    // With one that is sent beside it, it is.
+    let mut body = with_credential(&up);
+    body["request"]["headers"]["X-FW-Test"] = json!("{{vault:svc}}");
+    assert_eq!(fwd(&app, &token, body).await.0, StatusCode::OK);
+    assert_eq!(of_kind(&records(dir.path()), "event", "forward").len(), 1);
+}
+
+#[test]
+fn a_credential_is_sent_in_the_url_the_body_or_a_header_that_goes_out() {
+    use crate::proxy::forward::{sends_a_credential, ProxyRequest, ZeroizingHeaders};
+    let sends = |request: serde_json::Value| {
+        let req: ProxyRequest = serde_json::from_value(request).unwrap();
+        let headers: ZeroizingHeaders = req
+            .headers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone().into()))
+            .collect();
+        sends_a_credential(&req, &headers)
+    };
+    let get = |url: &str| json!({"method": "GET", "url": url});
+    assert!(!sends(get("https://a.example.com/x#y")));
+    assert!(sends(get("https://a.example.com/{{vault:svc}}")));
+    assert!(sends(get("https://a.example.com/?q={{vault:svc}}#y")));
+    assert!(sends(get(
+        "https://a.example.com/{{vault:svc}}#{{vault:svc}}"
+    )));
+    assert!(!sends(get("https://a.example.com/#{{vault:svc}}")));
+    let post = |body: serde_json::Value| json!({"method": "POST", "url": "https://a.example.com/", "body": body});
+    assert!(sends(post(json!("x={{session:one}}"))));
+    assert!(sends(post(json!({"a": ["{{vault:svc}}"]}))));
+    assert!(!sends(post(json!({"a": "b"}))));
 }
 
 #[tokio::test]

@@ -940,7 +940,7 @@ async fn run_forward(
         tls: state.forward_tls.clone(),
     };
 
-    gate.credential_sent = !used.vault.is_empty() || !used.sessions.is_empty();
+    gate.credential_sent = crate::proxy::forward::sends_a_credential(req, &subst_headers);
     let up = send_request(
         &req.method,
         &subst_target,

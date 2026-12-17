@@ -4051,7 +4051,26 @@ impl ClearCause {
     }
 }
 
+fn grant_event(action: Action, g: &GrantView) -> SecurityEvent {
+    SecurityEvent::new(action)
+        .key_named(&g.key_id, &g.key_name)
+        .credentials(&g.items)
+        .detail("grant_id", g.id.as_str())
+        .detail("approval_id", g.approval_id.as_str())
+        .detail("host", g.host.as_str())
+}
+
+/// What ended a grant that a clear removed: the clear, unless its minutes
+/// had run out before and the sweep had not come by yet.
+fn cleared_grant_event(g: &GrantView, cause: ClearCause, now: DateTime<Utc>) -> SecurityEvent {
+    if g.expires <= now {
+        return grant_event(Action::GrantExpired, g);
+    }
+    grant_event(Action::GrantRevoked, g).detail("cause", cause.as_str())
+}
+
 fn record_cleared(state: &AppState, cleared: Cleared, cause: ClearCause) {
+    let now = Utc::now();
     for v in &cleared.pending {
         state.emit_noted(expired_event(v, cause.as_str()));
     }
@@ -4061,15 +4080,7 @@ fn record_cleared(state: &AppState, cleared: Cleared, cause: ClearCause) {
         state.emit_noted(expired_event(v, cause.as_str()));
     }
     for g in &cleared.grants {
-        state.emit_noted(
-            SecurityEvent::new(Action::GrantRevoked)
-                .key_named(&g.key_id, &g.key_name)
-                .credentials(&g.items)
-                .detail("grant_id", g.id.as_str())
-                .detail("approval_id", g.approval_id.as_str())
-                .detail("host", g.host.as_str())
-                .detail("cause", cause.as_str()),
-        );
+        state.emit_noted(cleared_grant_event(g, cause, now));
     }
 }
 
@@ -4110,14 +4121,7 @@ pub fn sweep_once(state: &AppState, now: DateTime<Utc>) {
         state.emit_noted(expired_event(v, "timeout"));
     }
     for g in &swept.grants {
-        state.emit_noted(
-            SecurityEvent::new(Action::GrantExpired)
-                .key_named(&g.key_id, &g.key_name)
-                .credentials(&g.items)
-                .detail("grant_id", g.id.as_str())
-                .detail("approval_id", g.approval_id.as_str())
-                .detail("host", g.host.as_str()),
-        );
+        state.emit_noted(grant_event(Action::GrantExpired, g));
     }
 }
 

@@ -117,6 +117,11 @@ const NOTE_WAIT: Duration = Duration::from_secs(2);
 /// The most records written with one sync.
 const BATCH_MAX: usize = 256;
 
+/// A batch takes no more records once their events are this many bytes
+/// together. A segment is only ended between batches, so this bounds how far
+/// one passes [`SEGMENT_MAX_BYTES`]: the review tool refuses one much larger.
+const BATCH_MAX_BYTES: usize = 4 * 1024 * 1024;
+
 /// The lock file in the journal directory.
 pub const LOCK_FILE: &str = "journal.lock";
 
@@ -855,6 +860,28 @@ impl Journal {
     }
 }
 
+/// `first` and the records that wait behind it, up to [`BATCH_MAX`] and
+/// [`BATCH_MAX_BYTES`]. A job that is not a record ends the batch and is put
+/// in `next`.
+fn gather(first: Append, jobs: &Receiver<Job>, next: &mut Option<Job>) -> Vec<Append> {
+    let mut bytes = encoded_len(&first.value);
+    let mut batch = vec![first];
+    while batch.len() < BATCH_MAX && bytes < BATCH_MAX_BYTES {
+        match jobs.try_recv() {
+            Ok(Job::Append(more)) => {
+                bytes += encoded_len(&more.value);
+                batch.push(more);
+            }
+            Ok(other) => {
+                *next = Some(other);
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    batch
+}
+
 /// The writer thread: the jobs in the order they were queued, until the
 /// journal is dropped. The records that wait together are written with one
 /// sync. The health is set after each write, so it follows the order of the
@@ -868,17 +895,7 @@ fn run_writer(writer: &Mutex<Writer>, health: &Health, alarm: &Alarm, jobs: &Rec
         let mut batch = Vec::new();
         let (result, reply) = match job {
             Job::Append(first) => {
-                batch.push(first);
-                while batch.len() < BATCH_MAX {
-                    match jobs.try_recv() {
-                        Ok(Job::Append(more)) => batch.push(more),
-                        Ok(other) => {
-                            next = Some(other);
-                            break;
-                        }
-                        Err(_) => break,
-                    }
-                }
+                batch = gather(first, jobs, &mut next);
                 let notes = batch.iter().filter(|a| a.note).count();
                 health.notes.fetch_sub(notes, Ordering::AcqRel);
                 (w.append(&batch), None)
@@ -920,6 +937,27 @@ fn run_writer(writer: &Mutex<Writer>, health: &Health, alarm: &Alarm, jobs: &Rec
             let _ = reply.send(result);
         }
         alarm.report_lost_note();
+    }
+}
+
+/// How many bytes `value` is as JSON, without writing it anywhere.
+fn encoded_len(value: &Value) -> usize {
+    struct Count(usize);
+    impl Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    // A value that cannot be written ends the batch: the write itself will
+    // say what is wrong with it.
+    match serde_json::to_writer(&mut count, value) {
+        Ok(()) => count.0,
+        Err(_) => BATCH_MAX_BYTES,
     }
 }
 

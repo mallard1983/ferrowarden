@@ -13,6 +13,7 @@ use zeroize::Zeroizing;
 
 use crate::error::{FerroError, FerroResult};
 use crate::net::{BlockedTarget, TargetPolicy};
+use crate::proxy::placeholder::{collect_json, scan, Collected};
 use crate::proxy::scrub::{
     cards, name_holds_secret, scrub_bytes_with, scrub_json_body, scrub_response_with, Secret,
 };
@@ -264,6 +265,63 @@ fn is_dropped_request_header(lower: &str) -> bool {
     matches!(lower, "accept-encoding" | "range" | "if-range")
 }
 
+/// Which of a request's headers are sent on. The Ferrowarden-internal ones
+/// (`x-fw-*`) are not, nor the hop-by-hop ones (this is an ordinary forward,
+/// not a tunnel): the fixed ones, and any the request's `Connection` header
+/// names; nor those of [`is_dropped_request_header`].
+struct SentHeaders {
+    nominated: Vec<String>,
+}
+
+impl SentHeaders {
+    fn of(substituted: &ZeroizingHeaders) -> Self {
+        Self {
+            nominated: connection_nominated(
+                substituted
+                    .iter()
+                    .filter(|(k, _)| k.eq_ignore_ascii_case("connection"))
+                    .map(|(_, v)| v.as_str()),
+            ),
+        }
+    }
+
+    fn sends(&self, name: &str) -> bool {
+        let lower = name.to_ascii_lowercase();
+        !(lower.starts_with("x-fw-")
+            || is_hop_by_hop(&lower)
+            || is_dropped_request_header(&lower)
+            || self.nominated.contains(&lower))
+    }
+}
+
+/// Whether a part of `req` that reaches the target has a placeholder in it,
+/// so that a credential goes out. A header that is not sent on does not
+/// count, nor does the URL's fragment. `substituted` is the headers as
+/// [`send_request`] gets them.
+pub fn sends_a_credential(req: &ProxyRequest, substituted: &ZeroizingHeaders) -> bool {
+    // What cannot be read counts: a record too many, not one too few.
+    let holds = |text: &str| scan(text).map_or(true, |found| !found.is_empty());
+    let sent = SentHeaders::of(substituted);
+    let in_headers = req
+        .headers
+        .iter()
+        .any(|(name, value)| sent.sends(name) && holds(value));
+    let in_body = req.body.as_ref().is_some_and(|body| {
+        let mut found = Collected::default();
+        collect_json(body, &mut found).is_err()
+            || !found.vault.is_empty()
+            || !found.sessions.is_empty()
+    });
+    // The first placeholder of the URL is sent unless the fragment has begun
+    // before it. A `#` inside a placeholder is part of its name.
+    let in_url = scan(&req.url).map_or(true, |found| {
+        found
+            .first()
+            .is_some_and(|first| !req.url[..first.start].contains('#'))
+    });
+    in_headers || in_body || in_url
+}
+
 /// Send a fully-substituted request to its target and read the whole answer.
 ///
 /// `target` is the parsed URL with credentials already substituted; it has
@@ -298,25 +356,12 @@ pub async fn send_request(
 
     let mut req = client.request(method, target.clone());
 
-    // Apply substituted headers. The Ferrowarden agent key header is never
-    // forwarded — it only exists on the outer ferrowarden request. Neither
-    // are hop-by-hop headers (this is an ordinary forward, not a tunnel):
-    // the fixed ones, and any the request's `Connection` header names.
-    let nominated = connection_nominated(
-        substituted_headers
-            .iter()
-            .filter(|(k, _)| k.eq_ignore_ascii_case("connection"))
-            .map(|(_, v)| v.as_str()),
-    );
+    // Apply substituted headers, `Authorization` with the real credential
+    // value among them. The Ferrowarden agent key header is never forwarded:
+    // it only exists on the outer request.
+    let sent_headers = SentHeaders::of(&substituted_headers);
     for (key, value) in substituted_headers {
-        let lower = key.to_ascii_lowercase();
-        // Drop ferrowarden-internal headers (x-fw-*) — forward everything else
-        // including Authorization which now contains the real credential value
-        if lower.starts_with("x-fw-")
-            || is_hop_by_hop(&lower)
-            || is_dropped_request_header(&lower)
-            || nominated.contains(&lower)
-        {
+        if !sent_headers.sends(&key) {
             continue;
         }
         // The value itself goes to the HTTP library, not a copy of it: the

@@ -754,6 +754,12 @@ fn the_result_serializes_without_a_value() {
 
 // ── The store ─────────────────────────────────────────────────────────────────
 
+/// A lifetime for [`put`], which counts from the tests' fixed [`now`], that
+/// has not run out by the real clock: what a clear by the server looks at.
+fn live_today() -> i64 {
+    (Utc::now() - now()).num_seconds() + 1000
+}
+
 fn put(store: &SessionStore, key: &str, name: &str, value: &str, url: &str, ttl: i64) {
     let o = origin(url);
     let owner = Owner {
@@ -937,7 +943,8 @@ fn a_session_expires_when_looked_up_and_is_removed_by_the_sweep() {
         [Removed {
             key_id: "k1".into(),
             key_name: "name-of-k1".into(),
-            name: "short".into()
+            name: "short".into(),
+            expired: true
         }]
     );
     assert_eq!(store.values_for_key("k1").len(), 1);
@@ -1012,17 +1019,17 @@ fn removing_and_clearing() {
     assert!(!store.remove("k1", "b", now()));
     assert_eq!(store.list("k2", now()).len(), 1);
 
-    let removed = store.clear_key("k1");
+    let removed = store.clear_key("k1", now());
     assert_eq!(removed.len(), 1);
     assert_eq!(removed[0].name, "a");
     assert_eq!(removed[0].key_name, "name-of-k1");
     assert_eq!(store.active(now()), 2);
-    assert!(store.clear_key("k1").is_empty());
+    assert!(store.clear_key("k1", now()).is_empty());
 
-    let all = store.clear_all();
+    let all = store.clear_all(now());
     assert_eq!(all.len(), 2);
     assert_eq!(store.active(now()), 0);
-    assert!(store.clear_all().is_empty());
+    assert!(store.clear_all(now()).is_empty());
 }
 
 #[test]
@@ -1107,7 +1114,7 @@ fn delete_and_expire_events_name_the_key_and_the_session() {
         "b",
         "value-bbbb",
         "https://a.example.com",
-        1000,
+        live_today(),
     );
     put(
         &state.sessions,
@@ -1115,7 +1122,7 @@ fn delete_and_expire_events_name_the_key_and_the_session() {
         "c",
         "value-cccc",
         "https://a.example.com",
-        1000,
+        live_today(),
     );
 
     sweep_once(&state, now() + secs(11));
@@ -1175,7 +1182,7 @@ fn locking_the_vault_clears_every_session() {
         "a",
         "value-aaaa",
         "https://a.example.com",
-        1000,
+        live_today(),
     );
     let rt = tokio::runtime::Builder::new_current_thread()
         .build()
@@ -1215,7 +1222,7 @@ fn a_capture_from_before_a_vault_lock_is_not_stored_into_the_next_unlock() {
         bound: &[],
     };
     // The vault is locked while the login request is out.
-    store.clear_all();
+    store.clear_all(now());
     assert_ne!(store.generation(), started);
 
     let value = crate::test_values::random_secret();
@@ -1590,4 +1597,36 @@ fn a_capture_with_no_expiry_still_has_an_event_that_names_no_expiry() {
     .unwrap();
     assert_eq!(event["event"]["outcome"], "success");
     assert!(event["ferrowarden"]["details"].get("expires_at").is_none());
+}
+
+/// A clear that comes between a session's expiry and the sweep says what
+/// ended it: the expiry.
+#[test]
+fn a_clear_knows_the_sessions_that_had_already_expired() {
+    let store = SessionStore::default();
+    put(
+        &store,
+        "k1",
+        "short",
+        &crate::test_values::random_secret(),
+        "https://a.example.com",
+        10,
+    );
+    put(
+        &store,
+        "k1",
+        "long",
+        &crate::test_values::random_secret(),
+        "https://a.example.com",
+        100,
+    );
+    let ended: Vec<(String, bool)> = store
+        .clear_key("k1", now() + secs(10))
+        .into_iter()
+        .map(|r| (r.name, r.expired))
+        .collect();
+    assert_eq!(
+        ended,
+        [("long".to_string(), false), ("short".to_string(), true)]
+    );
 }
