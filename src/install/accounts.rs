@@ -290,6 +290,47 @@ impl Accounts {
         gid: u32,
         max_entries: usize,
     ) -> Result<bool, ()> {
+        self.any_task(fs, proc_root, max_entries, &mut |status| {
+            status.gids.contains(&gid) || status.groups.contains(&gid)
+        })
+    }
+
+    /// Adds to each of `users` (from [`Self::run_ids`]) the groups that its
+    /// live tasks hold, whatever the account files say now. `Err` as for
+    /// [`Self::process_holds`].
+    // For `ferrowarden-compose`, which shares this file with the installer.
+    #[allow(dead_code)]
+    pub(crate) fn add_live_groups(
+        &self,
+        fs: &Fs,
+        proc_root: &Path,
+        max_entries: usize,
+        users: &mut [RunIds],
+    ) -> Result<(), ()> {
+        self.any_task(fs, proc_root, max_entries, &mut |status| {
+            for user in users.iter_mut() {
+                if status.uids.iter().any(|u| user.owns(*u)) {
+                    for gid in status.gids.iter().chain(&status.groups) {
+                        if !user.gids.contains(gid) {
+                            user.gids.push(*gid);
+                        }
+                    }
+                }
+            }
+            false
+        })
+        .map(|_| ())
+    }
+
+    /// Whether `is` holds for a live task of a run user. It is asked about
+    /// each in turn, until it does.
+    fn any_task(
+        &self,
+        fs: &Fs,
+        proc_root: &Path,
+        max_entries: usize,
+        is: &mut dyn FnMut(&Status) -> bool,
+    ) -> Result<bool, ()> {
         let names = fs.list_plain(proc_root, max_entries).map_err(|_| ())?;
         let mut tasks_left = max_entries;
         for name in names {
@@ -313,9 +354,7 @@ impl Accounts {
                     Err(_) => return Err(()),
                 };
                 let status = parse_status(&bytes).ok_or(())?;
-                if status.uids.iter().any(|u| self.is_run_uid(*u))
-                    && (status.gids.contains(&gid) || status.groups.contains(&gid))
-                {
+                if status.uids.iter().any(|u| self.is_run_uid(*u)) && is(&status) {
                     return Ok(true);
                 }
             }
@@ -560,6 +599,28 @@ mod tests {
             let text = status([id; 4], [1; 4], &[g]);
             assert_eq!(holds(&[("10", Some(&text))], g), Ok(want), "case {case}");
         }
+    }
+
+    #[test]
+    fn the_groups_of_live_tasks_are_added_to_their_user_only() {
+        let a = accounts_with_subuid();
+        let mut users = a.run_ids();
+        let has = |users: &[RunIds], uid: u32, gid: u32| {
+            users.iter().any(|u| u.uid == uid && u.in_group(gid))
+        };
+        let of_run_user = status([2002; 4], [1; 4], &[7777]);
+        let of_other = status([1000; 4], [1; 4], &[8888]);
+        let (_d, fs) = proc_tree(&[("10", Some(&of_run_user)), ("11", Some(&of_other))]);
+        assert!(!has(&users, 2002, 7777));
+        a.add_live_groups(&fs, Path::new("/proc"), 1000, &mut users)
+            .unwrap();
+        assert!(has(&users, 2002, 7777));
+        assert!(!has(&users, 2001, 7777));
+        assert!(users.iter().all(|u| !u.in_group(8888)));
+        let (_d, fs) = proc_tree(&[("10", Some("garbage\n"))]);
+        assert!(a
+            .add_live_groups(&fs, Path::new("/proc"), 1000, &mut users)
+            .is_err());
     }
 
     #[test]

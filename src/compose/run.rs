@@ -47,6 +47,8 @@ const INPUT_TIME: Duration = Duration::from_secs(30);
 const LOCK_TIME: Duration = Duration::from_secs(30);
 /// The shortest value that is searched for: the scrubber's.
 const MIN_SECRET: usize = 4;
+/// The most processes, and the most tasks, that are looked at.
+const MAX_TASKS: usize = 200_000;
 /// The most bytes of the record of a project's volumes.
 const MAX_HELD: usize = 1024 * 1024;
 /// The most bytes of a registration.
@@ -221,6 +223,7 @@ fn read_input(fd: RawFd) -> Result<Input, Refusal> {
 
 /// The host as this call found it.
 struct Host {
+    accounts: Accounts,
     users: Vec<RunIds>,
     mounts: Mounts,
     lists: Vec<ProtectedList>,
@@ -348,11 +351,19 @@ fn call(
     let lists = helper.state_subdir("lists")?;
     list::adopt(&lists, &ticket.target, ticket.list_rev, &sent)
         .map_err(|_| Refusal(reason::LIST_NOT_ADOPTED))?;
-    let host = helper.host(&lists)?;
+    let mut host = helper.host(&lists)?;
 
     helper.recheck(&host, removed)?;
     if let (Some((reg, text)), Call::Change(_, action)) = (&registration, &call) {
         helper.docker.check_version()?;
+        if matches!(action, Action::Up | Action::Pull) {
+            // Only here, where it is asked who can read a file: a run user
+            // can make this fail (with many processes), and that must not
+            // stop a recheck.
+            host.accounts
+                .add_live_groups(&helper.fs, Path::new("/proc"), MAX_TASKS, &mut host.users)
+                .or_else(not_prepared)?;
+        }
         return helper.change(&host, reg, text, *action, shared);
     }
     Ok(Vec::new())
@@ -425,17 +436,11 @@ impl<'a> Helper<'a> {
             .map_err(|r| Refusal(r.0))
     }
 
-    /// A directory of the state directory, made when it is missing.
+    /// A directory of the state directory, made for good when it is missing.
     fn state_subdir(&self, name: &str) -> Result<OwnedFd, Refusal> {
-        use std::os::unix::fs::DirBuilderExt;
-        let path = self.cfg.state_dir.join(name);
-        match std::fs::DirBuilder::new().mode(0o700).create(&path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return not_prepared(e),
-        }
-        let fd = self.fs.open_dir(&path).or_else(not_prepared)?;
-        fsx::Fs::reopen_dir(&fd).or_else(not_prepared)
+        self.fs
+            .open_private_dir(&self.cfg.state_dir.join(name), true)
+            .or_else(not_prepared)
     }
 
     /// An empty log that only root can read: it may hold values.
@@ -490,15 +495,14 @@ impl<'a> Helper<'a> {
         if passwd.is_empty() {
             return refuse(reason::HOST_NOT_PREPARED);
         }
-        let users = Accounts::parse(
+        let accounts = Accounts::parse(
             &passwd,
             &text(&self.cfg.group)?,
             &text(&self.cfg.subgid)?,
             &text(&self.cfg.subuid)?,
             crate::install::RUN_SHELL,
         )
-        .or_else(not_prepared)?
-        .run_ids();
+        .or_else(not_prepared)?;
         let mounts = self
             .fs
             .read_plain(&self.cfg.mountinfo, mountinfo::MAX_BYTES)
@@ -511,7 +515,8 @@ impl<'a> Helper<'a> {
             Err(_) => return refuse(reason::HOST_NOT_PREPARED),
         };
         Ok(Host {
-            users,
+            users: accounts.run_ids(),
+            accounts,
             mounts: Mounts::parse(&mounts).or_else(not_prepared)?,
             lists: list::load_all(lists)
                 .or_else(not_prepared)?
@@ -557,7 +562,9 @@ impl<'a> Helper<'a> {
     }
 
     /// Checks every generation that has containers, and removes the
-    /// containers of each one that no longer passes.
+    /// containers of each one that no longer passes. One that cannot be
+    /// checked is left as it is and does not keep the others from being
+    /// checked; the first such fault is the answer, once all are done.
     fn recheck(&self, host: &Host, removed: &mut Vec<Line>) -> Result<(), Refusal> {
         let base = self.base();
         let projects = generation::projects(&base)?;
@@ -565,8 +572,13 @@ impl<'a> Helper<'a> {
             return Ok(());
         }
         let containers = self.docker.containers()?;
+        let mut first_fault = Ok(());
         for project in projects {
-            for g in generation::list(&base, &project)? {
+            let found = generation::list(&base, &project).unwrap_or_else(|e| {
+                first_fault = first_fault.and(Err(e));
+                Vec::new()
+            });
+            for g in found {
                 let mut mine: Vec<&Container> = containers
                     .iter()
                     .filter(|c| c.generation() == Some(g.id.as_str()))
@@ -579,23 +591,30 @@ impl<'a> Helper<'a> {
                         self.registration(&project),
                         Err(Refusal(reason::NOT_REGISTERED))
                     ) {
-                        g.remove()?;
+                        first_fault = first_fault.and(g.remove());
                     }
                     continue;
                 }
-                if self.passes(host, &g)? {
-                    continue;
+                match self.passes(host, &g) {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(e) => {
+                        first_fault = first_fault.and(Err(e));
+                        continue;
+                    }
                 }
                 for c in mine {
-                    self.docker.remove(c)?;
-                    removed.push(Line::Removed {
-                        project: project.clone(),
-                        service: c.service().unwrap_or("?").to_owned(),
-                    });
+                    match self.docker.remove(c) {
+                        Ok(()) => removed.push(Line::Removed {
+                            project: project.clone(),
+                            service: c.service().unwrap_or("?").to_owned(),
+                        }),
+                        Err(e) => first_fault = first_fault.and(Err(e)),
+                    }
                 }
             }
         }
-        Ok(())
+        first_fault
     }
 
     /// Whether a generation's mounts and files still pass. `Err` is a check
@@ -611,15 +630,18 @@ impl<'a> Helper<'a> {
             Err(e) => return Err(e),
         };
         let fs = self.host_fs(host, &reg, true)?;
-        // A file the generation was made from and that is protected now: only
-        // one that `write-file` wrote through one of the project's targets
-        // may be, as for an `up`.
+        // A file the generation was made from and that is protected now must
+        // have been so when it was made. The values in one that was not are
+        // unknown to Ferrowarden, whatever it wrote there since, and the
+        // services that have them were not checked as ones that hold a
+        // secret. And it must still be one that `write-file` wrote through
+        // one of the project's targets, as for an `up`.
         for (_, path) in then.inputs() {
             let by_us = host
                 .written
                 .iter()
                 .any(|w| w.path == path && reg.serves(&w.target));
-            if fs.protected(path) && !by_us {
+            if fs.protected(path) && !(by_us && record.protected.contains(path)) {
                 return Ok(false);
             }
         }
@@ -641,13 +663,18 @@ impl<'a> Helper<'a> {
         shared: OwnedFd,
     ) -> Result<Vec<Line>, Refusal> {
         let project = reg.project.as_str();
-        let base = self.base();
         match action {
             Action::Up => {
                 let (g, verdict) = self.prepare(host, reg, text)?;
-                self.no_stranger(project, &verdict)?;
-                // Before anything can be written there.
-                self.remember_held_volumes(project, &verdict)?;
+                let ready = self
+                    .no_stranger(project, &verdict)
+                    // Before anything can be written there.
+                    .and_then(|()| self.remember_held_volumes(project, &verdict));
+                if let Err(e) = ready {
+                    // It never ran.
+                    g.remove()?;
+                    return Err(e);
+                }
                 let started = self.docker.compose(
                     project,
                     &g.rendered(),
@@ -668,9 +695,14 @@ impl<'a> Helper<'a> {
                 pulled?;
             }
             Action::Down | Action::Start | Action::Stop | Action::Restart => {
-                let g = generation::list(&base, project)?
-                    .pop()
-                    .ok_or(Refusal(reason::NOT_UP))?;
+                // What was brought up is what has containers, stopped ones
+                // included. When a recheck removed them all, `down` still
+                // has the networks to remove.
+                let mut g = self.in_use(project)?.pop();
+                if g.is_none() && action == Action::Down {
+                    g = generation::list(&self.base(), project)?.pop();
+                }
+                let g = g.ok_or(Refusal(reason::NOT_UP))?;
                 self.no_stranger(project, &g.record()?.verdict)?;
                 let args: &[&str] = match action {
                     Action::Down => &["down", "--remove-orphans"],
@@ -685,6 +717,18 @@ impl<'a> Helper<'a> {
             Action::Recheck => return refuse(reason::INTERNAL),
         }
         self.status(project)
+    }
+
+    /// The generations of a project that have containers, oldest first.
+    fn in_use(&self, project: &str) -> Result<Vec<Generation>, Refusal> {
+        let containers = self.docker.containers()?;
+        let used: BTreeSet<&str> = containers
+            .iter()
+            .filter_map(Container::generation)
+            .collect();
+        let mut found = generation::list(&self.base(), project)?;
+        found.retain(|g| used.contains(g.id.as_str()));
+        Ok(found)
     }
 
     /// The record of the project's volumes that a service holding a secret has
@@ -918,8 +962,9 @@ impl<'a> Helper<'a> {
             }
         }
         let mut known_holders = env_file_users(found.named, &found.protected_env)?;
-        // `g` has no record yet, so these are the ones before it.
-        for earlier in generation::list(&self.base(), &reg.project)? {
+        // A new container takes over the anonymous volumes of the one it
+        // replaces, so only those that have containers matter.
+        for earlier in self.in_use(&reg.project)? {
             known_holders.extend(earlier.record()?.verdict.holders);
         }
 
@@ -932,6 +977,7 @@ impl<'a> Helper<'a> {
                 all_hold,
                 known_holders: &known_holders,
                 held_volumes: &self.held_volumes(&reg.project)?,
+                default_logging: &self.docker.default_logging()?,
                 files: &found.files,
             },
             fs,
@@ -974,6 +1020,12 @@ impl<'a> Helper<'a> {
             &Record {
                 project: reg.project.clone(),
                 registration: text.to_owned(),
+                protected: found
+                    .before
+                    .keys()
+                    .filter(|p| fs.protected(p))
+                    .map(|p| (*p).to_owned())
+                    .collect(),
                 verdict: verdict.clone(),
             },
         )?;

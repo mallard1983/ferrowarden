@@ -102,7 +102,7 @@ that is, the service, its state, its health and its exit code. A name with any c
 
 The names of the volumes that services holding a secret mount are kept in `/var/lib/ferrowarden-compose/volumes/<project>` before anything starts.
 
-`start`, `stop`, `restart` and `down` use the stored generation and render nothing (`not_up` when there is none). A generation is deleted when no container of it is left. `down` keeps the named volumes. No action shows logs, the configuration or a shell.
+`start`, `stop`, `restart` and `down` use the stored generation that the project's containers are from, and render nothing (`not_up` when there is none). An `up` that is refused leaves them as they were. A generation is deleted when no container of it is left. `down` keeps the named volumes. No action shows logs, the configuration or a shell.
 
 `up`, `start`, `stop`, `restart` and `down` are refused while a container that the helper did not start carries the project's name (`foreign_container`) or mounts one of its volumes (`volume_in_use`).
 
@@ -115,7 +115,7 @@ The check is an allow-list at every level: a key, a type or a value that it does
 - **Volumes** are the project's own, with Docker's `local` driver and no options. An external one, or one with a `name`, is refused.
 - **Networks** use the `bridge` driver and no driver options. An external network is allowed, but not one called `host` or `container:…`.
 - **Secrets and configs** come from a registered `file`, or, for a config, from `content`.
-- **Logging** drivers are `json-file`, `local` and `none`.
+- **Logging** drivers are `json-file`, `local` and `none`, which keep the output on the host (`logging_driver`). A service that names none gets the default of the Docker daemon, so where that is another driver every service must name one of these.
 - `container_name` may not look like Ferrowarden or a vault, and a project may not set a label that starts with `com.docker.compose.` or `dev.ferrowarden.` (`label_reserved`).
 - At most 200 services and 1000 mounts.
 
@@ -154,11 +154,11 @@ The last check is skipped for what lies in a `data` directory, which services ch
 Before every action, and as a call of its own with `--recheck`, the helper looks at every generation that has containers, of every project. It removes the containers, running or stopped, of each one that would now be refused because
 
 - a protected path is now in, above or under one of its bind sources, or
-- a file it was made from is now protected and Ferrowarden did not write it.
+- a file it was made from has become protected since, or is protected and no longer one that Ferrowarden wrote.
 
-So a change to the protected list reaches containers that already run. The generation stays until the next `up` or `down` (or, when its project is no longer registered, until the next recheck). If the check cannot be finished, nothing is removed and the call is `recheck_incomplete`. A recheck does not look again at who can change the files in a mount: that was settled when the project came up.
+So a change to the protected list reaches containers that already run. The generation stays until the next `up` or `down` (or, when its project is no longer registered, until the next recheck). A project that cannot be checked (`recheck_incomplete`, or another reason that says what is wrong) keeps its containers, and the call is refused once the other projects are checked. Their containers may have been removed by then; a refused call lists what it removed. A recheck does not look again at who can change the files in a mount: that was settled when the project came up.
 
-Listing a file that a running project uses, and that Ferrowarden did not write, therefore takes that project down. Its volumes stay. Write the file with `write-file` first.
+**A file of a running project that becomes protected therefore takes the project down at the next call**, whether the operator lists it or `write-file` writes it for the first time. The containers were started with what was in the file before, which Ferrowarden may not know, and their services were not checked as ones that hold a secret. Its volumes stay. Bring it up again with `up`, which needs the file to be one that `write-file` wrote. Writing a new version of a file that was protected already removes nothing.
 
 ## What it does not protect against
 

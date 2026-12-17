@@ -156,6 +156,9 @@ pub(super) fn check(
     if present(m, "image").is_none() {
         return Err(refuse(reason::IMAGE_NOT_PINNED));
     }
+    if present(m, "logging").is_none() && !local_driver(ctx.inputs.default_logging) {
+        return Err(refuse(reason::LOGGING_DRIVER));
+    }
     // What a person reads off `docker ps` and the like.
     if let Some(ports) = present(m, "ports") {
         if ctx.needles.in_value(ports)? {
@@ -178,11 +181,24 @@ fn pinned(image: &str) -> bool {
     let Some(hex) = digest.strip_prefix("sha256:") else {
         return false;
     };
-    hex.len() == 64
-        && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        && name.starts_with(|c: char| c.is_ascii_alphanumeric())
-        && !name.ends_with([':', '/'])
-        && name
+    hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) && name_ok(name)
+}
+
+/// The part of an image reference before the digest. A registry may be an
+/// IPv6 address in brackets.
+fn name_ok(name: &str) -> bool {
+    let (start_ok, rest) = match name.strip_prefix('[').and_then(|n| n.split_once(']')) {
+        Some((address, rest)) => (
+            address.parse::<std::net::Ipv6Addr>().is_ok()
+                && rest.starts_with([':', '/'])
+                && rest.contains('/'),
+            rest,
+        ),
+        None => (name.starts_with(|c: char| c.is_ascii_alphanumeric()), name),
+    };
+    start_ok
+        && !rest.ends_with([':', '/'])
+        && rest
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/' | b':'))
 }
@@ -303,7 +319,7 @@ fn value_ok(
         | "mac_address" => {
             text(v, key)?;
         }
-        "logging" => logging(v)?,
+        "logging" => logging(v, ctx)?,
         "mem_limit" | "mem_reservation" | "memswap_limit" | "cpus" | "shm_size" => {
             text_or_number(v, key)?
         }
@@ -543,14 +559,19 @@ fn depends_on(v: &Value) -> Result<(), Refusal> {
     Ok(())
 }
 
-fn logging(v: &Value) -> Result<(), Refusal> {
+/// The drivers that keep the output on the host, where only root reads it.
+fn local_driver(name: &str) -> bool {
+    matches!(name, "json-file" | "local" | "none")
+}
+
+fn logging(v: &Value, ctx: &Ctx) -> Result<(), Refusal> {
     let key = "logging";
     let m = v.as_object().ok_or_else(|| bad(key))?;
     only_keys(m, &["driver", "options"], reason::BAD_VALUE)?;
     match present(m, "driver") {
-        None => {}
-        Some(Value::String(d)) if matches!(d.as_str(), "json-file" | "local" | "none") => {}
-        Some(_) => return Err(refuse(reason::LOGGING_DRIVER)),
+        None if local_driver(ctx.inputs.default_logging) => {}
+        Some(Value::String(d)) if local_driver(d) => {}
+        _ => return Err(refuse(reason::LOGGING_DRIVER)),
     }
     if let Some(options) = present(m, "options") {
         let o = scalar_map(options, key)?;

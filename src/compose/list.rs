@@ -57,6 +57,15 @@ const TEMP_PREFIX: &str = ".fwlist-tmp-";
 /// The length of a stored list's name, in hex characters.
 const NAME_LEN: usize = 64;
 
+/// Reads a JSON object. (Serde would also fill a struct from an array, by
+/// position.)
+fn object<T: serde::de::DeserializeOwned>(json: &[u8]) -> Result<T, ()> {
+    if json.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        return Err(());
+    }
+    serde_json::from_slice(json).map_err(|_| ())
+}
+
 /// The list as JSON has it.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -79,7 +88,7 @@ impl ProtectedList {
         if json.len() as u64 > MAX_LIST {
             return Err(());
         }
-        let raw: RawList = serde_json::from_slice(json).map_err(|_| ())?;
+        let raw: RawList = object(json)?;
         Self::from_texts(raw.protected)
     }
 
@@ -298,7 +307,7 @@ fn target_ok(target: &str) -> bool {
 }
 
 fn parse_stored(bytes: &[u8], name: &OsStr) -> Result<Stored, ()> {
-    let raw: RawStored = serde_json::from_slice(bytes).map_err(|_| ())?;
+    let raw: RawStored = object(bytes)?;
     if !target_ok(&raw.target) || name_of(&raw.target) != name {
         return Err(());
     }
@@ -332,15 +341,27 @@ pub(crate) fn adopt(
         if stored.target != target {
             return Err(());
         }
-        if rev < stored.rev {
-            return Ok(Adopted::Older);
+        if rev == stored.rev && stored.list.texts != list.texts {
+            return Err(());
         }
-        if rev == stored.rev {
-            return if stored.list.texts == list.texts {
-                Ok(Adopted::Same)
+        if rev <= stored.rev {
+            // Written again as it is: a call that failed after the rename may
+            // have left it without it being on disk for good.
+            // data-inventory: compose-helper-list
+            fsx::write_atomic(dir, &name, TEMP_PREFIX, &bytes)?;
+            return Ok(if rev == stored.rev {
+                Adopted::Same
             } else {
-                Err(())
-            };
+                Adopted::Older
+            });
+        }
+    } else {
+        // One more than `load_all` reads would stop every later call. Its own
+        // descriptor, since a listing moves the one it is made from.
+        let again = fsx::Fs::reopen_dir(dir).map_err(|_| ())?;
+        let names = spent::list(&again).map_err(|_| ())?;
+        if names.iter().filter(|n| is_name(n)).count() >= MAX_LISTS {
+            return Err(());
         }
     }
     let raw = RawStored {
@@ -422,6 +443,39 @@ mod tests {
     }
 
     #[test]
+    fn a_stored_list_is_an_object() {
+        let name = name_of("t");
+        assert!(parse_stored(br#"{"target":"t","rev":1,"protected":[]}"#, &name).is_ok());
+        assert!(parse_stored(br#"["t",1,[]]"#, &name).is_err());
+    }
+
+    #[test]
+    fn a_list_that_is_kept_is_written_again() {
+        // So one whose directory was not synced the first time is, before
+        // anything relies on it.
+        let d = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let fs = Fs::new(d.path().to_path_buf(), effective_uid());
+        let dir = fs.open_private_dir(Path::new("/lists"), true).unwrap();
+        let file = d.path().join("lists").join(name_of("t"));
+        let inode = || {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&file).unwrap().ino()
+        };
+        let two = list(&["/srv/b"]);
+        assert_eq!(adopt(&dir, "t", 2, &two), Ok(Adopted::Stored));
+        for (rev, sent, want) in [
+            (2, &two, Adopted::Same),
+            (1, &list(&["/srv/a"]), Adopted::Older),
+        ] {
+            let (before, text) = (inode(), std::fs::read(&file).unwrap());
+            assert_eq!(adopt(&dir, "t", rev, sent), Ok(want));
+            assert_ne!(inode(), before);
+            assert_eq!(std::fs::read(&file).unwrap(), text);
+        }
+    }
+
+    #[test]
     fn an_empty_list_is_a_list() {
         let l = ProtectedList::parse(br#"{"protected":[]}"#).unwrap();
         assert!(l.is_empty());
@@ -435,6 +489,8 @@ mod tests {
             &b""[..],
             b"{}",
             b"[]",
+            b"[[]]",
+            b" [[\"/srv/a\"]]",
             b"null",
             b"\"/srv\"",
             br#"{"protected":null}"#,

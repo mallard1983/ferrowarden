@@ -53,7 +53,7 @@ pub(super) fn check(top: &Obj, ctx: &Ctx) -> Result<Declared, Refusal> {
             // but a secret in one is a secret in a file that other programs
             // may read, so it is refused.
             k if k.starts_with("x-") => {
-                if ctx.needles.in_value(value)? {
+                if ctx.needles.in_text(k) || ctx.needles.in_value(value)? {
                     return Err(refuse(reason::SECRET_IN_TOP_LEVEL));
                 }
             }

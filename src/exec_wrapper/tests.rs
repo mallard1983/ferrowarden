@@ -4196,10 +4196,20 @@ fn no_run_can_read_a_process_of_its_user_outside_it() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(seen(), "the test cannot read it either");
+    // Each on its own, and first by a shell outside any domain, which can.
     let script = format!(
-        "for f in environ mem root/ cwd/; do \
-         ls /proc/{pid}/$f >/dev/null 2>&1 && true < /proc/{pid}/$f 2>/dev/null \
-         && echo $f-readable || echo $f-refused; done"
+        "if cat /proc/{pid}/environ >/dev/null 2>&1; \
+         then echo environ-read; else echo environ-refused; fi; \
+         for d in root cwd; do if ls /proc/{pid}/$d/ >/dev/null 2>&1; \
+         then echo $d-listed; else echo $d-refused; fi; done"
+    );
+    let control = std::process::Command::new("sh")
+        .args(["-c", &script])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(control.stdout).unwrap(),
+        "environ-read\nroot-listed\ncwd-listed\n"
     );
     for kind in [TargetKind::Read, TargetKind::Write] {
         let mut req = read_sh(&h, &script);
@@ -4208,7 +4218,7 @@ fn no_run_can_read_a_process_of_its_user_outside_it() {
         ended_ok(&reply);
         assert_eq!(
             reply.stdout_text(),
-            "environ-refused\nmem-refused\nroot/-refused\ncwd/-refused\n",
+            "environ-refused\nroot-refused\ncwd-refused\n",
             "{kind:?}"
         );
     }

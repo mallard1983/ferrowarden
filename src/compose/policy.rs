@@ -153,6 +153,8 @@ pub(crate) struct Inputs<'a> {
     /// into `environment`), or held one when they were last brought up (a new
     /// container of a service takes over its anonymous volumes).
     pub known_holders: &'a BTreeSet<String>,
+    /// The logging driver Docker gives a service that names none.
+    pub default_logging: &'a str,
     /// The real names of the project's volumes that a service holding a secret
     /// has had, at any time: what it wrote may still be there.
     pub held_volumes: &'a BTreeSet<String>,
@@ -331,8 +333,9 @@ fn runs_as_a_run_user(service: &Value, host: &dyn Host) -> Result<bool, Refusal>
         return Ok(false);
     };
     let id = user.split(':').next().unwrap_or_default();
-    // Docker takes what starts like a number for one.
-    if !id.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '+' | '-')) {
+    // Docker takes a whole number for an id and anything else for a name.
+    let digits = id.strip_prefix(['+', '-']).unwrap_or(id);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return Ok(false);
     }
     let uid: u32 = id.parse().map_err(|_| shape::bad("user"))?;

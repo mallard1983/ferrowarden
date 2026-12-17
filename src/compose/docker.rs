@@ -183,6 +183,20 @@ impl Docker {
         Ok(list)
     }
 
+    /// The logging driver of a container that names none.
+    pub(crate) fn default_logging(&self) -> Result<String, Refusal> {
+        #[derive(serde::Deserialize)]
+        struct Info {
+            #[serde(rename = "LoggingDriver")]
+            driver: String,
+        }
+        let body = self
+            .get("/info")?
+            .ok_or(Refusal(reason::DOCKER_UNAVAILABLE))?;
+        let info: Info = serde_json::from_slice(&body).or(refuse(reason::DOCKER_UNAVAILABLE))?;
+        Ok(info.driver)
+    }
+
     /// Whether Docker has a volume of this name. One with a name that does not
     /// go into a request as it is counts as there.
     pub(crate) fn has_volume(&self, name: &str) -> Result<bool, Refusal> {
@@ -287,11 +301,12 @@ impl Docker {
     fn confined(&self, mut cmd: Command, domain: Domain) -> Result<Zeroizing<Vec<u8>>, Refusal> {
         let failed = Refusal(reason::RENDER_FAILED);
         cmd.stdout(Stdio::piped()).stderr(self.log_file()?);
-        // SAFETY: the closure makes three raw system calls and touches no
+        let helper = std::process::id();
+        // SAFETY: the closure makes a few raw system calls and touches no
         // memory but the errno, so it is safe between `fork` and `execve`.
         unsafe {
             cmd.pre_exec(move || {
-                die_with_parent()?;
+                die_with_parent(helper)?;
                 domain.enter().map_err(std::io::Error::from_raw_os_error)
             });
         }
@@ -356,9 +371,10 @@ impl Docker {
             .args(args)
             .stdout(self.log_file()?)
             .stderr(self.log_file()?);
-        // SAFETY: one raw system call, as above.
+        let helper = std::process::id();
+        // SAFETY: two raw system calls, as above.
         unsafe {
-            cmd.pre_exec(die_with_parent);
+            cmd.pre_exec(move || die_with_parent(helper));
         }
         match cmd.status() {
             Ok(s) if s.success() => Ok(()),
@@ -367,12 +383,18 @@ impl Docker {
     }
 }
 
-/// Ends the child when the helper ends, whatever ends it, so no Compose goes
-/// on after the locks are released.
-fn die_with_parent() -> std::io::Result<()> {
+/// Ends the child when the helper (the process `parent`) ends, whatever ends
+/// it, so no Compose goes on after the locks are released.
+fn die_with_parent(parent: u32) -> std::io::Result<()> {
     // SAFETY: a plain call with integers.
     if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) } != 0 {
         return Err(std::io::Error::last_os_error());
+    }
+    // A helper that ended before that sends no signal: the child has another
+    // parent by now.
+    // SAFETY: a plain call that cannot fail.
+    if u32::try_from(unsafe { libc::getppid() }) != Ok(parent) {
+        return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
     }
     Ok(())
 }
@@ -386,6 +408,20 @@ fn version(text: &str) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_child_of_another_parent_does_not_start() {
+        let spawn = |parent: u32| {
+            let mut cmd = Command::new("true");
+            // SAFETY: as in `confined`.
+            unsafe {
+                cmd.pre_exec(move || die_with_parent(parent));
+            }
+            cmd.status().map(|s| s.success()).ok()
+        };
+        assert_eq!(spawn(std::process::id()), Some(true));
+        assert_eq!(spawn(std::process::id() + 1), None);
+    }
 
     #[test]
     fn versions() {

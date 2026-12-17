@@ -59,6 +59,7 @@ struct T {
     all_hold: bool,
     known_holders: BTreeSet<String>,
     held_volumes: BTreeSet<String>,
+    default_logging: &'static str,
     files: BTreeMap<String, bool>,
     host: FakeHost,
 }
@@ -99,6 +100,7 @@ impl T {
             all_hold: false,
             known_holders: BTreeSet::new(),
             held_volumes: BTreeSet::new(),
+            default_logging: "json-file",
             files: BTreeMap::from([
                 ("/srv/app/s.txt".to_string(), false),
                 ("/srv/app/p.txt".to_string(), true),
@@ -114,6 +116,7 @@ impl T {
             all_hold: self.all_hold,
             known_holders: &self.known_holders,
             held_volumes: &self.held_volumes,
+            default_logging: self.default_logging,
             files: &self.files,
         };
         check(&self.p, &inputs, &self.host)
@@ -1274,8 +1277,10 @@ fn recheck_runs_the_bind_rules_again() {
     );
 
     // The host refuses it outright.
+    t2.facts("/srv/app/w", false, false);
+    recheck(&verdict, &t2.host).unwrap();
     t2.host.refuse.insert("/srv/app/conf".into(), "bind_gone");
-    assert!(recheck(&verdict, &t2.host).is_err());
+    assert_eq!(recheck(&verdict, &t2.host), Err(Refusal("bind_gone")));
 }
 
 #[test]
@@ -1336,7 +1341,8 @@ fn a_holder_may_not_run_as_a_run_user() {
         ("+1000", Some(reason::USER_IS_RUN_USER)),
         ("01000", Some(reason::USER_IS_RUN_USER)),
         ("-1", Some("bad_user")),
-        ("1000x", Some("bad_user")),
+        ("1000x", None),
+        ("+", None),
         ("99999999999", Some("bad_user")),
         ("1001:1000", None),
         ("node", None),
@@ -1348,5 +1354,50 @@ fn a_holder_may_not_run_as_a_run_user() {
         assert!(t.run().is_ok(), "{user}");
         t.known_holders.insert("db".into());
         assert_eq!(t.run().err().map(|r| r.0), code, "{user}");
+    }
+}
+
+#[test]
+fn a_remote_default_logging_driver_must_be_replaced() {
+    let mut t = T::new();
+    t.default_logging = "syslog";
+    let refused = Some(Refusal(reason::LOGGING_DRIVER));
+    assert_eq!(t.run().err(), refused);
+    for service in ["web", "db"] {
+        t.p["services"][service]["logging"] = json!({"options": {"env": "A"}});
+    }
+    assert_eq!(t.run().err(), refused);
+    t.p["services"]["web"]["logging"] = json!({"driver": "local"});
+    assert_eq!(t.run().err(), refused);
+    t.p["services"]["db"]["logging"] = json!({"driver": "none"});
+    assert!(t.run().is_ok());
+}
+
+#[test]
+fn a_secret_in_the_name_of_an_extension_is_refused() {
+    let mut t = T::new();
+    let key = format!("x-{}", t.secret);
+    t.put("", &key, json!(1));
+    assert_eq!(t.run().err(), Some(Refusal(reason::SECRET_IN_TOP_LEVEL)));
+}
+
+#[test]
+fn an_image_may_come_from_an_ipv6_registry() {
+    let digest = IMG.split_once('@').unwrap().1;
+    for (name, ok) in [
+        ("[::1]:5000/a/b:1", true),
+        ("[fd00::2]/a", true),
+        ("[::1]", false),
+        ("[::1]a/b", false),
+        ("[::1]:5000", false),
+        ("[::1]/", false),
+        ("[x]/a", false),
+        ("[::1/a", false),
+        ("a[::1]/b", false),
+    ] {
+        let mut t = T::new();
+        t.p["services"]["db"]["image"] = json!(format!("{name}@{digest}"));
+        let want = (!ok).then_some(Refusal(reason::IMAGE_NOT_PINNED));
+        assert_eq!(t.run().err(), want, "{name}");
     }
 }

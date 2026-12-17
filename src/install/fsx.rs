@@ -267,7 +267,8 @@ impl Fs {
     /// Opens the directory at `dir` (under the root) for reading and syncing,
     /// after checking the walk to it and that it is closed to everyone but the
     /// trusted user. With `create`, a missing directory is made (`0700`, in a
-    /// parent that must itself pass the walk) and its parent synced.
+    /// parent that must itself pass the walk). Its parent is then synced even
+    /// when it was there: an earlier call may have made it and failed to.
     pub(crate) fn open_private_dir(&self, dir: &Path, create: bool) -> Result<OwnedFd, DirError> {
         let walk = |e: WalkError| match e {
             WalkError::Missing => DirError::Missing,
@@ -275,8 +276,9 @@ impl Fs {
             WalkError::Io => DirError::Io,
         };
         let fd = match self.open_dir(dir) {
-            Ok(fd) => fd,
-            Err(WalkError::Missing) if create => {
+            Ok(fd) if !create => fd,
+            Err(e) if !(create && matches!(e, WalkError::Missing)) => return Err(walk(e)),
+            Ok(_) | Err(_) => {
                 let name = dir.file_name().ok_or(DirError::Unsafe)?;
                 let parent_path = dir.parent().ok_or(DirError::Unsafe)?;
                 let parent = self.open_dir(parent_path).map_err(walk)?;
@@ -295,7 +297,6 @@ impl Fs {
                 }
                 self.open_dir(dir).map_err(walk)?
             }
-            Err(e) => return Err(walk(e)),
         };
         // The walk checked who may write; a private directory is also closed to
         // reading.

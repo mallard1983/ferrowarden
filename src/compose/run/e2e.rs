@@ -55,7 +55,8 @@ impl Lab {
     /// A clean host with the project registered and its files in place.
     fn new() -> Self {
         assert!(
-            Path::new("/.dockerenv").exists(),
+            Path::new("/.dockerenv").exists()
+                && std::env::var("FW_COMPOSE_TEST_LAB").is_ok_and(|v| v == "1"),
             "run scripts/compose-helper-test.sh"
         );
         sh("docker ps -aq | xargs -r docker rm -f; docker volume prune -af; \
@@ -494,13 +495,134 @@ fn e2e_an_input_that_becomes_protected_takes_its_containers() {
         strings(&["removed app holder", "removed app plain"])
     );
     assert_eq!(sh("docker ps -aq"), "");
-    // One that Ferrowarden wrote is no trouble.
+    // One that Ferrowarden wrote may be used.
     lab.written("/srv/app/plain.conf", "plain");
     let list = r#"{"protected":["/srv/app/plain.conf"]}"#;
     let up = lab.call_with(Action::Up, list);
     // The service it goes to holds a protected file now, and writes to a
     // directory others read.
     assert_eq!(up, Err(policy::reason::MOUNT_WRITABLE_BY_SECRET_HOLDER));
+}
+
+#[test]
+#[ignore = "needs the host of scripts/compose-helper-test.sh"]
+fn e2e_a_file_ferrowarden_writes_later_asks_for_a_new_up() {
+    let lab = Lab::new();
+    // `plain` has a file that is not protected, and a directory others read.
+    assert_eq!(lab.call(Action::Up), Ok(strings(&BOTH_RUN)));
+    // Written now, with the same content: `plain` was never checked as a
+    // service that holds a secret.
+    lab.written("/srv/app/plain.conf", "plain");
+    assert_eq!(lab.call(Action::Stop), Err(reason::NOT_UP));
+    assert_eq!(
+        *lab.removed.borrow(),
+        strings(&["removed app holder", "removed app plain"])
+    );
+    // What is left of it, its network, still goes.
+    assert_eq!(lab.call(Action::Down), Ok(vec![]));
+    assert_eq!(sh("docker network ls -q --filter name=app_"), "");
+}
+
+#[test]
+#[ignore = "needs the host of scripts/compose-helper-test.sh"]
+fn e2e_a_refused_up_changes_nothing_for_the_running_project() {
+    let lab = Lab::new();
+    assert_eq!(lab.call(Action::Up), Ok(strings(&BOTH_RUN)));
+    // Someone else has a volume that the next version would use.
+    sh(&format!(
+        "docker volume create app_extra; \
+         docker run -d --name other -v app_extra:/x {IMAGE} sleep 600"
+    ));
+    let list = || sh("ls /var/lib/ferrowarden-compose/generations/app");
+    let before = list();
+    let next = lab
+        .services("")
+        .replace("'./data:/data'", "'./data:/data', 'extra:/x'")
+        .replace("volumes: {state: {}}", "volumes: {state: {}, extra: {}}");
+    lab.project(&next);
+    assert_eq!(lab.call(Action::Up), Err(reason::VOLUME_IN_USE));
+    assert_eq!(list(), before);
+    // One a crash left there, newer and never run.
+    sh("cd /var/lib/ferrowarden-compose/generations/app; \
+        cp -a * 99999999999999999999-0000000000000000; \
+        echo '{' > 99999999999999999999-0000000000000000/record.json");
+    assert!(lab.call(Action::Stop).is_ok());
+    assert!(lab.call(Action::Down).is_ok());
+    assert_eq!(list(), "");
+}
+
+#[test]
+#[ignore = "needs the host of scripts/compose-helper-test.sh"]
+fn e2e_a_project_that_cannot_be_checked_does_not_hide_the_next() {
+    let lab = Lab::new();
+    // `aa` comes first, and its registration breaks while it runs.
+    let conf = "/etc/ferrowarden-exec/compose/aa.conf";
+    let good = "target host-a\ndirectory /srv/aa\ncompose /srv/aa/compose.yml\n";
+    put(conf, good.as_bytes(), 0o644);
+    let compose = format!(
+        "services:\n  a:\n    image: {IMAGE}\n    command: [sleep, '600']\n    init: true\n"
+    );
+    put("/srv/aa/compose.yml", compose.as_bytes(), 0o644);
+    let input = lab.input(Some("aa"), Action::Up, r#"{"protected":[]}"#);
+    assert!(lab.send(&["aa", "up"], &input).is_ok());
+    assert_eq!(lab.call(Action::Up), Ok(strings(&BOTH_RUN)));
+    put(conf, b"what\n", 0o644);
+    // A list that covers what `app` mounts still reaches it.
+    assert_eq!(
+        lab.call_with(Action::Stop, r#"{"protected":["/srv/app/data"]}"#),
+        Err(reason::REGISTRATION_INVALID)
+    );
+    assert_eq!(
+        *lab.removed.borrow(),
+        strings(&["removed app holder", "removed app plain"])
+    );
+    // What could not be checked stays.
+    assert_eq!(sh("docker ps -a --format '{{.Names}}'"), "aa-a-1");
+}
+
+#[test]
+#[ignore = "needs the host of scripts/compose-helper-test.sh"]
+fn e2e_a_group_a_run_user_still_has_counts() {
+    let lab = Lab::new();
+    // The file is for a group that the account is not in (any more), but a
+    // process of the user is.
+    sh("getent group fwold || groupadd -g 4321 fwold; \
+        printf x > /srv/app/conf/f; chgrp fwold /srv/app/conf/f; \
+        chmod 0640 /srv/app/conf/f");
+    let with = "'state:/state', './conf/f:/f:ro'";
+    lab.project(&lab.services("").replace("'state:/state'", with));
+    let mut old = Command::new("setpriv")
+        .args(["--reuid", "fwwrite", "--regid", "fwwrite"])
+        .args(["--groups", "4321", "sleep", "600"])
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let refused = lab.call(Action::Up);
+    old.kill().unwrap();
+    old.wait().unwrap();
+    assert_eq!(refused, Err(policy::reason::MOUNT_READABLE_BY_RUN_USER));
+    assert_eq!(lab.call(Action::Up), Ok(strings(&BOTH_RUN)));
+}
+
+#[test]
+#[ignore = "needs the host of scripts/compose-helper-test.sh"]
+fn e2e_a_file_is_readable_by_one_who_can_also_reach_it() {
+    let lab = Lab::new();
+    // `fwother` can enter the directory and not read the file; `fwwrite` could
+    // read the file and cannot enter the directory.
+    sh("getent group fwold || groupadd -g 4321 fwold; \
+        useradd -M -s /usr/local/bin/ferrowarden-exec -G fwold fwother; \
+        printf x > /srv/app/conf/f; chgrp fwwrite /srv/app/conf/f; \
+        chmod 0640 /srv/app/conf/f; \
+        chgrp fwold /srv/app/conf; chmod 0710 /srv/app/conf");
+    let with = "'state:/state', './conf/f:/f:ro'";
+    lab.project(&lab.services("").replace("'state:/state'", with));
+    let neither = lab.call(Action::Up);
+    sh("chgrp fwold /srv/app/conf/f");
+    let one = lab.call(Action::Up);
+    sh("userdel fwother");
+    assert_eq!(neither, Ok(strings(&BOTH_RUN)));
+    assert_eq!(one, Err(policy::reason::MOUNT_READABLE_BY_RUN_USER));
 }
 
 #[test]

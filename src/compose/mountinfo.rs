@@ -18,6 +18,9 @@ pub(crate) const MAX_BYTES: usize = 16 * 1024 * 1024;
 /// One line of `mountinfo`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Mount {
+    id: u32,
+    /// The mount it is mounted on.
+    parent: u32,
     /// `major:minor` of the file system.
     dev: String,
     /// The path inside the file system that is mounted.
@@ -33,8 +36,7 @@ pub(crate) struct Place {
     path: String,
 }
 
-/// The mounts of the helper's mount namespace, in the kernel's order (a later
-/// mount on the same point hides an earlier one).
+/// The mounts of the helper's mount namespace.
 #[derive(Debug, Clone)]
 pub(crate) struct Mounts(Vec<Mount>);
 
@@ -88,7 +90,8 @@ impl Mounts {
         let mut mounts = Vec::new();
         for line in text.lines() {
             let mut fields = line.split(' ');
-            let (_id, _parent) = (fields.next().ok_or(())?, fields.next().ok_or(())?);
+            let mut number = || fields.next().ok_or(())?.parse::<u32>().map_err(|_| ());
+            let (id, parent) = (number()?, number()?);
             let dev = fields.next().ok_or(())?;
             let root = unescape(fields.next().ok_or(())?).ok_or(())?;
             let point = unescape(fields.next().ok_or(())?).ok_or(())?;
@@ -101,6 +104,8 @@ impl Mounts {
                 continue;
             }
             mounts.push(Mount {
+                id,
+                parent,
                 dev: dev.to_owned(),
                 root,
                 point,
@@ -112,17 +117,45 @@ impl Mounts {
         Ok(Self(mounts))
     }
 
-    /// The place `path` names: that of the mount it lies on. `None` when no
-    /// mount covers it, which cannot be on a real host.
-    pub(crate) fn place(&self, path: &str) -> Option<Place> {
-        let mut best: Option<&Mount> = None;
-        for m in &self.0 {
-            // `>=`: of two mounts on one point, the later one is on top.
-            if at_or_under(path, &m.point) && best.is_none_or(|b| m.point.len() >= b.point.len()) {
-                best = Some(m);
+    /// The mount on top at `point`, of those on the mount `on`: a mount can be
+    /// mounted over another on the same point, and is then mounted on that.
+    fn top(&self, on: &Mount, point: &str) -> Option<&Mount> {
+        let over = |id: u32| {
+            self.0
+                .iter()
+                .find(|m| m.parent == id && m.id != id && m.point == point)
+        };
+        let mut top = over(on.id)?;
+        // Each step is another mount, so this ends.
+        for _ in 0..self.0.len() {
+            match over(top.id) {
+                Some(m) => top = m,
+                None => break,
             }
         }
-        let m = best?;
+        Some(top)
+    }
+
+    /// The place `path` names, found as the kernel walks to it: from the root,
+    /// and at each directory on to what is mounted there. So a mount that lies
+    /// hidden under another does not count. `None` when there is no one root,
+    /// which cannot be on a real host.
+    pub(crate) fn place(&self, path: &str) -> Option<Place> {
+        let mut roots = self
+            .0
+            .iter()
+            .filter(|m| m.point == "/" && !self.0.iter().any(|p| p.id == m.parent && p.id != m.id));
+        let (Some(root), None) = (roots.next(), roots.next()) else {
+            return None;
+        };
+        let mut m = self.top(root, "/").unwrap_or(root);
+        let mut ends: Vec<usize> = path.match_indices('/').map(|(i, _)| i).skip(1).collect();
+        ends.push(path.len());
+        for end in ends {
+            if let Some(on) = self.top(m, &path[..end]) {
+                m = on;
+            }
+        }
         let rest = if m.point == "/" {
             path
         } else {
@@ -194,14 +227,63 @@ impl Mounts {
 mod tests {
     use super::*;
 
+    /// The mounts of these, each mounted by name after the ones before it.
     fn mounts(lines: &[(&str, &str, &str)]) -> Mounts {
-        let text: String = lines
-            .iter()
-            .map(|(dev, root, point)| {
-                format!("36 35 {dev} {root} {point} rw,relatime shared:1 - ext4 /dev/x rw\n")
-            })
-            .collect();
+        let mut text = String::new();
+        let mut so_far: Vec<(usize, &str)> = Vec::new();
+        for (i, (dev, root, point)) in lines.iter().enumerate() {
+            let on = so_far
+                .iter()
+                .filter(|(_, p)| at_or_under(point, p))
+                .max_by_key(|(i, p)| (p.len(), *i))
+                .map_or(0, |(i, _)| i + 1);
+            let id = i + 1;
+            text.push_str(&format!(
+                "{id} {on} {dev} {root} {point} rw,relatime shared:1 - ext4 /dev/x rw\n"
+            ));
+            so_far.push((i, point));
+        }
         Mounts::parse(text.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn a_mount_hidden_under_another_does_not_count() {
+        // `/srv/media` was mounted, then something over all of `/srv`: the
+        // path is on that, and so is its other name.
+        let m = mounts(&[
+            ("8:1", "/", "/"),
+            ("8:2", "/", "/srv/media"),
+            ("8:3", "/", "/srv"),
+            ("8:3", "/media", "/mnt/alias"),
+        ]);
+        assert!(m.shows("/mnt/alias", "/srv/media/key"));
+        assert!(m
+            .names("/srv/media/a")
+            .unwrap()
+            .contains(&"/mnt/alias/a".to_owned()));
+        // One mounted after it, inside it, does.
+        let m = mounts(&[
+            ("8:1", "/", "/"),
+            ("8:3", "/", "/srv"),
+            ("8:2", "/", "/srv/media"),
+            ("8:3", "/media", "/mnt/alias"),
+        ]);
+        assert!(!m.shows("/mnt/alias/a", "/srv/media/a/key"));
+    }
+
+    #[test]
+    fn without_one_root_everything_is_shown() {
+        for text in [
+            "1 0 8:1 / /srv rw - ext4 x rw\n",
+            "1 0 8:1 / / rw - ext4 x rw\n2 0 8:2 / / rw - ext4 x rw\n",
+        ] {
+            let m = Mounts::parse(text.as_bytes()).unwrap();
+            assert!(m.shows("/a", "/b"));
+            assert!(m.names("/a").is_none());
+        }
+        // The root may say it is its own parent.
+        let m = Mounts::parse(b"1 1 8:1 / / rw - ext4 x rw\n").unwrap();
+        assert!(!m.shows("/a", "/b"));
     }
 
     #[test]
@@ -293,6 +375,7 @@ mod tests {
             "",
             "36 35 8:1 /\n",
             "36 35 8:1 / relative rw - ext4 x rw\n",
+            "x 35 8:1 / / rw - ext4 x rw\n",
             "36 35 8:1 /a\\9zz /b rw - ext4 x rw\n",
             "36 35 nodev / / rw - ext4 x rw\n",
         ] {

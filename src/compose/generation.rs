@@ -10,6 +10,7 @@
 //! An id is the time it was made, in nanoseconds and 20 digits, and a random
 //! part, so the ids of a project sort by age and the last one is current.
 
+use std::collections::BTreeSet;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -23,6 +24,7 @@ use crate::install::fsx::{fill_random, hex};
 
 const RENDERED: &str = "compose.json";
 const RECORD: &str = "record.json";
+const NEW_RECORD: &str = "record.json.new";
 /// The most bytes of a record that are read.
 const MAX_RECORD: u64 = 16 * 1024 * 1024;
 
@@ -35,6 +37,8 @@ pub(crate) struct Record {
     /// The registration it was checked with, for a recheck after the
     /// registration is gone.
     pub registration: String,
+    /// The inputs that were protected then, each as Ferrowarden wrote it.
+    pub protected: BTreeSet<String>,
     pub verdict: Verdict,
 }
 
@@ -84,8 +88,10 @@ impl Generation {
     /// (`<state>/generations`).
     pub(crate) fn create(base: &Path, project: &str) -> Result<Self, Refusal> {
         make_dir(base)?;
+        base.parent().map_or(Ok(()), sync_dir)?;
         let of_project = base.join(project);
         make_dir(&of_project)?;
+        sync_dir(base)?;
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .or_else(state_failed)?
@@ -121,8 +127,13 @@ impl Generation {
     pub(crate) fn save(&self, rendered: &[u8], record: &Record) -> Result<(), Refusal> {
         write_new(&self.rendered(), rendered, 0o600)?;
         let record = serde_json::to_vec(record).or_else(state_failed)?;
-        write_new(&self.dir.join(RECORD), &record, 0o600)?;
+        // Under another name first: half a record is none.
+        let new = self.dir.join(NEW_RECORD);
+        write_new(&new, &record, 0o600)?;
         sync_dir(&self.dir.join("files"))?;
+        sync_dir(&self.dir)?;
+        // data-inventory: compose-helper-generation
+        std::fs::rename(&new, self.dir.join(RECORD)).or_else(state_failed)?;
         sync_dir(&self.dir)?;
         self.dir.parent().map_or(Ok(()), sync_dir)
     }
@@ -212,6 +223,7 @@ mod tests {
         Record {
             project: "app".into(),
             registration: "target a\n".into(),
+            protected: BTreeSet::new(),
             verdict: Verdict::default(),
         }
     }
@@ -228,6 +240,7 @@ mod tests {
         // Cut short: no record.
         let c = Generation::create(&base, "app").unwrap();
         write_new(&c.rendered(), b"{}", 0o600).unwrap();
+        write_new(&c.dir.join(NEW_RECORD), b"{", 0o600).unwrap();
         let ids: Vec<String> = list(&base, "app")
             .unwrap()
             .into_iter()

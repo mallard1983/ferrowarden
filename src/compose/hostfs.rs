@@ -167,11 +167,11 @@ fn allows(user: &RunIds, st: &libc::stat, bit: libc::mode_t) -> bool {
 }
 
 /// What the walk to a path found on the way.
-struct Walked {
+struct Walked<'a> {
     fd: OwnedFd,
     st: libc::stat,
-    /// Whether some run user can search every directory above it.
-    reachable: bool,
+    /// The run users that can search every directory above it.
+    able: Vec<&'a RunIds>,
 }
 
 enum WalkFault {
@@ -199,7 +199,7 @@ impl HostFs<'_> {
 
     /// Opens `path` (`O_PATH`) without following a link, checking every
     /// directory above it.
-    fn walk(&self, path: &str) -> Result<Walked, WalkFault> {
+    fn walk(&self, path: &str) -> Result<Walked<'_>, WalkFault> {
         let names: Vec<&OsStr> = Path::new(path)
             .strip_prefix("/")
             .map_err(|_| WalkFault::Unsafe)?
@@ -247,11 +247,7 @@ impl HostFs<'_> {
             })?;
         }
         let st = fstat(cur.as_raw_fd()).map_err(|_| WalkFault::Failed)?;
-        Ok(Walked {
-            fd: cur,
-            st,
-            reachable: !able.is_empty(),
-        })
+        Ok(Walked { fd: cur, st, able })
     }
 
     /// Reads a registered input whole. Only root and the write user may be
@@ -544,12 +540,10 @@ impl Host for HostFs<'_> {
             return refuse(reason::MOUNT_RUN_BY_SYSTEM);
         }
         let has_acl = acl(w.fd.as_raw_fd())?.is_some();
-        let readable = w.reachable
-            && (has_acl
-                || self
-                    .users
-                    .iter()
-                    .any(|u| allows(u, &w.st, 4) || (is_dir && allows(u, &w.st, 1))));
+        let readable = w
+            .able
+            .iter()
+            .any(|u| has_acl || allows(u, &w.st, 4) || (is_dir && allows(u, &w.st, 1)));
         Ok(BindFacts {
             covers_input,
             readable_by_run_user: readable,
