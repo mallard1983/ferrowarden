@@ -136,7 +136,7 @@ trap 'printf "[deploy-check] error at line %s: %s
 # The release the upgrade starts from: the PREVIOUS release. Bump it at every
 # release (to the version just released), and say so in the release notes'
 # checklist; docs/cicd.md ("Deploy check") says the same.
-UPGRADE_FROM_TAG="${DEPLOY_CHECK_UPGRADE_FROM:-v0.4.0}"
+UPGRADE_FROM_TAG="${DEPLOY_CHECK_UPGRADE_FROM:-v0.5.0}"
 
 FRESH_PROJECT="ferrowarden-deploy-check"
 MLDSA_PROJECT="ferrowarden-deploy-check-ml-dsa"
