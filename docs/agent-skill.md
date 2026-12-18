@@ -326,7 +326,7 @@ Content-Type: application/json
 | `target` | yes | The target's name |
 | `argv` | yes | The program, then its arguments, one array element each. At most 1,024 elements |
 | `stdin` | no | Text for the program's standard input, up to 1 MiB. `{{vault:NAME}}` placeholders in it are replaced just before it is sent |
-| `timeout_secs` | no | 1 to 3,600; default 120. The run is ended when it passes |
+| `timeout_secs` | no | 1 to 3,600; default 120 (1,800 for a Compose change). The run is ended when it passes |
 
 There is no `cwd`, `env` or `profile` field and no other: an unknown field is `400`. The working directory and environment come from the **profile** the operator attached to the rule, and you cannot choose it.
 
@@ -376,7 +376,7 @@ A rule is a **write** unless the operator marked it a read. A write rule, and an
 
 1. Your request waits up to a minute or more while the person decides. **Do not give it a short HTTP timeout** (it must outlast the wait plus `timeout_secs`).
 2. If they approve in time, the command runs and you get the answer above. The approval is used up: **do not send it again** because you want to check.
-3. If nobody decided, you get `403` with `"code": "approval_pending"` and an `approval_id`. Tell the user what you want to run, on which target, and ask them to approve approval `<approval_id>` in the Ferrowarden admin UI (the Approvals page). When they say it is done, **retry the identical request**: same target, argv, stdin and `timeout_secs` (leaving it out is the same as 120). Any change, even one argument, is a different command that needs its own approval. Do not retry in a loop, and do not try other targets or arguments meanwhile.
+3. If nobody decided, you get `403` with `"code": "approval_pending"` and an `approval_id`. Tell the user what you want to run, on which target, and ask them to approve approval `<approval_id>` in the Ferrowarden admin UI (the Approvals page). When they say it is done, **retry the identical request**: same target, argv, stdin and `timeout_secs`: send `timeout_secs` as you did, or leave it out again if you left it out (left out, it is 120 seconds, or 1,800 for a Compose change, and the approval covers the value the run gets). Any change, even one argument, is a different command that needs its own approval. Do not retry in a loop, and do not try other targets or arguments meanwhile.
 4. `"code": "approval_denied"`: a person said no. Stop, tell the user, do not look for another way. `429` `approval_limit_reached`: too many approval requests from your key; wait for the pending ones to be decided.
 
 What an approval covers:
@@ -394,7 +394,7 @@ When the operator allows it, `apply` is bound to the plan a person reviewed. Run
 2. Apply it, for example `["terraform", "-chdir=/srv/iac", "apply", "/srv/iac/tfplan"]`. You send no hash. The request is held, a person reads the plan and approves, and the host checks the file still has the approved hash before it runs `apply`.
 
 - With no plan recorded (none made, Ferrowarden restarted, or the target was changed since) the answer is `409` `ssh_no_plan`; nobody is asked. Run step 1, then step 2.
-- **After a request for `apply` is pending, do not make another plan** until it has been decided and used. A newer plan is a different approval: the person is asked again for the new plan, and the earlier approval no longer fits.
+- **After a request for `apply` is pending, do not make another plan** until it has been decided and used. A newer plan is a different approval: the pending apply stays bound to the plan it was sent with, so if it is approved the host refuses it (`bind_file_changed`, nothing runs), and the next apply asks again, for the new plan.
 - A plan that shows something the user did not expect is theirs to decide: say what it shows, and do not retry on your own.
 
 ### Docker Compose on a host

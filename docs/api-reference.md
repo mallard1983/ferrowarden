@@ -398,7 +398,7 @@ Run one command on an [SSH target](#ssh-targets) the operator defined, as that t
 | `target` | string | yes | The name of an SSH target. |
 | `argv` | array of strings | yes | The program, then its arguments: at least one element, the first not empty, at most 1,024 elements and 256 KiB in all, no NUL byte. **No `{{vault:...}}` or `{{session:...}}` placeholder may appear in `argv`** (`422`, `ssh_placeholder_in_argv`): the arguments of a command are visible to `ps`, to process auditing and to logs on the target, so a secret goes in `stdin`. A secret typed into `argv` literally is not recognised, so it is not scrubbed from the output either; the `ssh_exec` event holds no text of `argv` (not the program either), only how many arguments followed the program ([events.md](events.md)). |
 | `stdin` | string | no | Text for the program's standard input, at most 1 MiB. May hold `{{vault:NAME}}` placeholders, replaced just before it is sent (`{{session:...}}` is refused: sessions belong to HTTP origins). `null` is an error. |
-| `timeout_secs` | integer | no | How long the run may take: 1 to 3,600, default 120. When it passes, the channel is closed, which makes the wrapper end the run's processes, and the response says `timed_out`. |
+| `timeout_secs` | integer | no | How long the run may take: 1 to 3,600, default 120 (1,800 for a change to a Compose project). When it passes, the channel is closed, which makes the wrapper end the run's processes, and the response says `timed_out`. |
 
 **Checks**, in this order. The first thing wrong with a request is its answer, and none of steps 1 to 7 depends on what the vault holds:
 1. The agent key (`401`), before the body is looked at.

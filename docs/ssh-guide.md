@@ -216,7 +216,7 @@ The `""` in the first entry allows the installer with no argument and nothing el
 
 ### 3.7 The installer's key and configuration (for `write-file`)
 
-Skip this and 3.8 if you will not use `write-file`.
+Both helpers check their tickets with the public key below: `ferrowarden-install` those of `write-file`, `ferrowarden-compose` those of a Compose change. A host that uses either needs `install.pub`; `install.conf` and the directories it allows are for `write-file` only, and 3.8 for Compose only. Skip this section only on a host that uses neither.
 
 Ferrowarden makes an ML-DSA-87 key the first time it starts and signs install tickets with it. A host trusts only the public half, which it cannot use to make a ticket of its own. Get it from the Ferrowarden side and put it on the host as `install.pub`, root-owned and not writable by anyone else:
 
@@ -245,6 +245,12 @@ allow /srv/app-secrets group appsvc
 - A comment is a line that starts with `#`; anything else the file does not understand refuses every write.
 
 Ferrowarden has its own copy of the list, the target's `write_paths` ([4.3](#43-define-the-targets)). They must agree: the host's is what is enforced, Ferrowarden's is what the approver sees and what answers early.
+
+The installer makes no directory. A file whose directory is missing is refused `no_parent`, and every directory from `/` down to it must be root's and writable by nobody else (`parent_unsafe`). Make the `allow` directories, root-owned `0755`. In this guide's examples `/srv/app` is also the read profile's `cwd` ([4.3](#43-define-the-targets)) and the Compose project's directory (3.8); a run whose `cwd` does not exist is refused `cwd_unavailable`, so make it even on a host without `write-file`:
+
+```sh
+install -d -o root -g root -m 0755 /srv/app /srv/app-secrets
+```
 
 ### 3.8 Compose projects (for `ferrowarden-compose`)
 
@@ -526,7 +532,7 @@ prepare   = ["terraform -chdir=/srv/iac/sgc init -input=false -plugin-dir=/usr/l
 windows   = ["Mon-Fri 02:00-05:00"]
 ```
 
-What happens: the agent runs the plan rule with `argv` `["terraform", "-chdir=/srv/iac/sgc", "plan", "-out=/srv/plans/sgc/plan.tfplan"]`. The wrapper has terraform write the plan in its private directory and, when it exits 0, copies it next to the destination while hashing it, and the response carries `bind_file_sha384`. Ferrowarden keeps that hash and the scrubbed output, in memory. The agent then sends the apply request; Ferrowarden binds it to the **latest recorded plan**, holds it for a one-shot approval, and shows the approver the plan's output next to the command. If a newer plan is recorded before the approval, the hash differs and the request asks again. The host refuses to run (`bind_file_changed`) if the file is not the one that was approved.
+What happens: the agent runs the plan rule with `argv` `["terraform", "-chdir=/srv/iac/sgc", "plan", "-out=/srv/plans/sgc/plan.tfplan"]`. The wrapper has terraform write the plan in its private directory and, when it exits 0, copies it next to the destination while hashing it, and the response carries `bind_file_sha384`. Ferrowarden keeps that hash and the scrubbed output, in memory. The agent then sends the apply request; Ferrowarden binds it to the **latest recorded plan**, holds it for a one-shot approval, and shows the approver the plan's output next to the command. A request is bound once, before it is held, and keeps that plan while it waits. If a newer plan is recorded meanwhile and the person approves, the file at the destination is the newer plan, so the host refuses to run (`bind_file_changed`, nothing runs) and the agent sends the apply again, which is bound to the newer plan and asks again. A retry after `approval_pending` is bound afresh, so it too asks again when a newer plan was recorded in between. The host refuses to run whenever the file is not the one that was approved.
 
 - With no recorded plan the apply is `409` `ssh_no_plan`, and nobody is asked: run the plan rule first. Ferrowarden restarting forgets plans.
 - The path must be written out in `allow` after the program, or after the first `=` of a word (`-out=PATH`). A wildcard does not count.
@@ -569,7 +575,7 @@ A write rule on the write target, with a key of its own for the git server (a de
 
 ```toml
 [ssh.targets.profiles.git-deploy]
-cwd     = "/srv/app"
+cwd     = "/srv/site"
 git_key = "gitlab_deploy_rw"
 
 [[ssh.targets.rules]]
@@ -577,7 +583,7 @@ allow   = "git pull --ff-only"
 profile = "git-deploy"
 ```
 
-Put the git server's host key in `/etc/ssh/ssh_known_hosts` on the host, after checking its fingerprint (`ssh-keyscan -t ed25519 git.lab`), or the command fails to verify the host. The repository must be the write user's, with a `.git/config` and hooks only it and root can change. The agent key must be allowed to use `gitlab_deploy_rw`. Ferrowarden refuses `git -c`, `--exec-path`, `--upload-pack`, `--receive-pack`, `-u` with `clone`, `fetch`, `pull` or `ls-remote`, `rebase --exec`, `bisect run`, `submodule foreach`, `filter-branch`, `difftool` and `mergetool` with `-x`, `-t` or `--extcmd`, and `git config` whole, wherever they stand in argv, and refuses them in a rule when it is saved. `rsync -e` and `--rsh`, `tar --to-command`, `scp -S -o -F`, and `zip -TT` are refused the same way.
+Put the git server's host key in `/etc/ssh/ssh_known_hosts` on the host, after checking its fingerprint (`ssh-keyscan -t ed25519 git.lab`), or the command fails to verify the host. The repository must be the write user's, with a `.git/config` and hooks only it and root can change, and in a directory of its own: not under an `install.conf` `allow` directory such as `/srv/app`, which must be root's. The agent key must be allowed to use `gitlab_deploy_rw`. Ferrowarden refuses `git -c`, `--exec-path`, `--upload-pack`, `--receive-pack`, `-u` with `clone`, `fetch`, `pull` or `ls-remote`, `rebase --exec`, `bisect run`, `submodule foreach`, `filter-branch`, `difftool` and `mergetool` with `-x`, `-t` or `--extcmd`, and `git config` whole, wherever they stand in argv, and refuses them in a rule when it is saved. `rsync -e` and `--rsh`, `tar --to-command`, `scp -S -o -F`, and `zip -TT` are refused the same way.
 
 ### Docker Compose
 
@@ -634,7 +640,7 @@ curl -s https://<ferrowarden-host>:3000/v1/ssh/write-file \
        "content": "DB_PASSWORD={{vault:app_db_password}}\n"}'
 ```
 
-Every write is held for a one-shot approval, whatever the rules say; the approver sees the path, the mode, the group and the whole template, never a value. The file is `root:appsvc` `0640` (the longest covering `write_paths` entry names the group), an existing file is replaced, and there is no `mode` to ask for. The path is **recorded as written before anything is sent** and stays so: every later command on any target of that host that names it is `ssh_path_protected`, and the output of every later run is scrubbed of the values written. The service that reads the file is in `appsvc`; no run user is.
+Every write is held for a one-shot approval, whatever the rules say; the approver sees the path, the mode, the group and the whole template, never a value. The file is `root:appsvc` `0640` (the longest covering `write_paths` entry names the group), an existing file is replaced, and there is no `mode` to ask for. The path is **recorded as written before anything is sent** and stays so: every later command on any target of that host that names it is `ssh_path_protected`, and the output of every later run is scrubbed of the values written, as the vault holds them now. That has limits ([what is not protected](ssh-security.md#what-is-not-protected)): after the item changes in the vault (a rotation) the old value, still in the file, is not scrubbed until the file is written again; an item deleted from the vault, or renamed, is skipped; and the values no output is scrubbed of by value are not scrubbed here either (a username, a TOTP code, a boolean field, anything under 4 characters). The service that reads the file is in `appsvc`; no run user is.
 
 ## 7. Host hardening
 
