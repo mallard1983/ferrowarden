@@ -124,7 +124,7 @@ impl Lab {
 
     /// Writes a file as the installer does, record first.
     fn written(&self, path: &str, content: &str) {
-        self.record(path, "host-a", content);
+        self.record(path, "host-a.lab", content);
         put(path, content.as_bytes(), 0o600);
     }
 
@@ -145,6 +145,7 @@ impl Lab {
         let now = now_unix().ok().unwrap();
         let ticket = ComposeTicket {
             target: "host-a".into(),
+            host: "host-a.lab".into(),
             action,
             project: project.map(Into::into),
             list_sha384: Sha384::digest(list.as_bytes()).into(),
@@ -428,9 +429,9 @@ fn e2e_a_protected_input_is_one_ferrowarden_wrote() {
         0o600,
     );
     assert_eq!(lab.call(Action::Up), Err(reason::INPUT_NOT_WRITTEN_HERE));
-    // Written through another target.
+    // Written for another host.
     let content = format!("PASSWORD={}\n", lab.secret);
-    lab.record("/srv/app/.env", "host-b", &content);
+    lab.record("/srv/app/.env", "host-b.lab", &content);
     put("/srv/app/.env", content.as_bytes(), 0o600);
     assert_eq!(lab.call(Action::Up), Err(reason::INPUT_NOT_WRITTEN_HERE));
     lab.written("/srv/app/.env", &content);

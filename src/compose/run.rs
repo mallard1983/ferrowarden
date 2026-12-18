@@ -223,12 +223,37 @@ fn read_input(fd: RawFd) -> Result<Input, Refusal> {
 
 /// The host as this call found it.
 struct Host {
+    /// The host the call's ticket names, exactly as `write-file` puts it in
+    /// an install ticket's `target`, so as the installer records a file it
+    /// wrote under it.
+    name: String,
     accounts: Accounts,
     users: Vec<RunIds>,
     mounts: Mounts,
     lists: Vec<ProtectedList>,
     written: Vec<written::Written>,
     written_paths: Vec<String>,
+}
+
+impl Host {
+    /// Whether the installer wrote `path` on this host, by a ticket for this
+    /// host (the record's target is the ticket's host, byte for byte), and,
+    /// if `sha384` is given, with that content.
+    fn wrote(&self, path: &str, sha384: Option<&[u8; 48]>) -> bool {
+        wrote_on(&self.written, &self.name, path, sha384)
+    }
+}
+
+/// See [`Host::wrote`]: the match, on the records alone.
+fn wrote_on(
+    written: &[written::Written],
+    host: &str,
+    path: &str,
+    sha384: Option<&[u8; 48]>,
+) -> bool {
+    written
+        .iter()
+        .any(|w| w.path == path && w.target == host && sha384.is_none_or(|h| w.sha384 == *h))
 }
 
 struct Helper<'a> {
@@ -359,7 +384,7 @@ fn call(
         Ok(list::Adopted::Older) | Err(()) => return refuse(reason::LIST_NOT_ADOPTED),
         Ok(_) => {}
     }
-    let mut host = helper.host(&lists)?;
+    let mut host = helper.host(&lists, &ticket.host)?;
 
     helper.recheck(&host, removed)?;
     if let (Some((reg, text)), Call::Change(_, action)) = (&registration, &call) {
@@ -504,7 +529,7 @@ impl<'a> Helper<'a> {
         Ok(out)
     }
 
-    fn host(&self, lists: &OwnedFd) -> Result<Host, Refusal> {
+    fn host(&self, lists: &OwnedFd, name: &str) -> Result<Host, Refusal> {
         let text = |p: &Path| -> Result<String, Refusal> {
             let bytes = self
                 .fs
@@ -536,6 +561,7 @@ impl<'a> Helper<'a> {
             Err(_) => return refuse(reason::HOST_NOT_PREPARED),
         };
         Ok(Host {
+            name: name.to_owned(),
             users: accounts.run_ids(),
             accounts,
             mounts: Mounts::parse(&mounts).or_else(not_prepared)?,
@@ -655,13 +681,10 @@ impl<'a> Helper<'a> {
         // have been so when it was made. The values in one that was not are
         // unknown to Ferrowarden, whatever it wrote there since, and the
         // services that have them were not checked as ones that hold a
-        // secret. And it must still be one that `write-file` wrote through
-        // one of the project's targets, as for an `up`.
+        // secret. And it must still be one that `write-file` wrote on this
+        // host (the ticket's), as for an `up`.
         for (_, path) in then.inputs() {
-            let by_us = host
-                .written
-                .iter()
-                .any(|w| w.path == path && reg.serves(&w.target));
+            let by_us = host.wrote(path, None);
             if fs.protected(path) && !(by_us && record.protected.contains(path)) {
                 return Ok(false);
             }
@@ -873,20 +896,16 @@ impl<'a> Helper<'a> {
         let before = capture()?;
 
         // 2. A protected input must be one Ferrowarden wrote, as it wrote it,
-        // through one of this project's targets: then it knows the values and
-        // scrubs them.
+        // on this host, by a ticket for the host the call's ticket names:
+        // then it knows the values and scrubs them. (The registration
+        // already serves the ticket's target.)
         let mut all_hold = false;
         let mut files: BTreeMap<String, bool> = BTreeMap::new();
         let mut protected_env: BTreeSet<&str> = BTreeSet::new();
         for (path, (kind, captured)) in &before {
             let protected = fs.protected(path);
-            if protected {
-                let known = host.written.iter().any(|w| {
-                    w.path == *path && reg.serves(&w.target) && w.sha384 == captured.sha384
-                });
-                if !known {
-                    return refuse(reason::INPUT_NOT_WRITTEN_HERE);
-                }
+            if protected && !host.wrote(path, Some(&captured.sha384)) {
+                return refuse(reason::INPUT_NOT_WRITTEN_HERE);
             }
             match kind {
                 InputKind::File => {

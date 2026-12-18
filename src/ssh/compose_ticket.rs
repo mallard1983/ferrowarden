@@ -6,7 +6,9 @@
 //! can never stand in for each other: they differ in magic and in the context
 //! that goes in front of what is signed.
 //!
-//! The ticket names the target, the action and the project, and binds the
+//! The ticket names the target (by name) and its host (the value an install
+//! ticket's `target` holds, which is what the installer records a written
+//! file under), the action and the project, and binds the
 //! protected list that follows it on stdin by its SHA-384, its size and its
 //! revision. The helper keeps the newest list of each target, so a changed
 //! list reaches a host with the next ticket, and `recheck` (which nobody
@@ -42,6 +44,7 @@
 //! | 0x08 | not_before  | `u64`, unix seconds |
 //! | 0x09 | expires     | `u64`, unix seconds, after `not_before` by at most [`MAX_LIFETIME`] seconds |
 //! | 0x0a | approval_id | UTF-8, 1 to [`MAX_APPROVAL_ID`] bytes: the host's log can name the approval; nothing reads it. Present for every action but `recheck`, which nobody approves, and absent for `recheck` |
+//! | 0x0b | host        | the target's host, exactly as the install ticket carries it (`ssh_write_file` puts the same value in an install ticket's `target`): UTF-8, 1 to [`MAX_TARGET`] bytes, no control characters. A file the installer wrote on this host is recorded under it |
 //!
 //! The signature is ML-DSA-87 over [`SIGN_CONTEXT`] followed by everything
 //! before `sig_len` (the magic, the version, `body_len` and the body), and is
@@ -95,6 +98,7 @@ const TAG_TICKET_ID: u8 = 0x07;
 const TAG_NOT_BEFORE: u8 = 0x08;
 const TAG_EXPIRES: u8 = 0x09;
 const TAG_APPROVAL_ID: u8 = 0x0a;
+const TAG_HOST: u8 = 0x0b;
 
 /// Why a ticket was not accepted. Each maps to the reason code
 /// `ferrowarden-compose` prints ([`TicketError::reason`]); none carries any
@@ -177,6 +181,10 @@ impl Action {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ComposeTicket {
     pub target: String,
+    /// The target's host, as an install ticket's `target` carries it. A
+    /// protected input counts as written here only if the installer recorded
+    /// it under this exact value.
+    pub host: String,
     pub action: Action,
     /// `Some` for every action but `recheck`; `None` for `recheck`.
     pub project: Option<String>,
@@ -236,6 +244,7 @@ impl ComposeTicket {
         if let Some(approval_id) = &self.approval_id {
             put(&mut body, TAG_APPROVAL_ID, approval_id.as_bytes());
         }
+        put(&mut body, TAG_HOST, self.host.as_bytes());
         body
     }
 
@@ -375,6 +384,7 @@ fn parse_body(body: &[u8]) -> Result<ComposeTicket, TicketError> {
     let mut not_before = None;
     let mut expires = None;
     let mut approval_id = None;
+    let mut host = None;
 
     let mut cur = Cursor { data: body };
     while !cur.data.is_empty() {
@@ -396,6 +406,7 @@ fn parse_body(body: &[u8]) -> Result<ComposeTicket, TicketError> {
             TAG_NOT_BEFORE => not_before.replace(u64_of(value)?).is_some(),
             TAG_EXPIRES => expires.replace(u64_of(value)?).is_some(),
             TAG_APPROVAL_ID => approval_id.replace(text(value)?).is_some(),
+            TAG_HOST => host.replace(text(value)?).is_some(),
             _ => return Err(TicketError::Malformed),
         };
         if seen {
@@ -405,11 +416,13 @@ fn parse_body(body: &[u8]) -> Result<ComposeTicket, TicketError> {
 
     let bad = || TicketError::Malformed;
     let target = target.ok_or_else(bad)?;
+    let host = host.ok_or_else(bad)?;
     let action = Action::parse(action.ok_or_else(bad)?).ok_or_else(bad)?;
     let list_size = list_size.ok_or_else(bad)?;
     let not_before = not_before.ok_or_else(bad)?;
     let expires = expires.ok_or_else(bad)?;
     if !plain_name(target, MAX_TARGET)
+        || !plain_name(host, MAX_TARGET)
         || list_size == 0
         || list_size > MAX_LIST
         || expires <= not_before
@@ -427,6 +440,7 @@ fn parse_body(body: &[u8]) -> Result<ComposeTicket, TicketError> {
     }
     Ok(ComposeTicket {
         target: target.to_owned(),
+        host: host.to_owned(),
         action,
         project: project.map(str::to_owned),
         list_sha384: list_sha384.ok_or_else(bad)?,
@@ -457,6 +471,7 @@ mod tests {
         aws_lc_rs::rand::fill(&mut list_sha384).unwrap();
         ComposeTicket {
             target: "app-host".into(),
+            host: "app.example.net".into(),
             action: Action::Up,
             project: Some("app".into()),
             list_sha384,
@@ -613,6 +628,36 @@ mod tests {
     }
 
     #[test]
+    fn host_bounds() {
+        let k = key();
+        let t = ticket();
+        for ok in ["a".to_string(), "h".repeat(MAX_TARGET)] {
+            let b = with_field(&t, TAG_HOST, ok.clone().into_bytes(), &k);
+            assert_eq!(verify(&b, &k).unwrap().host, ok);
+        }
+        for bad in [
+            Vec::new(),
+            vec![b'h'; MAX_TARGET + 1],
+            vec![0xff, 0xfe],
+            b"a\0b".to_vec(),
+            b"a\nb".to_vec(),
+        ] {
+            let b = with_field(&t, TAG_HOST, bad, &k);
+            assert_eq!(verify(&b, &k), Err(TicketError::Malformed));
+        }
+    }
+
+    #[test]
+    fn the_host_round_trips_and_is_signed() {
+        let k = key();
+        for t in [ticket(), recheck()] {
+            assert_eq!(verify(&t.encode_signed(&k), &k).unwrap().host, t.host);
+            let b = with_field(&t, TAG_HOST, b"other.example.net".to_vec(), &k);
+            assert_ne!(verify(&b, &k).unwrap().host, t.host);
+        }
+    }
+
+    #[test]
     fn an_unknown_action_is_refused() {
         let k = key();
         let t = ticket();
@@ -763,6 +808,7 @@ mod tests {
         for t in [ticket(), recheck()] {
             for tag in [
                 TAG_TARGET,
+                TAG_HOST,
                 TAG_ACTION,
                 TAG_LIST_SHA384,
                 TAG_LIST_SIZE,
@@ -781,7 +827,7 @@ mod tests {
     fn unknown_and_duplicate_tags_are_refused() {
         let k = key();
         let t = ticket();
-        for tag in [0x00, 0x0b, 0x7f, 0xff] {
+        for tag in [0x00, 0x0c, 0x7f, 0xff] {
             let mut f = fields(&t);
             f.push((tag, vec![1]));
             let b = sign_body(&body_of(&f), &k);
@@ -798,6 +844,7 @@ mod tests {
             TAG_NOT_BEFORE,
             TAG_EXPIRES,
             TAG_APPROVAL_ID,
+            TAG_HOST,
         ] {
             let mut f = fields(&t);
             let again = f.iter().find(|(t, _)| *t == tag).unwrap().clone();

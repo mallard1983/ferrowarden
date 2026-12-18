@@ -192,3 +192,55 @@ fn every_answer_the_helper_prints_passes_the_wrappers_grammar() {
         }
     }
 }
+
+#[test]
+fn a_file_counts_as_written_only_for_the_tickets_host() {
+    let record = |path: &str, target: &str, byte: u8| written::Written {
+        path: path.into(),
+        target: target.into(),
+        sha384: [byte; 48],
+    };
+    let records = [
+        record("/srv/app/.env", "app.example.net", 1),
+        record("/srv/app/key", "other.example.net", 2),
+    ];
+    // Written by a ticket for the ticket's host, with that content.
+    assert!(wrote_on(
+        &records,
+        "app.example.net",
+        "/srv/app/.env",
+        Some(&[1; 48])
+    ));
+    // The generation-reuse check asks about the path only.
+    assert!(wrote_on(&records, "app.example.net", "/srv/app/.env", None));
+    // Written for another host: not here.
+    assert!(!wrote_on(&records, "app.example.net", "/srv/app/key", None));
+    assert!(!wrote_on(
+        &records,
+        "app.example.net",
+        "/srv/app/key",
+        Some(&[2; 48])
+    ));
+    // Other content, other path, and a host that only differs in case or
+    // spelling: the match is exact, as the installer's is.
+    assert!(!wrote_on(
+        &records,
+        "app.example.net",
+        "/srv/app/.env",
+        Some(&[9; 48])
+    ));
+    assert!(!wrote_on(
+        &records,
+        "app.example.net",
+        "/srv/app/other",
+        None
+    ));
+    assert!(!wrote_on(
+        &records,
+        "App.example.net",
+        "/srv/app/.env",
+        None
+    ));
+    // A target's name is not a host.
+    assert!(!wrote_on(&records, "app-host", "/srv/app/.env", None));
+}

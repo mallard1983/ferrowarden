@@ -65,7 +65,7 @@ ferrowarden-compose --recheck
 
 `status` needs nothing. Every other call reads a ticket and the operator's list of protected paths from stdin: `ticket_len: u32`, the ticket, `list_len: u32`, the list (big-endian lengths; at most 16 KiB and 4 MiB).
 
-The ticket names the target, the action, the project (none for a recheck), the SHA-384, size and revision of the list, a random ID, a validity window of at most 15 minutes and the approval it came from (none for a recheck). It is signed with ML-DSA-87, with the key of the install tickets and a context string of its own, so neither kind can pass for the other. The format is the module comment of `src/ssh/compose_ticket.rs`. The list is `{"protected": ["/srv/app/.env", …]}`, at most 1024 patterns in the grammar of a target's protected paths.
+The ticket names the target and its host (the host name of the target, exactly as `write-file` puts it in an install ticket, which is what the installer records a written file under), the action, the project (none for a recheck), the SHA-384, size and revision of the list, a random ID, a validity window of at most 15 minutes and the approval it came from (none for a recheck). It is signed with ML-DSA-87, with the key of the install tickets and a context string of its own, so neither kind can pass for the other. The format is the module comment of `src/ssh/compose_ticket.rs`. The list is `{"protected": ["/srv/app/.env", …]}`, at most 1024 patterns in the grammar of a target's protected paths.
 
 In order, each failure answering `refused <reason>`:
 
@@ -92,7 +92,7 @@ that is, the service, its state, its health and its exit code. A name with any c
 ## What `up` does
 
 1. It reads every registered input. Each must be a regular file with one name, of at most 1 MiB, that only root and the write user can change, as must every directory above it (`input_unusable`, `input_unsafe`).
-2. An input that is a **protected file** (one on an operator's list, or one `write-file` wrote) must be a file that `write-file` wrote through one of the project's targets, and be unchanged since. The [installer's record](ferrowarden-exec.md#the-installer-ferrowarden-install) says so. Otherwise it is `input_not_written_here`: Ferrowarden does not know the values in it, so it could not scrub them.
+2. An input that is a **protected file** (one on an operator's list, or one `write-file` wrote) must be a file that `write-file` wrote on this host (the record's target is the ticket's host, compared exactly), and be unchanged since. The [installer's record](ferrowarden-exec.md#the-installer-ferrowarden-install) says so. Otherwise it is `input_not_written_here`: Ferrowarden does not know the values in it, so it could not scrub them.
 3. Compose renders the project to JSON, with every profile on, an empty environment, no remote includes, and in the Landlock domain described above (`render_failed`).
 4. The values of the protected env files are read the same way: Compose renders a one-service project whose only `env_file` is the file, so there is no second parser that could disagree with Compose's.
 5. The rendered project is [checked](#what-a-project-may-contain).

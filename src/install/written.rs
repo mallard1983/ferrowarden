@@ -5,9 +5,10 @@
 //!
 //! `ferrowarden-compose` has to tell a file that `write-file` wrote, whose
 //! values Ferrowarden knows and scrubs, from a file the operator listed as
-//! protected or anyone else made. "Written through this target" therefore
-//! means: the record exists, names one of the project's targets, and holds
-//! the SHA-384 of the file as it is now.
+//! protected or anyone else made. "Written on this host" therefore means: the
+//! record exists, names the host the compose ticket names (the `target` of
+//! the install ticket that wrote it, compared exactly), and holds the SHA-384
+//! of the file as it is now.
 //!
 //! A record is the file `<64 hex>`, the first 64 characters of the lower-case
 //! hex SHA-384 of the path, holding the JSON

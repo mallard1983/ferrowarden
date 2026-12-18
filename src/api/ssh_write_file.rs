@@ -101,11 +101,11 @@ const RUN_TIMEOUT: Duration = Duration::from_secs(150);
 /// one that is not yet valid or is past its end, and one already used.
 const TICKET_SECS: u64 = 300;
 
-/// The reason codes of the installer, as `src/install/mod.rs` lists them
-/// (`reason`). A refusal is passed on with its code only when it is one of
-/// these; any other text is `unknown`. A test keeps this list and the
-/// installer's together.
-pub(crate) const INSTALLER_REASONS: [&str; 19] = [
+/// The reason codes the installer can print: its own (`src/install/mod.rs`,
+/// `reason`) and the ticket's (`TicketError::reason`). A refusal is passed on
+/// with its code only when it is one of these; any other text is `unknown`.
+/// A test keeps this list and the installer's together.
+pub(crate) const INSTALLER_REASONS: [&str; 23] = [
     "usage",
     "not_root",
     "host_not_prepared",
@@ -125,6 +125,10 @@ pub(crate) const INSTALLER_REASONS: [&str; 19] = [
     "ticket_expired",
     "write_failed",
     "write_unsynced",
+    "internal",
+    "bad_ticket",
+    "bad_signature",
+    "ticket_not_yet_valid",
 ];
 
 /// The request.

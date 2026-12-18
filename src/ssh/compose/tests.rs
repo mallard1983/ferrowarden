@@ -238,3 +238,26 @@ fn a_retirement_recorded_while_a_recheck_ran_stays() {
     lists.done_with(&t, &what(1), change);
     assert!(lists.wanted(&t));
 }
+
+#[test]
+fn a_ticket_carries_the_targets_host_as_write_file_does() {
+    use aws_lc_rs::signature::{KeyPair, ML_DSA_87_SIGNING};
+    let k = PqdsaKeyPair::generate(&ML_DSA_87_SIGNING).unwrap();
+    let t = target("app-host");
+    let list = HostList {
+        json: b"{}".to_vec(),
+        sha384: [3; 48],
+        rev: 1,
+    };
+    let call = signed_call(&t, Action::Recheck, None, None, list, &k);
+    let public = k.public_key().as_ref().to_vec();
+    let ticket = ComposeTicket::verify(
+        &call.ticket,
+        &public,
+        u64::try_from(Utc::now().timestamp()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ticket.target, "app-host");
+    assert_eq!(ticket.host, t.host);
+    assert_eq!(ticket.host, "t.lab");
+}
