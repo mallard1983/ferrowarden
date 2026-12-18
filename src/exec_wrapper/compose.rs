@@ -2,10 +2,10 @@
 //! helper that runs registered Docker Compose projects (docs/ferrowarden-compose.md).
 //!
 //! The wrapper starts `sudo -n /usr/local/sbin/ferrowarden-compose <project>
-//! <action>` (or `--recheck` for a recheck) and, for every action but
-//! `status`, gives it `ticket_len u32 BE || ticket || list_len u32 BE || list`
-//! on stdin. The helper (root) checks the ticket and does everything else.
-//! `status` has nothing to send: its stdin is an empty pipe, closed at once.
+//! <action>` (or `--recheck` for a recheck) and gives it
+//! `ticket_len u32 BE || ticket || list_len u32 BE || list` on stdin, for
+//! every action, `status` included. The helper (root) checks the ticket and
+//! does everything else.
 //!
 //! As for an install, no program of the run user runs, so nothing is
 //! confined, the environment is only `PATH` and stderr is discarded.
@@ -23,9 +23,7 @@ use std::time::{Duration, Instant};
 use super::answer;
 use super::helper;
 use super::Config;
-use crate::frame::{
-    valid_compose_project, Compose, COMPOSE_ACTIONS, COMPOSE_RECHECK, COMPOSE_STATUS,
-};
+use crate::frame::{valid_compose_project, Compose, COMPOSE_ACTIONS, COMPOSE_RECHECK};
 
 /// The most of the helper's stdout the wrapper reads
 /// ([`crate::frame::MAX_COMPOSE_ANSWER`]).
@@ -66,14 +64,11 @@ pub fn run(cfg: &Config, compose: &Compose, timeout: Duration) -> Outcome {
         }
         _ => return Outcome::Unavailable,
     };
-    let mut input = Vec::new();
-    if compose.action != COMPOSE_STATUS {
-        input.reserve(8 + compose.ticket.len() + compose.list.len());
-        input.extend_from_slice(&(compose.ticket.len() as u32).to_be_bytes());
-        input.extend_from_slice(&compose.ticket);
-        input.extend_from_slice(&(compose.list.len() as u32).to_be_bytes());
-        input.extend_from_slice(&compose.list);
-    }
+    let mut input = Vec::with_capacity(8 + compose.ticket.len() + compose.list.len());
+    input.extend_from_slice(&(compose.ticket.len() as u32).to_be_bytes());
+    input.extend_from_slice(&compose.ticket);
+    input.extend_from_slice(&(compose.list.len() as u32).to_be_bytes());
+    input.extend_from_slice(&compose.list);
 
     let Some(mut child) = helper::spawn(&cfg.sudo, &cfg.compose_helper, &words) else {
         return Outcome::Unavailable;

@@ -62,6 +62,8 @@ const FS_MAKE_SYM: u64 = 1 << 12;
 const FS_REFER: u64 = 1 << 13;
 /// ABI 3.
 const FS_TRUNCATE: u64 = 1 << 14;
+/// ABI 5: `ioctl` on a character or block device opened after the ruleset.
+const FS_IOCTL_DEV: u64 = 1 << 15;
 
 /// ABI 4.
 const NET_CONNECT_TCP: u64 = 1 << 1;
@@ -73,7 +75,10 @@ const SCOPE_ABSTRACT_UNIX_SOCKET: u64 = 1 << 0;
 const SCOPE_SIGNAL: u64 = 1 << 1;
 
 /// Every right of the file system that a run could use to change the host,
-/// plus `EXECUTE`. Reading is not in it, so it stays unrestricted.
+/// plus `EXECUTE` and `IOCTL_DEV` (a device opened after the ruleset takes
+/// no `ioctl`: regular files, directories, pipes and sockets are not
+/// affected, nor are descriptors already open, nor the few commands the
+/// kernel always allows, like `FIONREAD`). Reading is not in it, so it stays unrestricted.
 const HANDLED_FS: u64 = FS_EXECUTE
     | FS_WRITE_FILE
     | FS_REMOVE_DIR
@@ -86,7 +91,8 @@ const HANDLED_FS: u64 = FS_EXECUTE
     | FS_MAKE_BLOCK
     | FS_MAKE_SYM
     | FS_REFER
-    | FS_TRUNCATE;
+    | FS_TRUNCATE
+    | FS_IOCTL_DEV;
 
 /// What a run may do in its private directory: everything it handles, except
 /// to execute.
@@ -244,7 +250,7 @@ pub(super) fn read_run(private: &Path, no_connect: bool) -> Result<Ruleset, Unav
 
     // 2. /dev/null.
     let null = open_path(Path::new("/dev/null"), false)?.ok_or(Unavailable::Incomplete)?;
-    add_rule(&ruleset, &null, FS_WRITE_FILE)?;
+    add_rule(&ruleset, &null, FS_WRITE_FILE | FS_IOCTL_DEV)?;
 
     // 3. Execute everywhere but in the private directory: each entry of each
     // directory on the way there, except the one that leads there.

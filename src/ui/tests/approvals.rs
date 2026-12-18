@@ -3767,6 +3767,10 @@ fn plan_shown(output: crate::ssh::plans::PlanOutput) -> crate::approvals::PlanSh
         path: "/srv/plans/main.tfplan".to_string(),
         sha384: "ab".repeat(48),
         made_by: "docker1-ro".to_string(),
+        made_with: crate::ssh::plans::MadeWith {
+            key_id: "key-plan-1".to_string(),
+            key_name: "plan-maker".to_string(),
+        },
         made_at: chrono::Utc::now(),
         output,
     }
@@ -3795,6 +3799,8 @@ async fn the_plan_of_a_bind_file_rule_is_shown_escaped_with_its_hash_and_where_i
         "/srv/plans/main.tfplan",
         &"ab".repeat(48),
         "made by <code>docker1-ro</code>",
+        "by a run of agent key plan-maker",
+        "<code>key-plan-1</code>",
         "Plan: 1 to destroy",
         "PLAN_MARKER_88",
     ] {

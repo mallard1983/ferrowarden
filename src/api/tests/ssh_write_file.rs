@@ -114,6 +114,8 @@ async fn wf_with(
     fake(&state).set_password("d1", &secret);
     fake(&state).set_password("d2", &random_secret());
     fake(&state).set_password("d3", &random_secret());
+    // The fake serves each value with the item's URIs as it lists them.
+    fake(&state).show(&state.credentials.read().await.clone());
 
     let pin = server.host_key.public_key().to_openssh().unwrap();
     let write_paths = json!([
@@ -304,6 +306,7 @@ async fn a_write_is_held_then_sent_as_a_ticket_and_the_content_with_the_value_in
     // The ticket verifies under the install key and says what was approved.
     let t = w.ticket(0);
     assert_eq!(t.target, HOST, "the ticket names the host");
+    assert_eq!(t.port, w.server.port, "and the target's port");
     assert_eq!(t.path, path);
     assert_eq!(t.group, None);
     assert_eq!(t.size, content.len() as u64);
@@ -650,6 +653,7 @@ async fn a_binding_is_the_targets_name_whatever_its_case_and_a_trailing_slash() 
         );
     }
     fake(&w.state).set_password("d4", &random_secret());
+    fake(&w.state).show(&w.state.credentials.read().await.clone());
     let (status, j) = write_approved(
         &w,
         json!({"target":"wf-write","path":format!("{DIR}/a"),"content":"{{vault:shouty}}"}),
@@ -943,6 +947,31 @@ async fn a_credential_that_stops_being_bound_while_held_is_refused_and_nothing_i
     assert!(w.requests().is_empty());
     assert!(w.written().is_empty());
     assert_eq!(fake(&w.state).value_reads(), 0);
+}
+
+/// The binding is checked against the credential map, and the value comes
+/// from a later read of the vault, after the approval. An item that lost
+/// `ssh://<target>` in the vault meanwhile, the map not yet refreshed, is
+/// refused when its value is read: nothing is sent, and the map is refreshed.
+#[tokio::test]
+async fn a_credential_unbound_in_the_vault_before_its_value_is_read_is_not_written() {
+    let w = wf(WAIT_LONG, ok_reply).await;
+    fake(&w.state).edit_item("d1", |e| e.uris = vec!["https://moved.lab".into()]);
+    let (status, j) = write_approved(&w, body(&format!("{DIR}/a"))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{j}");
+    assert_eq!(j["code"], "credential_changed", "{j}");
+    assert!(w.requests().is_empty(), "the host was sent nothing");
+    assert!(!j.to_string().contains(&w.secret));
+    let mut refreshed = false;
+    for _ in 0..100 {
+        let uris = w.state.credentials.read().await["app_db"][0].uris.clone();
+        if uris == ["https://moved.lab"] {
+            refreshed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(refreshed, "the credential map was refreshed");
 }
 
 #[tokio::test]
@@ -1257,17 +1286,10 @@ async fn the_credentials_binding_and_the_plan_are_read_in_one_go() {
         .unwrap();
     let placeholders = template_placeholders_of("{{vault:app_db}}");
     // Bound: the plan is made from the same read.
-    let fields = crate::api::ssh_exec::approval_fields_bound(
-        &w.state,
-        &target,
-        &placeholders,
-        None,
-        &[],
-        None,
-        true,
-    )
-    .await
-    .unwrap();
+    let fields =
+        crate::api::ssh_exec::approval_fields(&w.state, &target, &placeholders, None, &[], None)
+            .await
+            .unwrap();
     assert!(fields.stdin_plan.is_some());
     // The binding dropped (as a refresh of the map can): refused by the very
     // call that would make the plan, with no plan.
@@ -1278,31 +1300,13 @@ async fn the_credentials_binding_and_the_plan_are_read_in_one_go() {
             vec![CredentialEntry::login("d1", &["https://moved.lab"])],
         );
     }
-    let refused = crate::api::ssh_exec::approval_fields_bound(
-        &w.state,
-        &target,
-        &placeholders,
-        None,
-        &[],
-        None,
-        true,
-    )
-    .await;
+    let refused =
+        crate::api::ssh_exec::approval_fields(&w.state, &target, &placeholders, None, &[], None)
+            .await;
     assert!(matches!(
         refused,
         Err(crate::error::FerroError::CredentialHostNotAllowed { .. })
     ));
-    // A forward-style call asks nothing of the binding.
-    assert!(crate::api::ssh_exec::approval_fields(
-        &w.state,
-        &target,
-        &placeholders,
-        None,
-        &[],
-        None
-    )
-    .await
-    .is_ok());
 }
 
 fn template_placeholders_of(

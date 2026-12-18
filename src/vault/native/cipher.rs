@@ -551,6 +551,7 @@ pub fn access_of(keys: &Keys<'_>, c: &RawCipher) -> FerroResult<crate::vault::It
         approval_cap: entry.approval_cap,
         windows: entry.windows,
         redact: entry.redact,
+        uris: entry.uris,
     })
 }
 

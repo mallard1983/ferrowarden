@@ -107,7 +107,7 @@ RUN apt-get update \
     && install -d -o root -g root -m 0700 /var/lib/ferrowarden-install/spent \
     && printf '%s\n' \
         '# Written by docker/ssh-target.Dockerfile: the test stack'"'"'s installer configuration.' \
-        'target ssh-target' \
+        'target ssh-target 22' \
         'allow /srv/fw-write' \
         'allow /srv/fw-write-group group fwsvc' \
         > /etc/ferrowarden-exec/install.conf \
@@ -135,7 +135,10 @@ RUN printf '%s\n' 'fwwrite ALL=(root) NOPASSWD: /usr/local/sbin/ferrowarden-comp
     && printf '%s\n' 'services: {}' > /srv/app/compose.yml \
     && printf '%s\n' 'target e2e-compose' 'write-user fwwrite' 'directory /srv/app' \
         'compose /srv/app/compose.yml' \
-        > /etc/ferrowarden-exec/compose/app.conf
+        > /etc/ferrowarden-exec/compose/app.conf \
+    && printf '%s\n' 'target e2e-elsewhere' 'directory /srv/app' \
+        'compose /srv/app/compose.yml' \
+        > /etc/ferrowarden-exec/compose/elsewhere.conf
 
 # Small programs for the commands the tests run (root's, mode 0755: a read
 # run's program may not be changeable by its user).

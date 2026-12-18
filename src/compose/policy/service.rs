@@ -323,8 +323,15 @@ fn value_ok(
         "mem_limit" | "mem_reservation" | "memswap_limit" | "cpus" | "shm_size" => {
             text_or_number(v, key)?
         }
-        "cpu_shares" | "pids_limit" | "scale" | "oom_score_adj" => {
+        "cpu_shares" | "pids_limit" | "scale" => {
             integer(v, key)?;
+        }
+        // A negative score makes the container less likely to be killed than
+        // the host's own processes (Docker lets the daemon set it).
+        "oom_score_adj" => {
+            if !(0..=1000).contains(&integer(v, key)?) {
+                return Err(bad(key));
+            }
         }
         "deploy" => deploy(v, ctx)?,
         "init" | "tty" | "stdin_open" | "read_only" | "attach" => {

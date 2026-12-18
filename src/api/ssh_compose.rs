@@ -109,8 +109,12 @@ pub(super) struct Sent {
 }
 
 /// The call of a matched rule as the wrapper gets it, and the list that goes
-/// with it, with the change to the targets it was made after (none for
-/// `status`, which needs no ticket).
+/// with it, with the change to the targets it was made after.
+///
+/// A `status` has a ticket too, so that the run of one target cannot read a
+/// project registered only for another: nobody approves it, and the helper
+/// neither spends it nor takes its list, so nothing is noted of the list (no
+/// [`Sent`]). It needs the install key, as any ticket does.
 pub(super) async fn call(
     state: &Arc<AppState>,
     target: &Target,
@@ -118,12 +122,16 @@ pub(super) async fn call(
     approval_id: Option<String>,
 ) -> FerroResult<(Compose, Option<Sent>)> {
     let Some(action) = call.change else {
-        let status = Compose {
-            action: call.action().to_string(),
-            project: Some(call.project.clone()),
-            ticket: Vec::new(),
-            list: Vec::new(),
-        };
+        let key = state.install_key().ok_or_else(no_key)?;
+        let list = host_list(state, target).await?;
+        let status = signed_call(
+            target,
+            compose_ticket::Action::Status,
+            Some(call.project.as_str()),
+            None,
+            list,
+            key.pair(),
+        );
         return Ok((status, None));
     };
     // A change is a write rule, which is always held, so it has its approval.

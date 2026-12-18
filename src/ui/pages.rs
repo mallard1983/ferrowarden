@@ -532,6 +532,9 @@ pub struct PlanRow {
     /// The SHA-384 of the plan file, in hex.
     pub sha384: String,
     pub made_by: String,
+    /// The agent key whose run made the plan: its name and id.
+    pub key_name: String,
+    pub key_id: String,
     pub made_at: String,
     /// The output was kept as text: `output` holds it.
     pub has_output: bool,

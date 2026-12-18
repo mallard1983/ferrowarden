@@ -403,12 +403,14 @@ impl FakeVault {
                     approval_cap: super::model::ApprovalCap::Absent,
                     windows: crate::windows::ItemWindows::Absent,
                     redact: crate::redact::ItemRedact::Absent,
+                    uris: Vec::new(),
                 },
                 |e| super::ItemAccess {
                     approval_required: e.approval_required,
                     approval_cap: e.approval_cap,
                     windows: e.windows,
                     redact: e.redact.clone(),
+                    uris: e.uris.clone(),
                 },
             )
     }
@@ -495,6 +497,7 @@ impl Vault for FakeVault {
             approval_cap,
             windows,
             redact,
+            uris: _,
         } = self.access_of(id);
         let values = self.values.lock().unwrap();
         let get = |key: &'static str| values.get(&(id.to_string(), key));

@@ -45,7 +45,7 @@
 //! | 0x0b | makes_bind_file | 0 or 1 | a path (checked like a `reads` path) the main command writes. The wrapper has the command write to a path in the private directory instead and, when it exits with code 0, hashes the file while copying it to the path, and returns the hash as the end frame's `bind_file_sha384` |
 //! | 0x0c | git_key | 0 or 1 | an OpenSSH private key as text, 1 to [`MAX_GIT_KEY`] bytes, no NUL. A secret. The wrapper loads it into a private `ssh-agent` for the main command only |
 //! | 0x0d | install | 0 or 1 | `ticket_len: u32`, the ticket (1 to [`MAX_INSTALL_TICKET`] bytes), then the file content, which is the rest of the value (1 to [`MAX_INSTALL_CONTENT`] bytes). The content is a secret. A request with `install` writes a file instead of running a program: it has no argv, cwd, env, stdin, prepare, reads, bind_file, makes_bind_file or git_key, and its kind is write. The wrapper hands the ticket and the content to the host's installer, which checks the ticket |
-//! | 0x0e | compose | 0 or 1 | one call of the host's `ferrowarden-compose`: `action_len: u32`, the action (one of [`COMPOSE_ACTIONS`]), `project_len: u32`, the project's name (1 to [`MAX_COMPOSE_PROJECT`] lower-case letters, digits and `-`, not at either end; none for `recheck`), `ticket_len: u32`, the ticket (1 to [`MAX_COMPOSE_TICKET`] bytes), then the list of protected paths the ticket names, which is the rest of the value (1 to [`MAX_COMPOSE_LIST`] bytes). `status` has neither ticket nor list. A request with `compose` carries nothing else that an `install` request may not, and its kind is write, except that `status` may have either. The wrapper hands all of it to the helper, which checks the ticket, and returns the helper's answer as stdout with exit code 0 (`ok`) or 1 (`refused`) |
+//! | 0x0e | compose | 0 or 1 | one call of the host's `ferrowarden-compose`: `action_len: u32`, the action (one of [`COMPOSE_ACTIONS`]), `project_len: u32`, the project's name (1 to [`MAX_COMPOSE_PROJECT`] lower-case letters, digits and `-`, not at either end; none for `recheck`), `ticket_len: u32`, the ticket (1 to [`MAX_COMPOSE_TICKET`] bytes), then the list of protected paths the ticket names, which is the rest of the value (1 to [`MAX_COMPOSE_LIST`] bytes). `status` has them too (its ticket changes nothing and nobody approves it). A request with `compose` carries nothing else that an `install` request may not, and its kind is write, except that `status` may have either. The wrapper hands all of it to the helper, which checks the ticket, and returns the helper's answer as stdout with exit code 0 (`ok`) or 1 (`refused`) |
 //!
 //! **Response**: the header, then frames until exactly one *final* frame.
 //! A frame is `type: u8, len: u32, payload: len bytes`:
@@ -172,7 +172,8 @@ pub const COMPOSE_ACTIONS: [&str; 8] = [
     COMPOSE_STATUS,
     COMPOSE_RECHECK,
 ];
-/// The call that changes nothing and needs no ticket.
+/// The call that changes nothing: its ticket needs no approval and is not
+/// spent.
 pub const COMPOSE_STATUS: &str = "status";
 /// The call that names no project.
 pub const COMPOSE_RECHECK: &str = "recheck";
@@ -658,10 +659,9 @@ pub struct Compose {
     pub action: String,
     /// The project: `None` for a recheck and for nothing else.
     pub project: Option<String>,
-    /// The ticket, as the helper reads it (empty for `status`). Not a secret,
-    /// but not shown.
+    /// The ticket, as the helper reads it. Not a secret, but not shown.
     pub ticket: Vec<u8>,
-    /// The protected paths the ticket names (empty for `status`). Policy.
+    /// The protected paths the ticket names. Policy.
     pub list: Vec<u8>,
 }
 
@@ -725,9 +725,9 @@ impl Compose {
     }
 
     /// The call itself: a known action, a project exactly when the action has
-    /// one, spelled as a project's name is, and a ticket with its list
-    /// exactly when the action needs them. The name becomes an argument of a
-    /// command that root runs, so nothing but a name passes.
+    /// one, spelled as a project's name is, and a ticket with its list. The
+    /// name becomes an argument of a command that root runs, so nothing but a
+    /// name passes. Only `status` may be sent for a read target.
     fn validate(&self, kind: TargetKind) -> Result<(), FrameError> {
         let bad = |what| Err(FrameError::Malformed { what });
         if !COMPOSE_ACTIONS.contains(&self.action.as_str()) {
@@ -745,13 +745,7 @@ impl Compose {
             }
             _ => {}
         }
-        if self.action == COMPOSE_STATUS {
-            if !self.ticket.is_empty() || !self.list.is_empty() {
-                return bad("compose: a status with a ticket or a list");
-            }
-            return Ok(());
-        }
-        if kind != TargetKind::Write {
+        if self.action != COMPOSE_STATUS && kind != TargetKind::Write {
             return bad("compose: a change for a read target");
         }
         if self.ticket.is_empty() || self.ticket.len() > MAX_COMPOSE_TICKET {

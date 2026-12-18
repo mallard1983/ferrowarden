@@ -8,6 +8,8 @@ It is a client-side bridge. It runs next to the agent, holds one agent key, and 
 
 Transport is stdio only. Streamable HTTP is not implemented.
 
+**There are no SSH tools.** The MCP server has `list_credentials` and `http_request` only. Running a command or writing a file on a host over SSH (`POST /v1/ssh/exec`, `POST /v1/ssh/write-file`) is done with plain HTTP calls to the Ferrowarden API, as the agent skill describes: see [Running commands on a host over SSH](agent-skill.md#running-commands-on-a-host-over-ssh).
+
 ## Install
 
 Pick one.

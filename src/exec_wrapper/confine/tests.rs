@@ -394,6 +394,36 @@ fn dev_null_can_be_written() {
     assert_eq!(confined(&rs, || write_open(&null)), 0);
 }
 
+/// The errno of a terminal `ioctl` on a device opened now (`ENOTTY` when the
+/// kernel lets the call through to a device that is no terminal), or the errno
+/// of the open.
+fn device_ioctl(path: &CString) -> i32 {
+    // SAFETY: open on a valid C string.
+    let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return errno();
+    }
+    // SAFETY: TCGETS with a buffer large enough for a `termios`.
+    let mut t = std::mem::MaybeUninit::<libc::termios>::zeroed();
+    let rc = unsafe { libc::ioctl(fd, libc::TCGETS, t.as_mut_ptr()) };
+    let e = if rc == 0 { 0 } else { errno() };
+    // SAFETY: closes the descriptor just opened.
+    unsafe { libc::close(fd) };
+    e
+}
+
+#[test]
+fn a_device_opened_by_a_read_run_takes_no_ioctl_but_dev_null_does() {
+    let (_tmp, run) = private();
+    let zero = cs("/dev/zero");
+    let null = cs("/dev/null");
+    // Without the ruleset the call reaches the device, which is no terminal.
+    assert_eq!(device_ioctl(&zero), libc::ENOTTY);
+    let rs = read_run(&run, false).unwrap();
+    assert_eq!(confined(&rs, || device_ioctl(&zero)), libc::EACCES);
+    assert_eq!(confined(&rs, || device_ioctl(&null)), libc::ENOTTY);
+}
+
 #[test]
 fn no_connect_denies_a_tcp_connection_and_without_it_the_connection_works() {
     let (_tmp, run) = private();

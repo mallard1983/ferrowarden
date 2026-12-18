@@ -5529,7 +5529,13 @@ mod compose {
     }
 
     fn status(h: &Host) -> Request {
-        let mut req = call(h, COMPOSE_STATUS, Some("app"), b"", b"");
+        let mut req = call(
+            h,
+            COMPOSE_STATUS,
+            Some("app"),
+            b"st",
+            br#"{"protected":[]}"#,
+        );
         req.kind = TargetKind::Read;
         req
     }
@@ -5629,7 +5635,7 @@ mod compose {
     }
 
     #[test]
-    fn a_status_sends_nothing_and_works_for_a_read_target() {
+    fn a_status_sends_its_ticket_and_works_for_a_read_target() {
         let h = host_with_helper(
             r#"printf '%s\n' "$@" > "$d/argv"; cat > "$d/stdin"; printf 'ok\nservice web running none -\n'"#,
         );
@@ -5640,7 +5646,12 @@ mod compose {
             fs::read_to_string(h._tmp.path().join("argv")).unwrap(),
             "app\nstatus\n"
         );
-        assert!(fs::read(h._tmp.path().join("stdin")).unwrap().is_empty());
+        let mut want = 2u32.to_be_bytes().to_vec();
+        want.extend_from_slice(b"st");
+        let list = br#"{"protected":[]}"#;
+        want.extend_from_slice(&(list.len() as u32).to_be_bytes());
+        want.extend_from_slice(list);
+        assert_eq!(fs::read(h._tmp.path().join("stdin")).unwrap(), want);
     }
 
     #[test]

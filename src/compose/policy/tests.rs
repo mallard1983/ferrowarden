@@ -950,6 +950,26 @@ fn every_allowed_key_refuses_a_value_of_the_wrong_shape() {
 }
 
 #[test]
+fn oom_score_adj_may_not_be_negative() {
+    for (value, ok) in [
+        (0, true),
+        (100, true),
+        (1000, true),
+        (-1, false),
+        (1001, false),
+    ] {
+        let mut t = sample_t();
+        t.web("oom_score_adj", json!(value));
+        let got = t.run().err().map(|r| r.0);
+        if ok {
+            assert_eq!(got, None, "{value}");
+        } else {
+            assert_eq!(got, Some("bad_oom_score_adj"), "{value}");
+        }
+    }
+}
+
+#[test]
 fn an_unknown_key_at_every_level_is_refused() {
     use reason::*;
     let levels: &[(&str, &str)] = &[

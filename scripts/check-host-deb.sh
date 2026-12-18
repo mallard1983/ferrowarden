@@ -53,6 +53,7 @@ check_all() {
   expect /var/lib/ferrowarden-compose "root:root 700"
   expect /usr/lib/tmpfiles.d/ferrowarden-exec.conf "root:root 644"
   expect /usr/share/doc/ferrowarden-host/copyright "root:root 644"
+  grep -q "under their own licences" /usr/share/doc/ferrowarden-host/copyright || bad "copyright has no third-party notices"
   for p in /usr/local/bin/ferrowarden-exec /usr/local/sbin/ferrowarden-install \
     /usr/local/sbin/ferrowarden-compose /etc/ferrowarden-exec \
     /etc/ferrowarden-exec/compose /var/lib/ferrowarden-install \

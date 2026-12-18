@@ -17,6 +17,11 @@
 //! no longer exists or has changed (a changed rule or key may mean another
 //! command wrote the file): the request is then refused as having no plan.
 //!
+//! A record also names the **agent key whose run made it** (its id and
+//! name, never its token), and the approval of an apply shows it: the key
+//! that asks to apply a plan need not be the key that made it, and the
+//! person who approves sees both. A plan made by another key is not refused.
+//!
 //! Records are held in memory only. A restart empties the store, and the
 //! agent runs the plan again. No more than [`MAX_PLANS`] are kept; one more
 //! evicts the oldest. Nothing here keeps stderr, argv or anything the run did
@@ -92,6 +97,23 @@ impl std::fmt::Debug for PlanOutput {
     }
 }
 
+/// The agent key whose run made a plan: its id and its name, as events and
+/// the approval pages name a key. Never its token or the token's hash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MadeWith {
+    pub key_id: String,
+    pub key_name: String,
+}
+
+impl MadeWith {
+    pub fn of(key: &crate::state::AgentKey) -> Self {
+        Self {
+            key_id: key.id.clone(),
+            key_name: key.name.clone(),
+        }
+    }
+}
+
 /// One recorded plan.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PlanRecord {
@@ -101,6 +123,8 @@ pub struct PlanRecord {
     pub target: String,
     /// The version of that target ([`Target::version`]) when it ran.
     pub target_version: String,
+    /// The agent key whose run made it.
+    pub made_with: MadeWith,
     pub made_at: DateTime<Utc>,
     /// What the run printed, for the person who approves.
     pub output: PlanOutput,
@@ -112,6 +136,7 @@ impl std::fmt::Debug for PlanRecord {
             .field("sha384", &crate::digest::hex(&self.sha384))
             .field("target", &self.target)
             .field("target_version", &self.target_version)
+            .field("made_with", &self.made_with)
             .field("made_at", &self.made_at)
             .field("output", &self.output)
             .finish()
@@ -139,7 +164,8 @@ impl PlanStore {
     }
 
     /// Records the plan a finished run made, if it made one: the rule has a
-    /// `makes_bind_file` and the wrapper returned the hash of the file. Any
+    /// `makes_bind_file` and the wrapper returned the hash of the file.
+    /// `made_with` is the agent key whose request ran. Any
     /// earlier record of the same host, port and path is replaced. At
     /// [`MAX_PLANS`] records, the oldest goes.
     pub fn record(
@@ -147,6 +173,7 @@ impl PlanStore {
         target: &Target,
         rule: &RuleMatch,
         outcome: &ExecOutcome,
+        made_with: &MadeWith,
         now: DateTime<Utc>,
     ) {
         let (Some(path), Some(sha384)) = (&rule.makes_bind_file, outcome.bind_file_sha384) else {
@@ -156,6 +183,7 @@ impl PlanStore {
             sha384,
             target: target.name.clone(),
             target_version: target.version(),
+            made_with: made_with.clone(),
             made_at: now,
             output: PlanOutput::of(&outcome.stdout, outcome.truncated),
         };

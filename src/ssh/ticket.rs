@@ -22,7 +22,7 @@
 //!
 //! | tag  | name        | value |
 //! |------|-------------|-------|
-//! | 0x01 | target      | the target's host (what `ferrowarden-install` matches against its `target` lines), UTF-8, 1 to [`MAX_HOST`] bytes, no control characters |
+//! | 0x01 | target      | the target's host (what `ferrowarden-install` matches, with `port`, against its `target` lines), UTF-8, 1 to [`MAX_HOST`] bytes, no control characters |
 //! | 0x02 | path        | the file to write: absolute, at most [`MAX_PATH`] bytes, no NUL, no empty, `.` or `..` component, not `/`, no trailing `/` |
 //! | 0x03 | group       | 0 or 1 times: a group name, UTF-8, 1 to [`MAX_GROUP`] bytes, no `:` or control character. Absent: the file is `root:root` 0600. Present: `root:<group>` 0640 |
 //! | 0x04 | sha384      | 48 bytes: the SHA-384 of the content |
@@ -31,6 +31,7 @@
 //! | 0x07 | not_before  | `u64`, unix seconds |
 //! | 0x08 | expires     | `u64`, unix seconds, after `not_before` by at most [`MAX_LIFETIME`] seconds |
 //! | 0x09 | approval_id | UTF-8, 1 to [`MAX_APPROVAL_ID`] bytes: the host's log can name the approval; nothing reads it |
+//! | 0x0a | port        | `u16`, 1 to 65535: the target's SSH port. The installer matches the host and the port together against its `target` lines, so two machines behind one host name on different ports cannot take each other's tickets |
 //!
 //! The signature is ML-DSA-87 over [`SIGN_CONTEXT`] followed by everything
 //! before `sig_len` (the magic, the version, `body_len` and the body), and is
@@ -90,6 +91,7 @@ const TAG_TICKET_ID: u8 = 0x06;
 const TAG_NOT_BEFORE: u8 = 0x07;
 const TAG_EXPIRES: u8 = 0x08;
 const TAG_APPROVAL_ID: u8 = 0x09;
+const TAG_PORT: u8 = 0x0a;
 
 /// Why a ticket was not accepted. Each maps to the reason code
 /// `ferrowarden-install` prints ([`TicketError::reason`]); none carries any
@@ -127,6 +129,8 @@ impl TicketError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ticket {
     pub target: String,
+    /// The target's SSH port, 1 to 65535.
+    pub port: u16,
     pub path: String,
     /// `None`: `root:root` 0600. `Some`: `root:<group>` 0640.
     pub group: Option<String>,
@@ -180,6 +184,7 @@ impl Ticket {
         put(&mut body, TAG_NOT_BEFORE, &self.not_before.to_be_bytes());
         put(&mut body, TAG_EXPIRES, &self.expires.to_be_bytes());
         put(&mut body, TAG_APPROVAL_ID, self.approval_id.as_bytes());
+        put(&mut body, TAG_PORT, &self.port.to_be_bytes());
         body
     }
 
@@ -307,6 +312,15 @@ fn u64_of(value: &[u8]) -> Result<u64, TicketError> {
     Ok(u64::from_be_bytes(b))
 }
 
+/// A port: two bytes, not 0.
+pub(crate) fn port_of(value: &[u8]) -> Result<u16, TicketError> {
+    let b: [u8; 2] = value.try_into().map_err(|_| TicketError::Malformed)?;
+    match u16::from_be_bytes(b) {
+        0 => Err(TicketError::Malformed),
+        port => Ok(port),
+    }
+}
+
 /// Parses the body's fields and checks every bound.
 fn parse_body(body: &[u8]) -> Result<Ticket, TicketError> {
     let mut target = None;
@@ -318,6 +332,7 @@ fn parse_body(body: &[u8]) -> Result<Ticket, TicketError> {
     let mut not_before = None;
     let mut expires = None;
     let mut approval_id = None;
+    let mut port = None;
 
     let mut cur = Cursor { data: body };
     while !cur.data.is_empty() {
@@ -338,6 +353,7 @@ fn parse_body(body: &[u8]) -> Result<Ticket, TicketError> {
             TAG_NOT_BEFORE => not_before.replace(u64_of(value)?).is_some(),
             TAG_EXPIRES => expires.replace(u64_of(value)?).is_some(),
             TAG_APPROVAL_ID => approval_id.replace(text(value)?).is_some(),
+            TAG_PORT => port.replace(port_of(value)?).is_some(),
             _ => return Err(TicketError::Malformed),
         };
         if seen {
@@ -365,6 +381,7 @@ fn parse_body(body: &[u8]) -> Result<Ticket, TicketError> {
     }
     Ok(Ticket {
         target: target.to_owned(),
+        port: port.ok_or_else(bad)?,
         path: path.to_owned(),
         group: group.map(str::to_owned),
         sha384: sha384.ok_or_else(bad)?,
@@ -392,6 +409,7 @@ mod tests {
         aws_lc_rs::rand::fill(&mut ticket_id).unwrap();
         Ticket {
             target: "app-host".into(),
+            port: 2222,
             path: "/srv/app/config.toml".into(),
             group: None,
             sha384: [7; 48],
@@ -594,11 +612,39 @@ mod tests {
     }
 
     #[test]
+    fn port_bounds_and_signed() {
+        let k = key();
+        let t = ticket();
+        for ok in [1u16, 22, 65535] {
+            let b = with_field(&t, TAG_PORT, ok.to_be_bytes().to_vec(), &k);
+            assert_eq!(verify(&b, &k).unwrap().port, ok);
+        }
+        for bad in [
+            vec![0, 0],
+            Vec::new(),
+            vec![22],
+            vec![0, 0, 22],
+            vec![0, 22, 0],
+        ] {
+            let b = with_field(&t, TAG_PORT, bad, &k);
+            assert_eq!(verify(&b, &k), Err(TicketError::Malformed));
+        }
+        // The port is in what is signed: a ticket for one port changed to
+        // another is not the key's. It is the body's last field.
+        let mut b = t.encode_signed(&k);
+        let body_len = u32::from_be_bytes(b[6..10].try_into().unwrap()) as usize;
+        assert_eq!(b[8 + body_len..10 + body_len], 2222u16.to_be_bytes());
+        b[9 + body_len] ^= 1;
+        assert_eq!(verify(&b, &k), Err(TicketError::BadSignature));
+    }
+
+    #[test]
     fn every_required_field_is_required() {
         let k = key();
         let t = ticket();
         for tag in [
             TAG_TARGET,
+            TAG_PORT,
             TAG_PATH,
             TAG_SHA384,
             TAG_SIZE,
@@ -616,13 +662,20 @@ mod tests {
     fn unknown_and_duplicate_tags_are_refused() {
         let k = key();
         let t = ticket();
-        for tag in [0x00, 0x0a, 0x7f, 0xff] {
+        for tag in [0x00, 0x0b, 0x7f, 0xff] {
             let mut f = fields(&t);
             f.push((tag, vec![1]));
             let b = sign_body(&body_of(&f), &k);
             assert_eq!(verify(&b, &k), Err(TicketError::Malformed), "{tag}");
         }
-        for tag in [TAG_TARGET, TAG_PATH, TAG_SIZE, TAG_EXPIRES, TAG_APPROVAL_ID] {
+        for tag in [
+            TAG_TARGET,
+            TAG_PATH,
+            TAG_SIZE,
+            TAG_EXPIRES,
+            TAG_APPROVAL_ID,
+            TAG_PORT,
+        ] {
             let mut f = fields(&t);
             let again = f.iter().find(|(t, _)| *t == tag).unwrap().clone();
             f.push(again);

@@ -6,13 +6,14 @@
 //! `ferrowarden-compose` has to tell a file that `write-file` wrote, whose
 //! values Ferrowarden knows and scrubs, from a file the operator listed as
 //! protected or anyone else made. "Written on this host" therefore means: the
-//! record exists, names the host the compose ticket names (the `target` of
-//! the install ticket that wrote it, compared exactly), and holds the SHA-384
-//! of the file as it is now.
+//! record exists, names the host and the port the compose ticket names (the
+//! `target` and `port` of the install ticket that wrote it, compared exactly),
+//! and holds the SHA-384 of the file as it is now.
 //!
 //! A record is the file `<64 hex>`, the first 64 characters of the lower-case
 //! hex SHA-384 of the path, holding the JSON
-//! `{"path":…,"target":…,"sha384":"<96 hex>"}`, where the hash is of the
+//! `{"path":…,"target":…,"port":…,"sha384":"<96 hex>"}` (the port a number,
+//! 1 to 65535), where the hash is of the
 //! content the installer is about to put at that path. It is written durably
 //! (temporary file, sync, rename, sync of the directory) **before** the file
 //! is installed. A crash or a failed write in between leaves a record whose
@@ -54,11 +55,12 @@ const TEMP_PREFIX: &str = ".fwwritten-tmp-";
 const NAME_LEN: usize = 64;
 
 /// A record: the installer put (or was about to put) a file with this hash at
-/// `path` for `target`.
+/// `path` for `target` on `port`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Written {
     pub path: String,
     pub target: String,
+    pub port: u16,
     pub sha384: [u8; 48],
 }
 
@@ -68,6 +70,7 @@ pub(crate) struct Written {
 struct Raw {
     path: String,
     target: String,
+    port: u16,
     sha384: String,
 }
 
@@ -115,13 +118,20 @@ fn unhex(text: &str) -> Option<[u8; 48]> {
 /// Writes the record of `path`, durably, replacing any older one. `dir` is
 /// from [`open_dir`]. `Err` means the record is not known to be on disk, and
 /// the caller must not install the file.
-pub(crate) fn record(dir: &OwnedFd, path: &str, target: &str, sha384: &[u8; 48]) -> Result<(), ()> {
-    if !valid_path(path) || !target_ok(target) {
+pub(crate) fn record(
+    dir: &OwnedFd,
+    path: &str,
+    target: &str,
+    port: u16,
+    sha384: &[u8; 48],
+) -> Result<(), ()> {
+    if !valid_path(path) || !target_ok(target) || port == 0 {
         return Err(());
     }
     let raw = Raw {
         path: path.to_owned(),
         target: target.to_owned(),
+        port,
         sha384: hex(sha384),
     };
     let bytes = serde_json::to_vec(&raw).map_err(|_| ())?;
@@ -132,13 +142,18 @@ pub(crate) fn record(dir: &OwnedFd, path: &str, target: &str, sha384: &[u8; 48])
 /// Reads one record's bytes as the record of the file called `name`.
 fn parse(bytes: &[u8], name: &OsStr) -> Result<Written, ()> {
     let raw: Raw = serde_json::from_slice(bytes).map_err(|_| ())?;
-    if !valid_path(&raw.path) || !target_ok(&raw.target) || name_of(&raw.path) != name {
+    if !valid_path(&raw.path)
+        || !target_ok(&raw.target)
+        || raw.port == 0
+        || name_of(&raw.path) != name
+    {
         return Err(());
     }
     Ok(Written {
         sha384: unhex(&raw.sha384).ok_or(())?,
         path: raw.path,
         target: raw.target,
+        port: raw.port,
     })
 }
 
@@ -227,13 +242,14 @@ mod tests {
     fn a_record_is_written_and_found() {
         let t = dir();
         let h = random_hash();
-        record(&t.fd, "/srv/app/.env", "host-a", &h).unwrap();
+        record(&t.fd, "/srv/app/.env", "host-a", 2222, &h).unwrap();
         let found = lookup(&t.fd, "/srv/app/.env").unwrap().unwrap();
         assert_eq!(
             found,
             Written {
                 path: "/srv/app/.env".into(),
                 target: "host-a".into(),
+                port: 2222,
                 sha384: h
             }
         );
@@ -244,15 +260,17 @@ mod tests {
             0o600
         );
         let text = std::fs::read_to_string(&file).unwrap();
-        assert!(text.starts_with("{\"path\":\"/srv/app/.env\",\"target\":\"host-a\",\"sha384\":\""));
+        assert!(text.starts_with(
+            "{\"path\":\"/srv/app/.env\",\"target\":\"host-a\",\"port\":2222,\"sha384\":\""
+        ));
     }
 
     #[test]
     fn a_new_record_replaces_the_old_one() {
         let t = dir();
-        record(&t.fd, "/srv/a", "host-a", &random_hash()).unwrap();
+        record(&t.fd, "/srv/a", "host-a", 22, &random_hash()).unwrap();
         let h2 = random_hash();
-        record(&t.fd, "/srv/a", "host-b", &h2).unwrap();
+        record(&t.fd, "/srv/a", "host-b", 22, &h2).unwrap();
         let found = lookup(&t.fd, "/srv/a").unwrap().unwrap();
         assert_eq!((found.target.as_str(), found.sha384), ("host-b", h2));
         assert_eq!(all(&t.fd).unwrap().len(), 1);
@@ -262,14 +280,15 @@ mod tests {
     fn a_record_is_refused_for_a_bad_path_or_target() {
         let t = dir();
         let h = random_hash();
-        assert!(record(&t.fd, "relative", "t", &h).is_err());
-        assert!(record(&t.fd, "/a/../b", "t", &h).is_err());
-        assert!(record(&t.fd, "/a", "", &h).is_err());
-        assert!(record(&t.fd, "/a", "t\n", &h).is_err());
-        assert!(record(&t.fd, "/a", &"t".repeat(MAX_HOST + 1), &h).is_err());
+        assert!(record(&t.fd, "relative", "t", 22, &h).is_err());
+        assert!(record(&t.fd, "/a/../b", "t", 22, &h).is_err());
+        assert!(record(&t.fd, "/a", "", 22, &h).is_err());
+        assert!(record(&t.fd, "/a", "t\n", 22, &h).is_err());
+        assert!(record(&t.fd, "/a", &"t".repeat(MAX_HOST + 1), 22, &h).is_err());
+        assert!(record(&t.fd, "/a", "t", 0, &h).is_err());
         // The longest host a target can have is recorded and found again.
         let longest = "t".repeat(MAX_HOST);
-        record(&t.fd, "/b", &longest, &h).unwrap();
+        record(&t.fd, "/b", &longest, 22, &h).unwrap();
         assert_eq!(lookup(&t.fd, "/b").unwrap().unwrap().target, longest);
         assert_eq!(all(&t.fd).unwrap().len(), 1);
         std::fs::remove_file(t.d.path().join("written").join(name_of("/b"))).unwrap();
@@ -283,7 +302,7 @@ mod tests {
         let mut hashes = Vec::new();
         for i in 0..5 {
             let h = random_hash();
-            record(&t.fd, &format!("/srv/f{i}"), "host-a", &h).unwrap();
+            record(&t.fd, &format!("/srv/f{i}"), "host-a", 22, &h).unwrap();
             hashes.push(h);
         }
         let mut got = all(&t.fd).unwrap();
@@ -308,7 +327,7 @@ mod tests {
     }
 
     fn json(path: &str, target: &str, sha: &str) -> String {
-        format!("{{\"path\":\"{path}\",\"target\":\"{target}\",\"sha384\":\"{sha}\"}}")
+        format!("{{\"path\":\"{path}\",\"target\":\"{target}\",\"port\":22,\"sha384\":\"{sha}\"}}")
     }
 
     #[test]
@@ -326,9 +345,14 @@ mod tests {
             json(path, "", &sha),
             json("/srv/../x", "t", &sha),
             // A field it does not know.
-            format!("{{\"path\":\"{path}\",\"target\":\"t\",\"sha384\":\"{sha}\",\"extra\":1}}"),
+            format!("{{\"path\":\"{path}\",\"target\":\"t\",\"port\":22,\"sha384\":\"{sha}\",\"extra\":1}}"),
             // A field missing, and one twice.
             format!("{{\"path\":\"{path}\",\"target\":\"t\"}}"),
+            format!("{{\"path\":\"{path}\",\"target\":\"t\",\"sha384\":\"{sha}\"}}"),
+            // A port that is none.
+            format!("{{\"path\":\"{path}\",\"target\":\"t\",\"port\":0,\"sha384\":\"{sha}\"}}"),
+            format!("{{\"path\":\"{path}\",\"target\":\"t\",\"port\":65536,\"sha384\":\"{sha}\"}}"),
+            format!("{{\"path\":\"{path}\",\"target\":\"t\",\"port\":\"22\",\"sha384\":\"{sha}\"}}"),
             format!(
                 "{{\"path\":\"{path}\",\"path\":\"{path}\",\"target\":\"t\",\"sha384\":\"{sha}\"}}"
             ),
@@ -358,7 +382,7 @@ mod tests {
     #[test]
     fn a_record_that_is_not_closed_to_others_is_an_error() {
         let t = dir();
-        record(&t.fd, "/srv/x", "t", &random_hash()).unwrap();
+        record(&t.fd, "/srv/x", "t", 22, &random_hash()).unwrap();
         let p = t.d.path().join("written").join(name_of("/srv/x"));
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(lookup(&t.fd, "/srv/x").is_err());
@@ -390,7 +414,7 @@ mod tests {
     #[test]
     fn strangers_in_the_directory_are_an_error_but_a_leftover_temp_file_is_not() {
         let t = dir();
-        record(&t.fd, "/srv/x", "t", &random_hash()).unwrap();
+        record(&t.fd, "/srv/x", "t", 22, &random_hash()).unwrap();
         let leftover = format!("{TEMP_PREFIX}0123456789abcdef");
         put(&t, OsStr::new(&leftover), "half a rec");
         assert_eq!(all(&t.fd).unwrap().len(), 1);

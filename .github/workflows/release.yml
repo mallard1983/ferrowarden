@@ -188,6 +188,26 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: cargo build --release --locked --target "$TARGET" --bin ferrowarden --bin ferrowarden-mcp
 
+      # The notices of the crates this build's programs are made of: their
+      # licences ask for them to travel with the binaries. Generated for this
+      # target from Cargo.lock with the accepted list of about.toml (the one
+      # of deny.toml) and packaging/third-party-licenses.hbs; a crate under a
+      # licence that is not accepted fails the step. The file goes into every
+      # archive next to LICENSE.
+      - name: Install cargo-about
+        shell: bash
+        run: cargo install --locked cargo-about --version 0.9.3 --features cli
+
+      - name: Write THIRD-PARTY-LICENSES
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          cargo about generate --locked --fail --config about.toml --target "$TARGET" \
+            --output-file THIRD-PARTY-LICENSES packaging/third-party-licenses.hbs
+          test -s THIRD-PARTY-LICENSES
+
       # The crates this build uses, for the SBOM job: `cargo tree` applies
       # features (the build's own: the defaults) and resolves the target's
       # dependencies and, natively, the build host's (build scripts and
@@ -234,7 +254,7 @@ jobs:
           for bin in ferrowarden ferrowarden-mcp; do
             cp "target/${TARGET}/release/${bin}${EXE}" "dist/${name}/"
           done
-          cp LICENSE README.md "dist/${name}/"
+          cp LICENSE THIRD-PARTY-LICENSES README.md "dist/${name}/"
           echo "ARCHIVE_NAME=${name}" >> "$GITHUB_ENV"
 
       - name: Package (tar.gz)
@@ -338,6 +358,26 @@ jobs:
           export "CC_${TARGET//-/_}=musl-gcc"
           cargo build --release --locked --target "$TARGET" --bin ferrowarden-exec --bin ferrowarden-install --bin ferrowarden-compose
 
+      # The notices of the crates this build's programs are made of: their
+      # licences ask for them to travel with the binaries. Generated for this
+      # target from Cargo.lock with the accepted list of about.toml (the one
+      # of deny.toml) and packaging/third-party-licenses.hbs; a crate under a
+      # licence that is not accepted fails the step. The file goes into every
+      # archive next to LICENSE and in the .deb.
+      - name: Install cargo-about
+        shell: bash
+        run: cargo install --locked cargo-about --version 0.9.3 --features cli
+
+      - name: Write THIRD-PARTY-LICENSES
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          cargo about generate --locked --fail --config about.toml --target "$TARGET" \
+            --output-file THIRD-PARTY-LICENSES packaging/third-party-licenses.hbs
+          test -s THIRD-PARTY-LICENSES
+
       - name: List the crates this build uses
         shell: bash
         env:
@@ -399,7 +439,7 @@ jobs:
           for bin in ferrowarden-exec ferrowarden-install ferrowarden-compose; do
             cp "target/${TARGET}/release/${bin}" "dist/${name}/"
           done
-          cp LICENSE README.md "dist/${name}/"
+          cp LICENSE THIRD-PARTY-LICENSES README.md "dist/${name}/"
           cd dist
           tar -czf "${name}.tar.gz" "${name}"
           rm -r "${name}"

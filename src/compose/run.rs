@@ -4,9 +4,12 @@
 //!
 //! 1. the arguments, that it runs as root, and that the host's own files and
 //!    directories are root's (`usage`, `not_root`, `host_not_prepared`);
-//! 2. the ticket and the list on stdin, for everything but `status`
-//!    (`bad_input`, the ticket's own reasons, `list_mismatch`,
-//!    `ticket_mismatch`, `wrong_target`);
+//! 2. the ticket and the list on stdin, for every call (`bad_input`, the
+//!    ticket's own reasons, `list_mismatch`, `ticket_mismatch`), and that the
+//!    ticket's host and port are one of the installer's `target` lines and
+//!    its target one the registration serves (`wrong_target`). A `status`
+//!    ends here: it says what the project's containers are doing, and takes
+//!    no lock, does not spend its ticket and does not take its list;
 //! 3. the locks: the helper's own, so one call runs at a time, then the
 //!    host's protected-file lock, shared, so no protected file is being
 //!    written (`lock_busy`);
@@ -37,6 +40,7 @@ use super::policy::{self, Verdict};
 use super::{reason, Refusal};
 use crate::compose_ticket::{self, Action, ComposeTicket};
 use crate::install::accounts::{self, Accounts, RunIds};
+use crate::install::hostconf::{self, HostConf};
 use crate::install::{clockfloor, fsx, lock, read_exact, spent, written};
 
 /// The longest one call lives, in seconds. An `up` may have images to pull.
@@ -60,6 +64,9 @@ const MAX_REGISTRATION: usize = 64 * 1024;
 pub(crate) struct Config {
     pub trusted_uid: u32,
     pub public_key: PathBuf,
+    /// The installer's configuration: its `target` lines are the hosts and
+    /// ports this host serves.
+    pub install_conf: PathBuf,
     pub conf_dir: PathBuf,
     pub state_dir: PathBuf,
     pub written_dir: PathBuf,
@@ -80,6 +87,7 @@ impl Config {
         Self {
             trusted_uid: 0,
             public_key: "/etc/ferrowarden-exec/install.pub".into(),
+            install_conf: "/etc/ferrowarden-exec/install.conf".into(),
             conf_dir: "/etc/ferrowarden-exec/compose".into(),
             state_dir: STATE_DIR.into(),
             written_dir: "/var/lib/ferrowarden-install/written".into(),
@@ -227,6 +235,8 @@ struct Host {
     /// an install ticket's `target`, so as the installer records a file it
     /// wrote under it.
     name: String,
+    /// The SSH port the call's ticket names, as the install ticket's `port`.
+    port: u16,
     accounts: Accounts,
     users: Vec<RunIds>,
     mounts: Mounts,
@@ -237,10 +247,11 @@ struct Host {
 
 impl Host {
     /// Whether the installer wrote `path` on this host, by a ticket for this
-    /// host (the record's target is the ticket's host, byte for byte), and,
-    /// if `sha384` is given, with that content.
+    /// host and port (the record's target is the ticket's host, byte for
+    /// byte, and its port the ticket's), and, if `sha384` is given, with that
+    /// content.
     fn wrote(&self, path: &str, sha384: Option<&[u8; 48]>) -> bool {
-        wrote_on(&self.written, &self.name, path, sha384)
+        wrote_on(&self.written, &self.name, self.port, path, sha384)
     }
 }
 
@@ -248,12 +259,16 @@ impl Host {
 fn wrote_on(
     written: &[written::Written],
     host: &str,
+    port: u16,
     path: &str,
     sha384: Option<&[u8; 48]>,
 ) -> bool {
-    written
-        .iter()
-        .any(|w| w.path == path && w.target == host && sha384.is_none_or(|h| w.sha384 == *h))
+    written.iter().any(|w| {
+        w.path == path
+            && w.target == host
+            && w.port == port
+            && sha384.is_none_or(|h| w.sha384 == *h)
+    })
 }
 
 /// Whether every input of a generation that is protected now was protected
@@ -268,7 +283,8 @@ fn inputs_still_ours<'p>(
     let mut inputs = inputs;
     inputs.all(|path| {
         !protected_now(path)
-            || (record.protected.contains(path) && wrote_on(written, &record.host, path, None))
+            || (record.protected.contains(path)
+                && wrote_on(written, &record.host, record.port, path, None))
     })
 }
 
@@ -326,15 +342,12 @@ fn call(
         return refuse(reason::NOT_ROOT);
     }
     let helper = Helper::new(cfg)?;
-    if let Call::Status(project) = &call {
-        helper.registration(project)?;
-        return helper.status(project);
-    }
 
     let key = helper
         .fs
         .read_file(&cfg.public_key, crate::ticket::PUBLIC_KEY_LEN + 1)
         .or_else(not_prepared)?;
+    let served = helper.served()?;
     let input = read_input(input)?;
     let ticket =
         ComposeTicket::verify(&input.ticket, &key, now_unix()?).map_err(|e| Refusal(e.reason()))?;
@@ -346,14 +359,21 @@ fn call(
     let sent = ProtectedList::parse(&input.list).map_err(|_| Refusal(reason::BAD_INPUT))?;
     let asked = match &call {
         Call::Change(project, action) => (Some(project.as_str()), *action),
-        _ => (None, Action::Recheck),
+        Call::Status(project) => (Some(project.as_str()), Action::Status),
+        Call::Recheck => (None, Action::Recheck),
     };
     if (ticket.project.as_deref(), ticket.action) != asked {
         return refuse(reason::TICKET_MISMATCH);
     }
+    // The ticket is for this machine: its host and its port are those of one
+    // of the installer's `target` lines. Two machines behind one host name on
+    // different ports do not take each other's tickets.
+    if !served.serves(&ticket.host, ticket.port) {
+        return refuse(reason::WRONG_TARGET);
+    }
     let registration = match &call {
-        Call::Change(project, _) => Some(helper.registration(project)?),
-        _ => None,
+        Call::Change(project, _) | Call::Status(project) => Some(helper.registration(project)?),
+        Call::Recheck => None,
     };
     // A recheck is for any target this host serves. A registration that cannot
     // be read is the recheck's to report, after it has looked at the others.
@@ -367,6 +387,13 @@ fn call(
     };
     if !serves {
         return refuse(reason::WRONG_TARGET);
+    }
+    // `status` changes nothing: no lock, and its ticket is not spent (using it
+    // again within its few minutes shows only what it already lets one see).
+    // Its list is not taken either: a list reaches the host with a change or
+    // a recheck, which check the projects against it.
+    if let Call::Status(project) = &call {
+        return helper.status(project);
     }
 
     // The helper's own lock first, and only then the shared one: a call that
@@ -400,7 +427,7 @@ fn call(
         Ok(list::Adopted::Older) | Err(()) => return refuse(reason::LIST_NOT_ADOPTED),
         Ok(_) => {}
     }
-    let mut host = helper.host(&lists, &ticket.host)?;
+    let mut host = helper.host(&lists, &ticket.host, ticket.port)?;
 
     helper.recheck(&host, removed)?;
     if let (Some((reg, text)), Call::Change(_, action)) = (&registration, &call) {
@@ -526,6 +553,18 @@ impl<'a> Helper<'a> {
         Ok((reg, text))
     }
 
+    /// The installer's configuration, for its `target` lines. A host without
+    /// one, or with one that is not valid, is not prepared.
+    fn served(&self) -> Result<HostConf, Refusal> {
+        let bytes = self
+            .fs
+            .read_file(&self.cfg.install_conf, hostconf::MAX_CONF)
+            .or_else(not_prepared)?;
+        std::str::from_utf8(&bytes)
+            .or_else(not_prepared)
+            .and_then(|text| hostconf::parse(text).or_else(not_prepared))
+    }
+
     fn registrations(&self) -> Result<Vec<(Registration, String)>, Refusal> {
         self.registered()?
             .iter()
@@ -545,7 +584,7 @@ impl<'a> Helper<'a> {
         Ok(out)
     }
 
-    fn host(&self, lists: &OwnedFd, name: &str) -> Result<Host, Refusal> {
+    fn host(&self, lists: &OwnedFd, name: &str, port: u16) -> Result<Host, Refusal> {
         let text = |p: &Path| -> Result<String, Refusal> {
             let bytes = self
                 .fs
@@ -578,6 +617,7 @@ impl<'a> Helper<'a> {
         };
         Ok(Host {
             name: name.to_owned(),
+            port,
             users: accounts.run_ids(),
             accounts,
             mounts: Mounts::parse(&mounts).or_else(not_prepared)?,
@@ -800,7 +840,7 @@ impl<'a> Helper<'a> {
                     }
                 }
             }
-            Action::Recheck => return refuse(reason::INTERNAL),
+            Action::Recheck | Action::Status => return refuse(reason::INTERNAL),
         }
         self.status(project)
     }
@@ -971,6 +1011,15 @@ impl<'a> Helper<'a> {
         let named: Value =
             serde_json::from_slice(&named).or(refuse(docker::reason::RENDER_FAILED))?;
 
+        // Every file Compose read for a service must be a registered input,
+        // not just a file the domain happens to let it open.
+        let env_inputs: BTreeSet<&str> = before
+            .iter()
+            .filter(|(_, (kind, _))| *kind == InputKind::Env)
+            .map(|(path, _)| *path)
+            .collect();
+        service_files_are_inputs(&named, &env_inputs)?;
+
         let g = Generation::create(&self.base(), &reg.project)?;
         let made = self.fill(
             host,
@@ -1110,6 +1159,7 @@ impl<'a> Helper<'a> {
                 project: reg.project.clone(),
                 registration: text.to_owned(),
                 host: host.name.clone(),
+                port: host.port,
                 protected: found
                     .before
                     .keys()
@@ -1317,6 +1367,41 @@ fn env_file_users(named: &Value, protected: &BTreeSet<&str>) -> Result<BTreeSet<
         }
     }
     Ok(out)
+}
+
+/// Refuses a project one of whose services has an `env_file` or a
+/// `label_file` that is not one of the registered `env` inputs, from the
+/// render that left the names in. The render's domain also lets Compose read
+/// the system's program directories, and a file there would be rendered (as
+/// root) into the project without being an input that is checked.
+fn service_files_are_inputs(named: &Value, env_inputs: &BTreeSet<&str>) -> Result<(), Refusal> {
+    let bad = Refusal(docker::reason::RENDER_FAILED);
+    let services = named
+        .get("services")
+        .and_then(Value::as_object)
+        .ok_or(bad)?;
+    for service in services.values() {
+        for key in ["env_file", "label_file"] {
+            let paths: Vec<&Value> = match service.get(key) {
+                None | Some(Value::Null) => continue,
+                Some(Value::Array(files)) => files.iter().collect(),
+                // `label_file` may be one path.
+                Some(one @ Value::String(_)) if key == "label_file" => vec![one],
+                Some(_) => return Err(bad),
+            };
+            for file in paths {
+                let path = file
+                    .get("path")
+                    .or(Some(file))
+                    .and_then(Value::as_str)
+                    .ok_or(bad)?;
+                if !env_inputs.contains(path) {
+                    return refuse(reason::FILE_NOT_REGISTERED);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Labels a service with its generation, and takes from it the right to make

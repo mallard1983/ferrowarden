@@ -66,7 +66,7 @@ use zeroize::Zeroizing;
 
 use crate::api::admin::authenticate_admin;
 use crate::api::credentials::authenticate_agent;
-use crate::api::ssh_exec::{approval_fields_bound, fetch_key_error, find_target, list_credential};
+use crate::api::ssh_exec::{approval_fields, fetch_key_error, find_target, list_credential};
 use crate::api::strict_json::StrictJson;
 use crate::approvals::{self, GateResult, GateTrace};
 use crate::error::{FerroError, FerroResult};
@@ -354,8 +354,7 @@ async fn admit(
 
     // Only credentials the operator bound to this target may be written to
     // it: checked in the same read of the credential map as the plan.
-    let fields =
-        approval_fields_bound(state, &target, &placeholders, None, &[], None, true).await?;
+    let fields = approval_fields(state, &target, &placeholders, None, &[], None).await?;
     if fields.key_class != Some(KeyClass::Write) {
         return Err(FerroError::SshWriteNeedsWriteKey(target.name.clone()));
     }
@@ -444,7 +443,7 @@ async fn admit(
         Some(live) if live.policy != agent.policy => return Err(FerroError::AgentKeyChanged),
         Some(_) => {}
     }
-    let now = approval_fields_bound(state, &target, &placeholders, None, &[], None, true).await?;
+    let now = approval_fields(state, &target, &placeholders, None, &[], None).await?;
     if !now.same_credentials(&fields) {
         return Err(FerroError::InvalidRequest(
             "a credential changed while the request was checked: send it again".to_string(),
@@ -507,6 +506,7 @@ async fn admit(
     let now_unix = u64::try_from(Utc::now().timestamp()).unwrap_or(0);
     let signed = Ticket {
         target: target.host.clone(),
+        port: target.port,
         path: payload.path.clone(),
         group: group.clone(),
         sha384: crate::digest::sha384(&content),

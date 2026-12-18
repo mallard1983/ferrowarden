@@ -47,7 +47,7 @@ Most lines are checked on every run: the wrapper refuses a host that fails one w
 | OpenSSH on the host with strict key exchange: 9.6 or later, or a distribution that backported it | The default crypto profile refuses a server without it, and with it a post-quantum hybrid exchange is used when the server has one ([crypto profiles](#the-crypto-profile)) |
 | `ferrowarden-exec` owned by root, mode `0711`, and the run user's **login shell** | The wrapper must be non-dumpable from its first instruction, so that no other process of the run user can open its stdin or environment. Otherwise `host_not_prepared` ([one run](ferrowarden-exec.md#one-run), step 2) |
 | `fs.suid_dumpable` 0 or 2 (the usual default is 0) | With 1, even an execute-only file starts dumpable (`sysctl fs.suid_dumpable`) |
-| `sshd` starts the wrapper directly, and the `authorized_keys` line is `restrict,command="ferrowarden-exec"`, one word | A shell between `sshd` and the wrapper is refused |
+| `sshd` starts the wrapper directly, and the `authorized_keys` line is `restrict,command="/usr/local/bin/ferrowarden-exec"`, one word | A shell between `sshd` and the wrapper is refused |
 | **No `/etc/ssh/sshrc`**, not even a dangling link | `sshd` would run it as the run user, with the session's channel open, before the wrapper. It applies to every account on the host |
 | Nothing in the SSH start-up writes to the session's stdout (a PAM module that prints, say) | Anything written there before the first frame breaks the response. `PrintMotd` and `PrintLastLog` need a pty, which `restrict` refuses |
 | The run user's `authorized_keys` is root-owned, in a place only root can write (`AuthorizedKeysFile /etc/ssh/authorized_keys/%u`) | A run user that could write its own would add keys, and sessions the operator never allowed ([the sweep](ferrowarden-exec.md#the-sweep)) |
@@ -154,7 +154,7 @@ The lock file is the user's own (mode `0600`, an empty regular file, one link), 
 
 ### 3.5 `authorized_keys` and `sshd`
 
-The login shell is the wrapper, and the key line forces it as the command too. The line is `restrict,command="ferrowarden-exec"` and the key. `restrict` refuses a pty, forwarding, X11 and the user's `~/.ssh/rc`; the command is not read by the wrapper (it ignores the command string and every argument), but it is required so that the client cannot pick a command, a subsystem or a shell of its own, and it shows in `sshd`'s log. It must stay **one word**: the wrapper accepts only the way `sshd` starts a login shell directly, so a forced command that itself contains `-c` and a third word would defeat its check.
+The login shell is the wrapper, and the key line forces it as the command too. The line is `restrict,command="/usr/local/bin/ferrowarden-exec"` and the key. `restrict` refuses a pty, forwarding, X11 and the user's `~/.ssh/rc`; the wrapper ignores the command string and every argument (`sshd` runs the login shell as `shell -c "<command>"`, and the wrapper is that shell), so the path is a label, not a program that is run, but a command is required so that the client cannot pick a command, a subsystem or a shell of its own, and it shows in `sshd`'s log. Use the full path, as the package and the examples below install it. It must stay **one word**: the wrapper accepts only the way `sshd` starts a login shell directly, so a forced command that itself contains `-c` and a third word would defeat its check.
 
 ```sh
 install -d -o root -g root -m 0755 /etc/ssh/authorized_keys
@@ -216,7 +216,7 @@ The `""` in the first entry allows the installer with no argument and nothing el
 
 ### 3.7 The installer's key and configuration (for `write-file`)
 
-Both helpers check their tickets with the public key below: `ferrowarden-install` those of `write-file`, `ferrowarden-compose` those of a Compose change. A host that uses either needs `install.pub`; `install.conf` and the directories it allows are for `write-file` only, and 3.8 for Compose only. Skip this section only on a host that uses neither.
+Both helpers check their tickets with the public key below: `ferrowarden-install` those of `write-file`, `ferrowarden-compose` those of a Compose call. A host that uses either needs `install.pub` and the `target` lines of `install.conf`; the `allow` lines and the directories they name are for `write-file` only, and 3.8 for Compose only. Skip this section only on a host that uses neither.
 
 Ferrowarden makes an ML-DSA-87 key the first time it starts and signs install tickets with it. A host trusts only the public half, which it cannot use to make a ticket of its own. Get it from the Ferrowarden side and put it on the host as `install.pub`, root-owned and not writable by anyone else:
 
@@ -231,15 +231,15 @@ sha256sum /etc/ferrowarden-exec/install.pub   # the same as "sha256" of GET /v1/
 
 (`GET /v1/admin/ssh/install-key` gives the same key as base64, with its SHA-256, [with the admin key](api-reference.md#get-v1adminsshinstall-key). `ssh.install_key_file` names another key file if you make the key yourself; Ferrowarden makes none there.)
 
-Then `/etc/ferrowarden-exec/install.conf`: the host name the write targets use (their `host`, exactly as in Ferrowarden, not their name) and where a file may go. Root-owned, writable by nobody else.
+Then `/etc/ferrowarden-exec/install.conf`: the host name and SSH port the targets of this host use (their `host` and `port`, exactly as in Ferrowarden, not their name) and where a file may go. Root-owned, writable by nobody else.
 
 ```text
-target app1.lab
+target app1.lab 22
 allow /srv/app
 allow /srv/app-secrets group appsvc
 ```
 
-- `target` is the target's **`host`**, lower-cased, not its name. Targets of one host must write it the same way.
+- `target` is the target's **`host`**, lower-cased, not its name, then its **`port`**. Targets of one host must write the host the same way. The port is required (1 to 65535, written as a plain number): two machines behind one name or address on different ports are two hosts, and each takes only the tickets made for its own port. A host reached on more than one port has a line for each. A ticket whose host and port are not one line's is refused `wrong_target`, by both helpers.
 - A path must lie strictly below an `allow` directory. A file gets `root:root` `0600`; one under an `allow` with a group gets `root:<group>` `0640`, and the ticket must name that group. That is how a service reads a file the run users cannot: the group must exist, must not be gid 0, and **no run user may be in it** (`groupadd --system appsvc`).
 - An `allow` directory may not be `/`, nor be, lie under or hold `/bin`, `/boot`, `/dev`, `/etc`, `/home`, `/lib*`, `/opt`, `/proc`, `/root`, `/run`, `/sbin`, `/sys`, `/usr` or `/var`. Do not bind-mount a system directory into one.
 - A comment is a line that starts with `#`; anything else the file does not understand refuses every write.
@@ -263,6 +263,21 @@ directory /srv/app
 compose /srv/app/compose.yml
 env /srv/app/.env
 ```
+
+**Writable bind mounts need a `nosuid` mount.** A container that can write to a directory of the host can leave a set-user-ID root program there, which an operator's login or another service could run. So the helper refuses a project with a writable bind mount (`./data:/data`) unless the source is on a mount with `nosuid`, and every mount under it too (`bind_not_nosuid`); read-only binds (`:ro`) need nothing. Every other mount that shows the same files needs the flag as well: a `nosuid` bind of `/mnt/disk/data` at `/srv/app-data` is refused while `/mnt/disk` is mounted without it, since a program left in `/srv/app-data` would run set-user-ID from `/mnt/disk/data`. Put the data a project writes on a file system of its own mounted `nosuid,nodev`, or bind the directory onto itself with the flag, in `/etc/fstab`:
+
+```text
+/srv/app-data  /srv/app-data  none  bind,nosuid,nodev  0 0
+```
+
+```sh
+install -d -o root -g root -m 0755 /srv/app-data
+mount /srv/app-data
+findmnt -no OPTIONS /srv/app-data      # must list nosuid
+grep ' /srv/app-data ' /proc/self/mountinfo   # the sixth field holds nosuid
+```
+
+The helper reads the flag of the mount, the sixth field of `/proc/self/mountinfo`, so a bind made by `mount --bind` alone (without the remount that `bind,nosuid` in fstab does) is not enough, and neither is `nosuid` among the options of the file system after the `-`. Name the directory in the registration (`data /srv/app-data`, or `root`), and bind it in the compose file.
 
 Read [what a project may contain](ferrowarden-compose.md#what-a-project-may-contain) before you write the compose file: images pinned by digest, no `build`, no host networking, no Docker socket, bind mounts only below the registration's roots, and a service that holds a secret may have no bind mount a run user can read. The helper checks all of it at every call. `.env` must be a file that `write-file` wrote, with the content it wrote, through a target with the same `host` as the target the Compose call comes through, or a call is refused `input_not_written_here`. A project's name may not contain `ferrowarden`, `vaultwarden`, `openbao`, `bao` or `vault`.
 
@@ -299,6 +314,8 @@ curl -X POST https://<ferrowarden-host>:3000/v1/admin/keys \
 ```
 
 `methods` is required by the API and is for HTTP forwards: the SSH endpoints do not look at it. Keep `credentials` narrow: the vault items a profile puts in a run's environment must be in it too. An item the agent key does not list is refused `403` ("Credential ... is not available to this agent key"; the event's reason is `credential_out_of_scope`). For the target's key and a profile's items the message names the target or the profile, not the item, which the agent never sent.
+
+An item the agent puts in a request's `stdin` must also be **bound to the target**: its URIs hold `ssh://<target name>` (the item's URIs or `ferrowarden_uris` on the native backend, `ferrowarden_uris` on KV), as for [`write-file`](#write-file-a-configuration-file-with-a-secret). For a `docker login --password-stdin` rule on `app1-rw`, the registry token's item holds `ssh://app1-rw` next to its `https://` URI. The key's policy says which items the agent may use; the binding says to which targets each may go, so a token bound only to an HTTP API cannot be piped into a command on a host and read back. An unbound item is refused `403` ("Credential ... may not be sent to ..."; the event's reason is `credential_host_not_allowed`) before anybody is asked. The items of a profile's `env`, the target's key and the git key are yours, named in the target, and need no binding.
 
 ### 4.3 Define the targets
 
@@ -356,7 +373,7 @@ allow = "ferrowarden-compose app up"
 Notes:
 
 - **A `host` and `user` belong to one target.** A name, or a host and user, that another target has is refused `ssh_target_conflict`.
-- **Targets of one host use the same `host` string.** Ferrowarden joins them by it: the list of paths `write-file` has written, and the protected paths it sends to `ferrowarden-compose`, are per host, and two names for one machine are two hosts to it.
+- **Targets of one host use the same `host` string.** Ferrowarden joins them by it: the list of paths `write-file` has written, and the protected paths it sends to `ferrowarden-compose`, are per host, and two names for one machine are two hosts to it. Those joins ignore the port, so two machines behind one host name on different ports share them in Ferrowarden (each is protected with the other's paths too); the hosts' own checks do tell them apart, by the port in every ticket and in `install.conf`.
 - **The class comes from the key.** `GET /v1/admin/ssh/targets` shows `key_state` (`ssh_key`, `not_found`, `not_ssh_key`, `ambiguous`, `reprompt`, `unusable`, `unknown` while the vault is locked) and `class` (`read` or `write`). Check both. A **write** rule on a **read** key is refused `409` `ssh_rule_needs_write_key` (and `write-file` `ssh_write_needs_write_key`) before anybody is asked.
 - **Pins and the profile.** A target may pin up to 16 keys. Every pin's algorithm must be allowed by the effective crypto profile, or the target is refused when saved.
 - A target the file defines and a target the API defines cannot share a name, or a host and user.
@@ -411,7 +428,7 @@ A rule is `{ "allow", "kind", "stdin", "profile", "reads", "prepare", "bind_file
 - **No `{{` in a rule.** A rule is policy, recorded in full in change events. A secret goes in `stdin` or a profile's `env` as a `{{vault:NAME}}` placeholder; **a placeholder in `argv` is refused** (`422` `ssh_placeholder_in_argv`), because arguments are visible to `ps`, to process auditing and to logs.
 - **Every rule is a write unless you mark it `kind = "read"`.** A write rule is held for a one-shot approval of exactly that request. A read rule runs freely, but only when its target is a read target and nothing it uses is held; a read rule on a write target is held too, as is one that uses a payment card.
 - **A read rule must say what it reads.** `reads` is 1 to 256 absolute paths the wrapper checks the run user cannot change (the paths, every directory above, and the programs the run starts: [the reads check](ferrowarden-exec.md#the-reads-check)). Left out, the profile's `cwd` stands for it, and a read rule with neither is refused when the target is saved. Only a read rule may have `reads`. Nothing it names may be owned or writable by the run user, directly, through a group, an ACL or its `subuid` range.
-- **`stdin = true` only when the command takes stdin from the agent.** A request with `stdin` matches only a rule that says so, and a shell or interpreter never takes it. The agent chooses the text, so give a `stdin` rule a fixed command that sends it only where you mean (`docker login --password-stdin registry.lab`), never a general client.
+- **`stdin = true` only when the command takes stdin from the agent.** A request with `stdin` matches only a rule that says so, and a shell or interpreter never takes it. The agent chooses the text, so give a `stdin` rule a fixed command that sends it only where you mean (`docker login --password-stdin registry.lab`), never a general client. A vault item in `stdin` must be bound to the target (`ssh://<target name>` among its URIs, [4.2](#42-the-agents-key)).
 - **`windows`**, such as `["Mon-Fri 02:00-05:00"]`: when the rule may run, in `approval.time_zone` ([time conditions](approvals.md#time-conditions)). Outside them the request is `409` `outside_window`, and nobody is asked. An approver may also say "not before" a time.
 
 ### Profiles: what a rule runs with
@@ -714,6 +731,7 @@ The answers, by who said no. `reason` is in the body of an `ssh_refused`; the fu
 | `403` `ssh_path_protected` | An argument names a protected path, or one `write-file` wrote | Do not name it. Over-refusal of relative arguments is deliberate |
 | `403` `protected_container` | The command would get inside Ferrowarden, the vault or their containers | Work there directly; it is never held |
 | `403` "Credential ... is not available to this agent key" (no `code`; the event's reason is `credential_out_of_scope`) | The agent key's `credentials` does not allow the target's key item, a profile's item or a `stdin` item | Add it to the key's policy |
+| `403` "Credential ... may not be sent to ..." (no `code`; the event's reason is `credential_host_not_allowed`) | An item in `stdin` is not bound to `ssh://<target name>` | Add that URI to the item, if it may go to that host |
 | `403` `approval_pending`, `approval_denied`; `429` `approval_limit_reached` | A write waits, was denied, or the key has too many open approvals | [Approvals](#approvals) |
 | `404` `ssh_target_not_found`; `409` `ssh_target_disabled` | No such target; or a fixed list gained an entry that a saved rule or profile breaks | [operations.md](operations.md#ssh-targets-this-version-refuses-to-use) |
 | `409` `ssh_target_changed`, `key_changed`, `credential_changed` | Target, agent key or item changed while the request was held | Send it again |

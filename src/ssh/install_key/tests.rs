@@ -66,6 +66,7 @@ fn a_key_signs_tickets_that_its_public_half_verifies() {
     let key = key_of(open(&path, Origin::Own).unwrap());
     let t = ticket::Ticket {
         target: "host".to_string(),
+        port: 22,
         path: "/srv/x".to_string(),
         group: None,
         sha384: [7; 48],

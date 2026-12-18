@@ -164,6 +164,7 @@ pub fn detail(
                 path: path.to_string(),
                 sha384: crate::digest::hex(&record.sha384),
                 made_by: record.target.clone(),
+                made_with: record.made_with.clone(),
                 made_at: record.made_at,
                 output: record.output.clone(),
             }),

@@ -77,15 +77,17 @@ async fn lab(wait_secs: u64, script: impl Fn(&Request) -> Reply + Send + Sync + 
         }
         creds.insert(
             "app_token".into(),
-            vec![CredentialEntry::login("t1", &["https://app.lab"])],
+            vec![bound(CredentialEntry::login("t1", &["https://app.lab"]))],
         );
         creds.insert(
             "svc_password".into(),
-            vec![CredentialEntry::login("t2", &["https://svc.lab"])],
+            vec![bound(CredentialEntry::login("t2", &["https://svc.lab"]))],
         );
     }
     fake(&state).set_password("t1", &env_secret);
     fake(&state).set_password("t2", &stdin_secret);
+    // The fake serves each value with the item's URIs as it lists them.
+    fake(&state).show(&state.credentials.read().await.clone());
 
     let pin = server.host_key.public_key().to_openssh().unwrap();
     let wrong_pin = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
@@ -518,6 +520,33 @@ async fn a_plan_made_while_an_apply_is_held_does_not_change_the_hash_that_was_ap
     again.abort();
 }
 
+#[tokio::test]
+async fn the_approval_of_an_apply_names_the_agent_key_whose_run_made_the_plan() {
+    let lab = lab(WAIT_LONG, planning_wrapper()).await;
+    // Another key makes the plan: recorded, not refused.
+    let (maker_id, maker_token) = make_agent(&lab.s.app, "agent-b").await;
+    let (status, j) = exec_as(&lab.s.app, &maker_token, make_plan_request()).await;
+    assert_eq!(status, StatusCode::OK, "{j}");
+
+    let (app, token) = (lab.s.app.clone(), lab.s.token.clone());
+    let sent = tokio::spawn(async move { exec_as(&app, &token, lab_apply()).await });
+    let open = wait_for_pending(&lab.s.state, 1).await;
+    let plan = open[0].ssh.as_ref().unwrap().plan.as_ref().unwrap();
+    assert_eq!(open[0].key_name, "agent-a", "agent-a asks to apply");
+    assert_eq!(plan.made_with.key_name, "agent-b");
+    assert_eq!(plan.made_with.key_id, maker_id);
+    assert_ne!(plan.made_with.key_id, open[0].key_id);
+    // The admin API's pending view carries it, by id and name.
+    let (status, listed) = admin(&lab.s.app, "GET", "/v1/admin/approvals", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let shown = &listed["pending"][0]["ssh"]["plan"]["made_with_key"];
+    assert_eq!(shown["name"], "agent-b");
+    assert_eq!(shown["id"], maker_id.as_str());
+    // Never a token.
+    assert!(!listed.to_string().contains(&maker_token));
+    sent.abort();
+}
+
 // ── What goes wrong ───────────────────────────────────────────────────────────
 
 #[tokio::test]
@@ -787,6 +816,61 @@ async fn a_stdin_item_that_came_to_need_approval_after_the_check_runs_nothing() 
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     assert!(refreshed, "the credential map was refreshed");
+}
+
+/// The stdin item's binding to the target is checked against the credential
+/// map, and the value comes from a later read of the vault. An item that lost
+/// `ssh://<target>` in between (a sync not yet published, an edit) sends
+/// nothing: the value is read with the item's URIs, which are not those the
+/// request was checked against. The map is refreshed, and the request sent
+/// again is refused as one for an item not bound to the target.
+#[tokio::test]
+async fn a_stdin_item_no_longer_bound_to_the_target_when_its_value_is_read_runs_nothing() {
+    let lab = lab(WAIT_LONG, |_| Reply::frames(&[end(ExitStatus::Code(0))])).await;
+    let vault = fake(&lab.s.state);
+    // Changed in the vault; the map the request is checked against is not.
+    vault.edit_item("t2", |e| e.uris = vec!["https://svc.lab".into()]);
+    let payload = json!({
+        "target": "lab-ro",
+        "argv": ["cat", "-"],
+        "stdin": "login={{vault:svc_password}}\n",
+    });
+
+    let (status, j) = exec(&lab.s, payload.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{j}");
+    assert_eq!(j["code"], "credential_changed", "{j}");
+    assert!(lab.requests().is_empty(), "nothing reached the wrapper");
+    assert!(!j.to_string().contains(&lab.stdin_secret));
+
+    // The refusal started a refresh: the map comes to say what the vault does.
+    let mut refreshed = false;
+    for _ in 0..100 {
+        let uris = lab.s.state.credentials.read().await["svc_password"][0]
+            .uris
+            .clone();
+        if uris == ["https://svc.lab"] {
+            refreshed = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(refreshed, "the credential map was refreshed");
+    let (status, j) = exec(&lab.s, payload).await;
+    assert_eq!(
+        (status, j["code"].as_str()),
+        (StatusCode::FORBIDDEN, None),
+        "{j}"
+    );
+    assert!(
+        j["error"]
+            .as_str()
+            .unwrap()
+            .contains("not bound to SSH target"),
+        "{j}"
+    );
+    assert!(lab.requests().is_empty(), "nothing reached the wrapper");
+    let text = all_events_text(&lab.s.state);
+    assert!(!text.contains(&lab.stdin_secret));
 }
 
 #[tokio::test]

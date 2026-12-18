@@ -76,6 +76,10 @@ pub(crate) mod reason {
     pub const MOUNT_SPECIAL_FILE: &str = "mount_special_file";
     pub const MOUNT_TREE_TOO_BIG: &str = "mount_tree_too_big";
     pub const MOUNT_RUN_BY_SYSTEM: &str = "mount_run_by_system";
+    /// A writable bind whose source, or a mount under it, is not `nosuid`:
+    /// a container could leave a set-user-ID or file-capability program
+    /// there for an account of the host.
+    pub const BIND_NOT_NOSUID: &str = "bind_not_nosuid";
     pub const PROTECTED_FILE_LINKED: &str = "protected_file_linked";
     /// Something on the host could not be read or understood.
     pub const HOST_UNREADABLE: &str = "host_unreadable";
@@ -508,6 +512,19 @@ impl Host for HostFs<'_> {
             .any(|d| self.mounts.shows(source, d))
         {
             return refuse(reason::MOUNT_SYSTEM);
+        }
+        // What a container can write to on the host, it can make set-user-ID
+        // root (or give a file capability): a program an account of the host
+        // that is not held by `no_new_privs` (an operator's login, another
+        // service) could run. Only a `nosuid` mount makes that harmless. A
+        // recheck asks again: a remount without it counts as much.
+        if !read_only
+            && !self
+                .mounts
+                .nosuid(source)
+                .ok_or(Refusal(reason::HOST_UNREADABLE))?
+        {
+            return refuse(reason::BIND_NOT_NOSUID);
         }
         let covers_input = self.reg.inputs().any(|(_, p)| self.mounts.shows(source, p));
         if self.running {

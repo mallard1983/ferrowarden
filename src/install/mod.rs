@@ -451,8 +451,9 @@ pub fn run(cfg: &Config, extra_args: usize, input: RawFd) -> Result<(), Refusal>
     let now = now_unix(cfg)?;
     let ticket = Ticket::verify(&input.ticket, &key, now).map_err(|e| Refusal(e.reason()))?;
 
-    // 4. This host serves the ticket's target.
-    if !conf.serves(&ticket.target) {
+    // 4. This host serves the ticket's target: its host and its port are
+    // those of one `target` line.
+    if !conf.serves(&ticket.target, ticket.port) {
         return refuse(reason::WRONG_TARGET);
     }
 
@@ -555,8 +556,14 @@ pub fn run(cfg: &Config, extra_args: usize, input: RawFd) -> Result<(), Refusal>
             fsx::DirError::Missing | fsx::DirError::Io => reason::WRITE_FAILED,
         })
     })?;
-    written::record(&written_dir, &ticket.path, &ticket.target, &ticket.sha384)
-        .or_else(|()| refuse(reason::WRITE_FAILED))?;
+    written::record(
+        &written_dir,
+        &ticket.path,
+        &ticket.target,
+        ticket.port,
+        &ticket.sha384,
+    )
+    .or_else(|()| refuse(reason::WRITE_FAILED))?;
 
     // 12. The write.
     fs.install(&ticket.path, &input.content, gid, mode, &mut |_| Ok(()))

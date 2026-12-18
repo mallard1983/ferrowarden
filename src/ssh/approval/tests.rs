@@ -430,6 +430,10 @@ fn the_plan_is_shown_with_the_argv_of_a_one_shot_and_a_grant_keeps_neither() {
         sha384: [0xab; crate::ssh::frame::SHA384_LEN],
         target: "docker1-ro".into(),
         target_version: "v9".into(),
+        made_with: crate::ssh::plans::MadeWith {
+            key_id: "key-plan-1".into(),
+            key_name: "plan-maker".into(),
+        },
         made_at: chrono::Utc::now(),
         output: PlanOutput::Text {
             text: "plan text".into(),
@@ -443,8 +447,11 @@ fn the_plan_is_shown_with_the_argv_of_a_one_shot_and_a_grant_keeps_neither() {
     assert_eq!(plan.path, "/plans/x");
     assert_eq!(plan.sha384, "ab".repeat(48));
     assert_eq!(plan.made_by, "docker1-ro");
+    assert_eq!(plan.made_with, record.made_with);
     assert_eq!(plan.output, record.output);
     let json = one.to_json();
+    assert_eq!(json["plan"]["made_with_key"]["id"], "key-plan-1");
+    assert_eq!(json["plan"]["made_with_key"]["name"], "plan-maker");
     assert_eq!(json["plan"]["sha384"], "ab".repeat(48).as_str());
     assert_eq!(json["plan"]["output"]["kind"], "text");
     assert_eq!(json["plan"]["output"]["cut"], true);

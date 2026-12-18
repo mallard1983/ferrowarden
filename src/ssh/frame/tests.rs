@@ -2020,10 +2020,6 @@ fn a_compose_request_round_trips() {
         let call = req.compose.as_mut().unwrap();
         call.action = action.into();
         call.project = project.map(Into::into);
-        if action == "status" {
-            call.ticket.clear();
-            call.list.clear();
-        }
         let bytes = req.encode().unwrap();
         assert!(decode_req(&bytes).unwrap() == req, "{action}");
     }
@@ -2070,10 +2066,21 @@ fn a_compose_call_is_one_the_helper_has() {
     }
     assert!(compose_with(|c| c.project = None).is_err());
     assert!(compose_with(|c| c.action = "recheck".into()).is_err());
-    // A ticket and a list, for all but `status`.
-    assert!(compose_with(|c| c.action = "status".into()).is_err());
-    assert!(compose_with(|c| c.ticket.clear()).is_err());
-    assert!(compose_with(|c| c.list.clear()).is_err());
+    // A ticket and a list, for every action, `status` included.
+    assert!(compose_with(|c| c.action = "status".into()).is_ok());
+    for action in ["up", "status"] {
+        let action = action.to_string();
+        assert!(compose_with(|c| {
+            c.action = action.clone();
+            c.ticket.clear();
+        })
+        .is_err());
+        assert!(compose_with(|c| {
+            c.action = action.clone();
+            c.list.clear();
+        })
+        .is_err());
+    }
     assert!(compose_with(|c| c.ticket = vec![1; MAX_COMPOSE_TICKET]).is_ok());
     assert!(compose_with(|c| c.ticket = vec![1; MAX_COMPOSE_TICKET + 1]).is_err());
     assert!(compose_with(|c| c.list = vec![1; MAX_COMPOSE_LIST]).is_ok());
