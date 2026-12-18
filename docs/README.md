@@ -20,6 +20,7 @@ Read these in order to decide whether to run it.
 | Page | The question it answers |
 |---|---|
 | [Security model](security.md) | What does Ferrowarden protect against, what does it not, and how does each property work? |
+| [SSH security model](ssh-security.md) | What does agent SSH protect against, what does it not, and what is refused whatever the configuration says? |
 | [Cryptography](cryptography.md) | Which algorithms, parameters and libraries does it use, where do the keys come from, and what is stored unencrypted? |
 | [Data inventory](data-inventory.md) | Which files does it write and read, what is in each, who can read them, what is held only in memory, and what leaves the process? |
 | [Verifying a release](verifying-releases.md) | How do I check that a release is what it says it is: the signed tag, the checksums, the provenance and the SBOM? |
@@ -37,6 +38,7 @@ Read these in order to decide whether to run it.
 | [The native vault backend](native-vault.md) | How does it read a Vaultwarden vault, which item formats does it accept, and how are those formats verified? |
 | [The KV backend](kv-backend.md) | How does it read OpenBao or HashiCorp Vault, and what must the token's policy allow? |
 | [Operations](operations.md) | How do I unlock the vault, manage and rotate agent keys and the admin key, monitor it and fix common problems? |
+| [SSH operator guide](ssh-guide.md) | How do I set up a host and its targets so an agent can run commands and write files over SSH, which rules do I write for each tool, and what do I do on day two? |
 
 ## Using it
 

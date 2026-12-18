@@ -31,7 +31,7 @@
 //! 7. every credential of the template is **bound to this target**: its item's
 //!    URIs hold `ssh://<target name>`. A credential not bound to an SSH
 //!    target is never written to one: the operator binds what each target may
-//!    receive (`ssh_write_credential_not_bound` is the forward's own
+//!    receive (a `403` with no `code`, as a forward's; the event's reason is
 //!    `credential_host_not_allowed`);
 //! 8. the credential map holds each item as a forward needs it, and the
 //!    target's key is a **write** key (`ssh_write_needs_write_key`, 409);
@@ -49,7 +49,7 @@
 //!
 //! One `ssh_write_file` event is written for every request that got past
 //! authentication and had a body to read, refused ones included. It holds the
-//! target, the path, the group, the template's size and SHA-384, the
+//! target, the path, the group, the template's size, the mode, the
 //! credential names and the outcome; **never the content, a value, or the hash
 //! of the content** (a hash of a short secret would let anyone with the log
 //! guess it).
