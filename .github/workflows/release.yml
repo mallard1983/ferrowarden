@@ -1,9 +1,10 @@
 # .github/workflows/release.yml
 #
 # Builds the release binaries (ferrowarden and ferrowarden-mcp) for four
-# targets, and the host binaries of SSH targets (ferrowarden-exec and
-# ferrowarden-install, statically linked) for Linux x86_64 and aarch64, and,
-# for a version tag, attaches them to a DRAFT GitHub release.
+# targets, and the host programs of SSH targets (ferrowarden-exec,
+# ferrowarden-install and ferrowarden-compose, statically linked) for Linux
+# x86_64 and aarch64, as an archive and as a .deb, and, for a version tag,
+# attaches them to a DRAFT GitHub release.
 # See docs/cicd.md, docs/mcp.md and docs/ferrowarden-exec.md.
 #
 #   push of a tag v*     the tag's signature is checked against the signing
@@ -263,14 +264,17 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  # ── The host binaries of an SSH target, one job per Linux target ─────────────
-  # ferrowarden-exec (the forced command) and ferrowarden-install (the root
-  # helper of write-file) run on the operator's hosts, not beside the server,
-  # so they are linked statically against musl: no shared library to match on
+  # ── The host programs of an SSH target, one job per Linux target ─────────────
+  # ferrowarden-exec (the forced command), ferrowarden-install (the root
+  # helper of write-file) and ferrowarden-compose (the root helper that runs a
+  # Compose project) run on the operator's hosts, not beside the server, so
+  # they are linked statically against musl: no shared library to match on
   # the host. Linux only, and the wrapper runs nothing on a kernel without
-  # Landlock ABI 6 (Linux 6.12; docs/ferrowarden-exec.md). Packaged in their own archive,
-  # ferrowarden-host-VERSION-TARGET.tar.gz, and checksummed, attested and
-  # uploaded with the others.
+  # Landlock ABI 6 (Linux 6.12; docs/ferrowarden-exec.md). Packaged in their
+  # own archive, ferrowarden-host-VERSION-TARGET.tar.gz, and as a Debian
+  # package, ferrowarden-host_VERSION_ARCH.deb (scripts/build-host-deb.sh;
+  # installed and checked by scripts/check-host-deb.sh before it is kept).
+  # Both are checksummed, attested and uploaded with the others.
   build-host:
     name: Build host binaries ${{ matrix.target }}
     needs: [verify-tag, audit]
@@ -332,7 +336,7 @@ jobs:
           set -euo pipefail
           # The C compiler for the musl target, by the cc crate's variable.
           export "CC_${TARGET//-/_}=musl-gcc"
-          cargo build --release --locked --target "$TARGET" --bin ferrowarden-exec --bin ferrowarden-install
+          cargo build --release --locked --target "$TARGET" --bin ferrowarden-exec --bin ferrowarden-install --bin ferrowarden-compose
 
       - name: List the crates this build uses
         shell: bash
@@ -352,17 +356,19 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      # Both binaries take no options (nothing a caller passes may change what
-      # they do), so there is no --version to call. Instead: each is a static
-      # executable, and each starts and ends by itself, with an exit code and
-      # not a signal, when no request comes on stdin.
+      # None of the three takes an option (nothing a caller passes may change
+      # what they do), so there is no --version to call. Instead: each is a
+      # static executable, and each starts and ends by itself, with an exit
+      # code and not a signal, when no request comes on stdin. (Called with no
+      # argument, ferrowarden-compose refuses at once as a usage error, so it
+      # needs no special case.)
       - name: Smoke test
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          for bin in ferrowarden-exec ferrowarden-install; do
+          for bin in ferrowarden-exec ferrowarden-install ferrowarden-compose; do
             path="target/${TARGET}/release/${bin}"
             info="$(file -b "$path")"
             echo "${bin}: ${info}"
@@ -390,7 +396,7 @@ jobs:
           set -euo pipefail
           name="ferrowarden-host-${VERSION}-${TARGET}"
           mkdir -p "dist/${name}"
-          for bin in ferrowarden-exec ferrowarden-install; do
+          for bin in ferrowarden-exec ferrowarden-install ferrowarden-compose; do
             cp "target/${TARGET}/release/${bin}" "dist/${name}/"
           done
           cp LICENSE README.md "dist/${name}/"
@@ -399,11 +405,41 @@ jobs:
           rm -r "${name}"
           ls -l
 
-      - name: Keep the archive
+      # The same three programs as a Debian package for the target's
+      # architecture. It makes the programs' directories and no user and no
+      # sudoers entry: those stay the operator's steps. Its name starts with
+      # ferrowarden-, so the checksum, attestation and upload steps below take
+      # it with the archives.
+      - name: Build the .deb
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          # Every file in the package gets the time of the commit.
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
+          scripts/build-host-deb.sh "$VERSION" "$TARGET" "target/${TARGET}/release" dist
+          ls -l dist
+
+      # Installs it in a throwaway Debian container (the image is pinned by
+      # digest in the script) and checks every path, owner and mode, the file
+      # list, removal and a second install.
+      - name: Check the .deb
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          ARCH: ${{ matrix.target == 'x86_64-unknown-linux-musl' && 'amd64' || 'arm64' }}
+        run: scripts/check-host-deb.sh "dist/ferrowarden-host_${VERSION}_${ARCH}.deb"
+
+      - name: Keep the archive and the .deb
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ferrowarden-host-${{ matrix.target }}
-          path: dist/ferrowarden-host-*
+          path: |
+            dist/ferrowarden-host-*
+            dist/ferrowarden-host_*
           if-no-files-found: error
           retention-days: 14
 

@@ -1,0 +1,18 @@
+Package: ferrowarden-host
+Version: @VERSION@
+Architecture: @ARCH@
+Maintainer: mallard1983 <mallard1983@users.noreply.github.com>
+Installed-Size: @SIZE@
+Section: admin
+Priority: optional
+Homepage: https://github.com/mallard1983/ferrowarden
+Recommends: openssh-server, sudo
+Description: host programs of a Ferrowarden SSH target
+ ferrowarden-exec (the forced command of a run user), ferrowarden-install
+ (the root helper that writes a file for write-file) and ferrowarden-compose
+ (the root helper that runs a Docker Compose project with protected files),
+ as static executables, and the directories they keep their state in.
+ .
+ This package makes no user and writes no sudoers entry. The run users, the
+ sudoers entries, install.pub, install.conf and the project registrations are
+ set up by the operator, as docs/ferrowarden-exec.md says.

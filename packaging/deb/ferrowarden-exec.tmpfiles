@@ -1,0 +1,14 @@
+# /usr/lib/tmpfiles.d/ferrowarden-exec.conf
+#
+# The directories ferrowarden-exec keeps its per-user locks and private
+# directories in. /run is empty at every boot, so they are made then. Both are
+# root's and 0755: nobody else may write to them (docs/ferrowarden-exec.md,
+# "The state directory"). The entries below them belong to each run user and
+# are not made here: add two lines for each user, for example
+#
+#   f /run/ferrowarden-exec/locks/1001 0600 fwrun fwrun -
+#   d /run/ferrowarden-exec/1001       0700 fwrun fwrun -
+#
+# The "-" in the last column means nothing here is ever cleaned up by age.
+d /run/ferrowarden-exec       0755 root root -
+d /run/ferrowarden-exec/locks 0755 root root -

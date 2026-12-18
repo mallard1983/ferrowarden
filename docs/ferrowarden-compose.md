@@ -2,7 +2,7 @@
 
 `ferrowarden-compose` (`src/bin/ferrowarden-compose.rs`, `src/compose/`, #98) is a root helper for an SSH target. It runs registered Docker Compose projects on a host that holds protected files, for a run user that has no Docker access of its own.
 
-**Status: the host side only.** Ferrowarden does not make the tickets it needs yet, `ferrowarden-exec` does not start it yet, and no release contains it. Until those parts are in, do not install it. The reasons behind the rules are in [the design](design/ssh-v0.5.0.md), "Runtime access is root on its host".
+**Status: in the releases from v0.5.0.** Ferrowarden makes the tickets it needs (a rule `ferrowarden-compose <project> <action>`, approved on its own for each change) and `ferrowarden-exec` starts it; the host archive and the `ferrowarden-host` `.deb` of each release from v0.5.0 on contain it ([ferrowarden-exec.md](ferrowarden-exec.md#installing-the-host-programs-the-deb)). Nothing here is installed or registered for you: the host needs what "What the host needs", below, lists. The reasons behind the rules are in [the design](design/ssh-v0.5.0.md), "Runtime access is root on its host".
 
 ## What it is for
 
