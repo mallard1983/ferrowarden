@@ -53,15 +53,13 @@ check_all() {
   expect /var/lib/ferrowarden-compose "root:root 700"
   expect /usr/lib/tmpfiles.d/ferrowarden-exec.conf "root:root 644"
   expect /usr/share/doc/ferrowarden-host/copyright "root:root 644"
-  expect /usr/share/doc/ferrowarden-host/THIRD-PARTY-LICENSES "root:root 644"
-  [ -s /usr/share/doc/ferrowarden-host/THIRD-PARTY-LICENSES ] || bad "THIRD-PARTY-LICENSES is empty"
+  grep -q "under their own licences" /usr/share/doc/ferrowarden-host/copyright || bad "copyright has no third-party notices"
   for p in /usr/local/bin/ferrowarden-exec /usr/local/sbin/ferrowarden-install \
     /usr/local/sbin/ferrowarden-compose /etc/ferrowarden-exec \
     /etc/ferrowarden-exec/compose /var/lib/ferrowarden-install \
     /var/lib/ferrowarden-install/spent /var/lib/ferrowarden-compose \
     /usr/lib/tmpfiles.d/ferrowarden-exec.conf \
-    /usr/share/doc/ferrowarden-host/copyright \
-    /usr/share/doc/ferrowarden-host/THIRD-PARTY-LICENSES; do
+    /usr/share/doc/ferrowarden-host/copyright; do
     expect_listed "$p"
   done
   # The entries, every field: exactly these two lines and no other.

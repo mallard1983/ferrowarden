@@ -334,6 +334,9 @@ struct PlannedItem {
     windows: crate::windows::ItemWindows,
     /// The item's `ferrowarden_redact`.
     redact: crate::redact::ItemRedact,
+    /// The item's URIs, which the request's host binding was checked
+    /// against (a forward's host, an SSH target's `ssh://<name>`).
+    uris: Vec<String>,
 }
 
 /// The vault item of placeholder `p` and what to fetch for it: the item is
@@ -396,6 +399,7 @@ pub fn check_credentials_for_ssh(
             approval_cap: entry.approval_cap,
             windows: entry.windows,
             redact: entry.redact.clone(),
+            uris: entry.uris.clone(),
         });
     }
     Ok(CredentialPlan { items })
@@ -460,6 +464,7 @@ pub fn check_credentials(
             approval_cap: entry.approval_cap,
             windows: entry.windows,
             redact: entry.redact.clone(),
+            uris: entry.uris.clone(),
         });
     }
     Ok(CredentialPlan { items })
@@ -479,20 +484,28 @@ pub async fn fetch_credentials<V: Vault + ?Sized>(
         };
         // The request was checked against the credential map, which a sync
         // publishes only after the backend's copy has changed: an item that
-        // came to need approval (or got another cap, or lost the need) in
-        // between is the backend's news, not the map's. The value goes nowhere
-        // unless the item is, in the very read that returned it, what the
-        // request was checked against; the caller refreshes the map.
+        // came to need approval (or got another cap, or lost the need), or
+        // whose URIs changed (no longer bound to the forward's host or the SSH
+        // target), in between is the backend's news, not the map's. The value
+        // goes nowhere unless the item is, in the very read that returned it,
+        // what the request was checked against; the caller refreshes the map.
+        // URIs are compared as a set: the order an item holds them in binds
+        // nothing.
         let checked = ItemAccess {
             approval_required: item.approval_field,
             approval_cap: item.approval_cap,
             windows: item.windows,
             redact: item.redact.clone(),
+            uris: sorted(&item.uris),
         };
-        if read.access != checked {
+        let found = ItemAccess {
+            uris: sorted(&read.access.uris),
+            ..read.access.clone()
+        };
+        if found != checked {
             tracing::warn!(
-                reason = "approval_changed",
-                "An item's approval setting changed since the credential map was published; the request is refused"
+                reason = "binding_or_approval_changed",
+                "An item's host binding or approval setting changed since the credential map was published; the request is refused"
             );
             return Err(FerroError::CredentialChanged(label));
         }
@@ -507,6 +520,12 @@ pub async fn fetch_credentials<V: Vault + ?Sized>(
         );
     }
     Ok(values)
+}
+
+fn sorted(uris: &[String]) -> Vec<String> {
+    let mut out = uris.to_vec();
+    out.sort();
+    out
 }
 
 /// The values of the captured sessions a request uses, by session name. Every

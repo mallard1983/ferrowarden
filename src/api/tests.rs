@@ -2884,6 +2884,7 @@ async fn a_credential_is_not_sent_over_plain_http_unless_the_operator_allows_it(
             unreachable!("the test state uses the fake vault")
         };
         vault.set_password("n1", &crate::test_values::random_secret());
+        vault.show(&state.credentials.read().await.clone());
         let (_, token) = make_agent(&app, "agent-a").await;
         let before = up.hits();
         let (s, r) = fwd(

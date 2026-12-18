@@ -1166,6 +1166,7 @@ impl Inner {
             approval_cap: n.approval_cap,
             windows: n.windows,
             redact: n.redact.clone(),
+            uris: n.uris.clone(),
         });
         let unchanged = now.is_some_and(|now| {
             let mut uris = now.uris;

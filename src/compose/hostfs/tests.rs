@@ -146,6 +146,18 @@ fn a_writable_bind_must_be_nosuid_and_so_must_every_mount_under_it() {
         ),
         // `nosuid` of the file system is not the mount's.
         ("1 0 8:1 / / rw - ext4 x rw,nosuid\n", false),
+        // A `nosuid` bind of a disk that is also mounted without it: what a
+        // container leaves there runs set-user-ID from `/mnt/disk/data`.
+        (
+            "1 0 8:1 / / rw,nosuid - ext4 x rw\n2 1 8:2 / /mnt/disk rw - ext4 y rw\n\
+             3 1 8:2 /data /srv/app/data rw,nosuid - ext4 y rw\n",
+            false,
+        ),
+        (
+            "1 0 8:1 / / rw,nosuid - ext4 x rw\n2 1 8:2 / /mnt/disk rw,nosuid - ext4 y rw\n\
+             3 1 8:2 /data /srv/app/data rw,nosuid - ext4 y rw\n",
+            true,
+        ),
     ] {
         t.mounts = Mounts::parse(mountinfo.as_bytes()).unwrap();
         let writable = t.bind("/srv/app/data", false).err();

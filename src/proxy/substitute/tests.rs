@@ -551,6 +551,7 @@ async fn next_is_substituted_with_its_own_value_and_the_password_with_its() {
     vault.set_password("id-1", &current);
     vault.set_next("id-1", &pending);
     let creds: CredentialMap = [("svc".to_string(), vec![e])].into();
+    vault.show(&creds);
     let set: BTreeSet<Placeholder> =
         [ph("svc", Selector::Password), ph("svc", Selector::Next)].into();
     let values = resolve_credentials(&set, &creds, &url("https://a.example/"), true, &vault)
@@ -729,6 +730,7 @@ async fn a_card_value_is_fetched_with_its_scrub_class() {
         "Visa",
         CredentialEntry::card("c1", &["https://shop.example"]),
     );
+    vault.show(&creds);
     let used = card_placeholders(&[
         Selector::Card(CardValue::Number),
         Selector::Card(CardValue::Code),
@@ -907,6 +909,44 @@ async fn a_value_whose_item_came_to_need_approval_after_the_check_is_not_returne
     vault.edit_item(&id, |e| {
         e.approval_required = false;
         e.approval_cap = crate::vault::model::ApprovalCap::Minutes(5);
+    });
+    let err = fetch_credentials(&plan, &vault).await.unwrap_err();
+    assert!(matches!(err, FerroError::CredentialChanged(_)), "{err:?}");
+}
+
+/// The host binding is checked against the map, the value read from the
+/// backend: an item whose URIs changed in between (a sync not yet published,
+/// an edit) gets no value, whether or not the new URIs would still allow the
+/// host. The order the item holds them in is not a change.
+#[tokio::test]
+async fn a_value_whose_items_uris_changed_after_the_check_is_not_returned() {
+    use crate::vault::fake::FakeVault;
+    let vault = FakeVault::default();
+    let id = vault.add_item_with("svc", |e| {
+        e.uris = vec!["https://a.example".into(), "https://b.example".into()];
+    });
+    vault.set_password(&id, &crate::test_values::random_secret());
+    let creds = vault.list_credentials().await.unwrap().map;
+    let set: BTreeSet<Placeholder> = [ph("svc", Selector::Password)].into();
+    let plan = check_credentials(&set, &creds, &url("https://a.example/"), rules(true)).unwrap();
+    assert!(fetch_credentials(&plan, &vault).await.is_ok());
+
+    // The same URIs in another order: the same binding.
+    vault.edit_item(&id, |e| e.uris.reverse());
+    assert!(fetch_credentials(&plan, &vault).await.is_ok());
+
+    // No longer bound to the host the request was checked for: refused.
+    vault.edit_item(&id, |e| e.uris = vec!["https://b.example".into()]);
+    let err = fetch_credentials(&plan, &vault).await.unwrap_err();
+    assert!(matches!(err, FerroError::CredentialChanged(_)), "{err:?}");
+
+    // A URI added is a change too: the request is checked again.
+    vault.edit_item(&id, |e| {
+        e.uris = vec![
+            "https://a.example".into(),
+            "https://b.example".into(),
+            "https://c.example".into(),
+        ];
     });
     let err = fetch_credentials(&plan, &vault).await.unwrap_err();
     assert!(matches!(err, FerroError::CredentialChanged(_)), "{err:?}");

@@ -466,6 +466,37 @@ fn e2e_a_writable_bind_must_be_on_a_nosuid_mount() {
     sh("umount /srv/app/data/disk");
 }
 
+/// A `nosuid` bind is not enough while the same files have another name
+/// without the flag: a program a container left in `/srv/app/data/disk` would
+/// run set-user-ID from `/mnt/fw-alias/d`.
+#[test]
+#[ignore = "needs the host of scripts/compose-helper-test.sh"]
+fn e2e_another_name_of_a_writable_bind_must_be_nosuid_too() {
+    let lab = Lab::new();
+    sh("mkdir -p /mnt/fw-alias /srv/app/data/disk \
+        && mount -t tmpfs -o mode=0755 tmpfs /mnt/fw-alias \
+        && mkdir -m 0755 /mnt/fw-alias/d \
+        && mount --bind /mnt/fw-alias/d /srv/app/data/disk \
+        && mount -o remount,bind,nosuid /srv/app/data/disk");
+    assert_eq!(lab.call(Action::Up), Err(hostfs::reason::BIND_NOT_NOSUID));
+    assert_eq!(sh("docker ps -aq"), "");
+    sh("mount -o remount,nosuid /mnt/fw-alias");
+    assert_eq!(lab.call(Action::Up), Ok(strings(&BOTH_RUN)));
+    // The other name loses the flag while the project runs: the next recheck
+    // takes the containers.
+    sh("mount -o remount,suid /mnt/fw-alias");
+    let recheck = lab.send(
+        &["--recheck"],
+        &lab.input(None, Action::Recheck, r#"{"protected":[]}"#),
+    );
+    assert_eq!(
+        recheck,
+        Ok(strings(&["removed app holder", "removed app plain"]))
+    );
+    assert_eq!(sh("docker ps -aq"), "");
+    sh("umount /srv/app/data/disk && umount /mnt/fw-alias");
+}
+
 #[test]
 #[ignore = "needs the host of scripts/compose-helper-test.sh"]
 fn e2e_what_would_show_a_secret_is_refused() {

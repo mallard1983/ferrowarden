@@ -264,7 +264,7 @@ compose /srv/app/compose.yml
 env /srv/app/.env
 ```
 
-**Writable bind mounts need a `nosuid` mount.** A container that can write to a directory of the host can leave a set-user-ID root program there, which an operator's login or another service could run. So the helper refuses a project with a writable bind mount (`./data:/data`) unless the source is on a mount with `nosuid`, and every mount under it too (`bind_not_nosuid`); read-only binds (`:ro`) need nothing. Put the data a project writes on a file system of its own mounted `nosuid,nodev`, or bind the directory onto itself with the flag, in `/etc/fstab`:
+**Writable bind mounts need a `nosuid` mount.** A container that can write to a directory of the host can leave a set-user-ID root program there, which an operator's login or another service could run. So the helper refuses a project with a writable bind mount (`./data:/data`) unless the source is on a mount with `nosuid`, and every mount under it too (`bind_not_nosuid`); read-only binds (`:ro`) need nothing. Every other mount that shows the same files needs the flag as well: a `nosuid` bind of `/mnt/disk/data` at `/srv/app-data` is refused while `/mnt/disk` is mounted without it, since a program left in `/srv/app-data` would run set-user-ID from `/mnt/disk/data`. Put the data a project writes on a file system of its own mounted `nosuid,nodev`, or bind the directory onto itself with the flag, in `/etc/fstab`:
 
 ```text
 /srv/app-data  /srv/app-data  none  bind,nosuid,nodev  0 0

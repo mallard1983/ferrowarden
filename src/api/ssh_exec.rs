@@ -1030,7 +1030,11 @@ const TARGET_KEY_SUFFIX: &str = " (target key)";
 /// read it back encoded. The items of a profile's `env`, the target's key and
 /// the git key are chosen by the operator and are not checked. The binding
 /// is read under the same guard as the rest, so what is checked and what the
-/// plan fetches are one snapshot of the map.
+/// plan fetches are one snapshot of the map. The value itself is read later,
+/// after any approval: [`fetch_credentials`] uses it only if the same read
+/// finds the item's URIs as the plan has them, so an item unbound in the
+/// vault meanwhile (a sync not yet published) sends nothing
+/// (`credential_changed`).
 pub(super) async fn approval_fields(
     state: &Arc<AppState>,
     target: &Target,

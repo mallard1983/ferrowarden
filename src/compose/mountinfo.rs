@@ -13,8 +13,9 @@
 //! more.
 //!
 //! It also says whether a directory and every mount under it are `nosuid`
-//! ([`Mounts::nosuid`]): a container that can write to a bind of one that is
-//! not can leave a set-user-ID or file-capability program on the host.
+//! under every name the host has for them ([`Mounts::nosuid`]): a container
+//! that can write to a bind of one that is not can leave a set-user-ID or
+//! file-capability program on the host.
 
 /// The most bytes of `mountinfo` that are read.
 pub(crate) const MAX_BYTES: usize = 16 * 1024 * 1024;
@@ -182,26 +183,37 @@ impl Mounts {
         Some(m)
     }
 
-    /// Whether a bind of `dir` shows nothing on which a set-user-ID or
-    /// file-capability program would work: the mount `dir` is on is `nosuid`,
-    /// and so is every mount under it that a walk to its point reaches
-    /// (Docker binds a directory with the mounts in it). A mount hidden under
-    /// another, stacked on the same point or on a mount that another covers,
-    /// is not counted: a bind cannot show it, and on a host with shared
-    /// propagation a mount made under a self-bind has such a copy, which a
-    /// later remount does not change. `None` when there is no one root, which
-    /// cannot be on a real host.
+    /// Whether what a bind of `dir` shows can hold no set-user-ID or
+    /// file-capability program that would work, under any name of this host:
+    /// the mount `dir` is on is `nosuid`, so is every mount under it that a
+    /// walk to its point reaches (Docker binds a directory with the mounts in
+    /// it), and so is the mount a walk reaches at every other name of the
+    /// same files ([`Self::names`]). A `nosuid` bind of `/mnt/disk/data` at
+    /// `/srv/app/data` does not help while `/mnt/disk` is mounted without it:
+    /// a program a container leaves in `/srv/app/data` runs set-user-ID from
+    /// `/mnt/disk/data`. A mount hidden under another, stacked on the same
+    /// point or on a mount that another covers, is not counted: no walk
+    /// reaches it, and on a host with shared propagation a mount made under a
+    /// self-bind has such a copy, which a later remount does not change.
+    /// `None` when there is no one root, which cannot be on a real host.
     pub(crate) fn nosuid(&self, dir: &str) -> Option<bool> {
         let on = self.on(dir)?;
-        Some(
-            on.nosuid
-                && self
-                    .0
-                    .iter()
-                    .filter(|m| m.point != dir && at_or_under(&m.point, dir))
-                    .filter(|m| self.on(&m.point).is_some_and(|top| top.id == m.id))
-                    .all(|m| m.nosuid),
-        )
+        if !on.nosuid
+            || self
+                .0
+                .iter()
+                .filter(|m| m.point != dir && at_or_under(&m.point, dir))
+                .filter(|m| self.on(&m.point).is_some_and(|top| top.id == m.id))
+                .any(|m| !m.nosuid)
+        {
+            return Some(false);
+        }
+        for name in self.names(dir)? {
+            if !self.on(&name)?.nosuid {
+                return Some(false);
+            }
+        }
+        Some(true)
     }
 
     /// Every place a bind of `dir` shows.
@@ -512,6 +524,67 @@ mod tests {
         )
         .unwrap();
         assert_eq!(m.nosuid("/srv/app"), Some(false));
+    }
+
+    #[test]
+    fn every_other_name_of_the_files_must_be_nosuid_too() {
+        // A disk at `/mnt/disk` without `nosuid`, and its `data` bound at
+        // `/srv/app/data` with it: what a container writes there runs
+        // set-user-ID from `/mnt/disk/data`.
+        let m = mounts_with(&[
+            ("8:1", "/", "/", "rw"),
+            ("8:2", "/", "/mnt/disk", "rw,relatime"),
+            ("8:2", "/data", "/srv/app/data", "rw,nosuid"),
+        ]);
+        assert_eq!(m.nosuid("/srv/app/data"), Some(false));
+        assert_eq!(m.nosuid("/srv/app/data/sub"), Some(false));
+        // Only a part of it under another name is enough.
+        let m = mounts_with(&[
+            ("8:1", "/", "/", "rw"),
+            ("8:2", "/", "/srv", "rw,nosuid"),
+            ("8:2", "/app/data/cache", "/var/cache/app", "rw"),
+        ]);
+        assert_eq!(m.nosuid("/srv/app/data"), Some(false));
+        assert_eq!(m.nosuid("/srv/app/other"), Some(true));
+        // So is a mount under the source that has another name.
+        let m = mounts_with(&[
+            ("8:1", "/", "/", "rw"),
+            ("8:2", "/", "/srv", "rw,nosuid"),
+            ("8:3", "/", "/mnt/c", "rw"),
+            ("8:3", "/", "/srv/app/data/c", "rw,nosuid"),
+        ]);
+        assert_eq!(m.nosuid("/srv/app/data"), Some(false));
+        // Every name `nosuid`: accepted.
+        let m = mounts_with(&[
+            ("8:1", "/", "/", "rw"),
+            ("8:2", "/", "/mnt/disk", "rw,nosuid"),
+            ("8:2", "/data", "/srv/app/data", "rw,nosuid"),
+        ]);
+        assert_eq!(m.nosuid("/srv/app/data"), Some(true));
+        // A directory of the root bound onto itself `nosuid`: the root's own
+        // name of it is the bind, which covers it.
+        let m = mounts_with(&[
+            ("8:1", "/", "/", "rw"),
+            ("8:1", "/srv/app-data", "/srv/app-data", "rw,nosuid,nodev"),
+        ]);
+        assert_eq!(m.nosuid("/srv/app-data"), Some(true));
+        assert_eq!(m.nosuid("/srv/app"), Some(false));
+        // The other name covered by a `nosuid` mount: no walk reaches the
+        // files through the mount without it.
+        let m = mounts_with(&[
+            ("8:1", "/", "/", "rw"),
+            ("8:2", "/", "/mnt/disk", "rw"),
+            ("8:2", "/data", "/mnt/disk/data", "rw,nosuid"),
+            ("8:2", "/data", "/srv/app/data", "rw,nosuid"),
+        ]);
+        assert_eq!(m.nosuid("/srv/app/data"), Some(true));
+        // Names with escapes are compared undone.
+        let m = mounts_with(&[
+            ("8:1", "/", "/", "rw"),
+            ("8:2", "/", "/mnt/a\\040disk", "rw"),
+            ("8:2", "/my\\040data", "/srv/app\\040data", "rw,nosuid"),
+        ]);
+        assert_eq!(m.nosuid("/srv/app data"), Some(false));
     }
 
     #[test]

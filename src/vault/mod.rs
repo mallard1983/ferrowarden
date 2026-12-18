@@ -45,6 +45,11 @@ pub struct ItemAccess {
     pub windows: crate::windows::ItemWindows,
     /// The item's `ferrowarden_redact`.
     pub redact: crate::redact::ItemRedact,
+    /// The item's URIs (native: the login's URIs; KV: `ferrowarden_uris`),
+    /// in the order the item holds them. A value goes only where the URIs
+    /// the request was checked against bind it: a forward's host, an SSH
+    /// target's `ssh://<name>`.
+    pub uris: Vec<String>,
 }
 
 /// A value read from an item, with the item's [`ItemAccess`] **from the same

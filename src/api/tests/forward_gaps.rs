@@ -83,6 +83,7 @@ async fn forward_with_credential_in_url(
         vec![CredentialEntry::login("n1", &[&up.base()])],
     );
     fake(&state).set_password("n1", value);
+    fake(&state).show(&state.credentials.read().await.clone());
     let (_, token) = make_agent(&app, "agent-a").await;
     let url = format!("http://user:{{{{vault:nas}}}}@{}/x", up.addr);
     let (s, r) = fwd(
@@ -137,6 +138,7 @@ async fn a_json_array_body_is_substituted_and_keeps_the_content_type_the_agent_s
     );
     let value = crate::test_values::random_secret();
     fake(&state).set_password("n1", &value);
+    fake(&state).show(&state.credentials.read().await.clone());
     let (_, token) = make_agent(&app, "agent-a").await;
     let send = |headers: serde_json::Value| {
         let (app, token, base) = (app.clone(), token.clone(), up.base());

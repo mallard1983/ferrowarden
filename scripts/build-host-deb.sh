@@ -96,9 +96,16 @@ install -d -m 0755 "${pkg}/usr/share/doc/ferrowarden-host"
   echo "Version 1.1, Apache 2.0 Future License (FSL-1.1-ALv2). The licence text:"
   echo
   cat "${root}/LICENSE"
+  echo
+  echo "The programs are statically linked and include the crates below,"
+  echo "under their own licences:"
+  echo
+  cat "$notices"
 } > "${pkg}/usr/share/doc/ferrowarden-host/copyright"
 chmod 0644 "${pkg}/usr/share/doc/ferrowarden-host/copyright"
-install -m 0644 "$notices" "${pkg}/usr/share/doc/ferrowarden-host/THIRD-PARTY-LICENSES"
+# The notices go in copyright, not a file of their own: that is the file
+# Debian keeps where an image excludes /usr/share/doc (path-include
+# /usr/share/doc/*/copyright in the slim images).
 
 install -d -m 0755 "${pkg}/DEBIAN"
 install -m 0755 "${static}/postinst" "${pkg}/DEBIAN/postinst"
