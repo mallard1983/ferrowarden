@@ -108,6 +108,9 @@ pub struct HostLists {
     /// Targets that lost their last rule that changes a project, with the
     /// change that did it: each gets a recheck made after that change.
     retiring: Mutex<HashMap<String, u64>>,
+    /// Target name -> how many lists were sent to its host. Locked before
+    /// `rechecks` wherever both are.
+    sends: Mutex<HashMap<String, u64>>,
     /// Counts the changes to the targets.
     changes: AtomicU64,
     wake: tokio::sync::Notify,
@@ -215,9 +218,16 @@ impl HostLists {
         last.failed.is_some() && now >= last.at + chrono::Duration::seconds(wait.min(3600))
     }
 
-    /// The host took the list, and its projects were checked against it.
-    pub fn confirmed(&self, target: &str, what: Checked, change: u64) {
+    /// The host took the list sent as `send` (from [`Self::sending`]), and its
+    /// projects were checked against it. Counted only when no other list was
+    /// sent since: the host may hold that one, whatever its answer was. Gives
+    /// whether it was counted.
+    pub fn confirmed(&self, target: &str, what: Checked, change: u64, send: u64) -> bool {
         self.adopted(target);
+        let sends = lock(&self.sends);
+        if sends.get(target).copied().unwrap_or(0) != send {
+            return false;
+        }
         let done = Recheck {
             what,
             failed: None,
@@ -226,6 +236,7 @@ impl HostLists {
             change,
         };
         lock(&self.rechecks).insert(target.to_string(), done);
+        true
     }
 
     /// A recheck that did not do it. Gives whether this is news: the first
@@ -285,19 +296,29 @@ impl HostLists {
         let held = rechecks
             .get(&target.name)
             .is_some_and(|r| r.failed.is_none() && r.what == *what);
-        if held && retiring.remove(&target.name).is_some() {
+        // A retirement recorded at `change` or later is one this list may
+        // not cover (see `retire`): it stays.
+        let covered = retiring.get(&target.name).is_some_and(|at| *at < change);
+        if held && covered {
+            retiring.remove(&target.name);
             rechecks.remove(&target.name);
         }
     }
 
     /// A list goes to the host of `target` with a call whose answer may never
-    /// come: a success of another list is no longer the host's state.
-    pub fn sending(&self, target: &str, what: &Checked) {
+    /// come: a success of another list is no longer the host's state, and
+    /// one of a call sent before this one is not counted. Gives the number
+    /// that [`Self::confirmed`] takes.
+    pub fn sending(&self, target: &str, what: &Checked) -> u64 {
+        let mut sends = lock(&self.sends);
+        let send = sends.entry(target.to_string()).or_insert(0);
+        *send += 1;
         if let Some(last) = lock(&self.rechecks).get_mut(target) {
             if last.what != *what {
                 last.what.sha384 = [0; 48];
             }
         }
+        *send
     }
 
     /// Forgets the rechecks of targets that are gone or need none.
@@ -308,6 +329,8 @@ impl HostLists {
         retiring.retain(|name, at| targets.contains(&name.as_str()) || *at >= seen);
         lock(&self.rechecks)
             .retain(|name, _| retiring.contains_key(name) || targets.contains(&name.as_str()));
+        // Kept for a target that is there: a call of it may be under way.
+        lock(&self.sends).retain(|name, _| targets.contains(&name.as_str()));
     }
 
     /// What the admin API says of the target's recheck; nothing for a target

@@ -163,7 +163,6 @@ use crate::proxy::substitute::{
 use crate::proxy::CredentialPlan;
 use crate::redact::{ItemRedact, RedactSet};
 use crate::ssh::approval::{self, Decision};
-use crate::ssh::compose::HostList;
 use crate::ssh::exec::{
     run_budget, run_guarded, secrets_of, substitute_stdin, ExecOutcome, ExecRequest, Options,
     DEFAULT_TIMEOUT_SECS, MAX_ARGV, MAX_ARGV_BYTES, MAX_STDIN_BYTES, MAX_TIMEOUT_SECS,
@@ -741,7 +740,7 @@ async fn admit(
     // the memory for it is taken.
     let mut budget = run_budget();
     let stdin = substitute_stdin(payload.stdin.as_deref().unwrap_or(""), &values, &mut budget)?;
-    let mut sent: Option<(HostList, u64)> = None;
+    let mut sent: Option<ssh_compose::Sent> = None;
     let (request, scrub) = if let Some(call) = &matched.compose {
         // The host's helper answers: there is no program to run. The ticket
         // is made now, after every wait, with the protected paths of now.

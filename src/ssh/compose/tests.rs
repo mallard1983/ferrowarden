@@ -74,7 +74,7 @@ fn a_recheck_is_due_once_and_after_a_failure_with_a_growing_wait() {
     let lists = HostLists::default();
     let now = Utc::now();
     assert!(lists.due("t", &what(1), 0, now));
-    lists.confirmed("t", what(1), 0);
+    lists.confirmed("t", what(1), 0, lists.sending("t", &what(1)));
     assert!(!lists.due("t", &what(1), 0, now + Duration::days(1)));
     // Another list, or another host under the same name.
     assert!(lists.due("t", &what(2), 0, now));
@@ -112,7 +112,7 @@ fn a_failure_is_news_once_for_each_reason_and_list() {
     assert!(!lists.failed("t", what(1), 0, "a"));
     assert!(lists.failed("t", what(1), 0, "b"));
     assert!(lists.failed("t", what(2), 0, "b"));
-    lists.confirmed("t", what(2), 0);
+    lists.confirmed("t", what(2), 0, lists.sending("t", &what(2)));
     assert!(lists.failed("t", what(2), 0, "b"));
 }
 
@@ -121,7 +121,8 @@ fn the_view_is_pending_until_the_latest_change_was_looked_at() {
     let lists = HostLists::default();
     let t = target("t");
     assert_eq!(lists.view(&t).unwrap()["state"], "pending");
-    lists.confirmed("t", what(1), lists.change());
+    let send = lists.sending("t", &what(1));
+    lists.confirmed("t", what(1), lists.change(), send);
     assert_eq!(lists.view(&t).unwrap()["state"], "done");
     // A change somewhere: pending until the recheck's loop has looked.
     lists.targets_changed();
@@ -153,7 +154,7 @@ fn only_a_rule_that_changes_a_project_means_the_helper_is_there() {
 #[test]
 fn a_list_sent_without_an_answer_makes_the_last_success_stale() {
     let lists = HostLists::default();
-    lists.confirmed("t", what(1), 0);
+    lists.confirmed("t", what(1), 0, lists.sending("t", &what(1)));
     assert!(!lists.due("t", &what(1), 0, Utc::now()));
     // The same list again changes nothing; another one may now be the host's.
     lists.sending("t", &what(1));
@@ -177,7 +178,7 @@ fn a_retired_target_is_wanted_until_its_host_holds_the_list_of_now() {
     assert!(lists.wanted(&t));
     // One went through, but another change came while it ran: still owed.
     let during = lists.change();
-    lists.confirmed("t", what(1), during);
+    lists.confirmed("t", what(1), during, lists.sending("t", &what(1)));
     lists.targets_changed();
     lists.done_with(&t, &what(1), during);
     assert!(lists.wanted(&t));
@@ -187,7 +188,7 @@ fn a_retired_target_is_wanted_until_its_host_holds_the_list_of_now() {
     lists.done_with(&t, &what(1), now);
     assert!(!lists.wanted(&t));
     // Retired again: a success for another list does not clear it.
-    lists.confirmed("t", what(1), now);
+    lists.confirmed("t", what(1), now, lists.sending("t", &what(1)));
     lists.retire("t");
     lists.targets_changed();
     lists.done_with(&t, &what(2), lists.change());
@@ -209,4 +210,31 @@ fn a_recheck_owed_since_a_look_began_is_not_pruned_by_it() {
     lists.targets_changed();
     lists.keep_rechecks(&[], lists.change());
     assert!(!lists.wanted(&t));
+}
+
+#[test]
+fn a_success_of_a_call_sent_before_another_list_is_not_counted() {
+    let lists = HostLists::default();
+    let first = lists.sending("t", &what(1));
+    let second = lists.sending("t", &what(2));
+    // The answer for the first list comes last: the host may hold the second.
+    assert!(!lists.confirmed("t", what(1), 0, first));
+    assert!(lists.due("t", &what(1), 0, Utc::now()));
+    assert!(lists.confirmed("t", what(2), 0, second));
+    assert!(!lists.due("t", &what(2), 0, Utc::now()));
+}
+
+#[test]
+fn a_retirement_recorded_while_a_recheck_ran_stays() {
+    let lists = HostLists::default();
+    let mut spec = spec("t", "t.lab", &[]);
+    spec.rules = vec![rule("ls /srv")];
+    let t = Target::from_spec(&spec, Profile::Compatible, Source::Api, None).unwrap();
+    let change = lists.change();
+    let send = lists.sending("t", &what(1));
+    assert!(lists.confirmed("t", what(1), change, send));
+    // Retired again at the same count, before the change is counted.
+    lists.retire("t");
+    lists.done_with(&t, &what(1), change);
+    assert!(lists.wanted(&t));
 }

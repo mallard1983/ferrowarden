@@ -99,6 +99,15 @@ async fn host_list(state: &Arc<AppState>, target: &Target) -> FerroResult<HostLi
         })
 }
 
+/// A list sent with the call of an agent.
+pub(super) struct Sent {
+    list: HostList,
+    /// The change to the targets it was made after.
+    change: u64,
+    /// The number [`HostLists::sending`] gave it.
+    send: u64,
+}
+
 /// The call of a matched rule as the wrapper gets it, and the list that goes
 /// with it, with the change to the targets it was made after (none for
 /// `status`, which needs no ticket).
@@ -107,7 +116,7 @@ pub(super) async fn call(
     target: &Target,
     call: &ComposeCall,
     approval_id: Option<String>,
-) -> FerroResult<(Compose, Option<(HostList, u64)>)> {
+) -> FerroResult<(Compose, Option<Sent>)> {
     let Some(action) = call.change else {
         let status = Compose {
             action: call.action().to_string(),
@@ -124,7 +133,7 @@ pub(super) async fn call(
     let change = state.ssh_compose.change();
     let list = host_list(state, target).await?;
     // From now on the host may hold this list whatever the answer is.
-    state
+    let send = state
         .ssh_compose
         .sending(&target.name, &Checked::of(target, &list));
     let project = Some(call.project.as_str());
@@ -136,7 +145,7 @@ pub(super) async fn call(
         list.clone(),
         key.pair(),
     );
-    Ok((signed, Some((list, change))))
+    Ok((signed, Some(Sent { list, change, send })))
 }
 
 /// What the run said, and the helper's answer in it. A refusal of the helper
@@ -181,15 +190,17 @@ fn read(
 pub(super) fn answer(
     state: &AppState,
     target: &Target,
-    sent: Option<(HostList, u64)>,
+    sent: Option<Sent>,
     result: Result<ExecOutcome, ExecError>,
 ) -> FerroResult<(ExecOutcome, Answer)> {
     let (outcome, answer) = read(result, target)?;
-    if let Some((list, change)) = sent {
+    if let Some(Sent { list, change, send }) = sent {
         match answer.refused.as_deref() {
             None => {
                 let what = Checked::of(target, &list);
-                state.ssh_compose.confirmed(&target.name, what, change);
+                state
+                    .ssh_compose
+                    .confirmed(&target.name, what, change, send);
             }
             Some(NOT_ADOPTED) => state.ssh_compose.not_adopted(&target.name),
             Some(_) => {}
@@ -386,16 +397,17 @@ async fn recheck(state: &Arc<AppState>, name: &str, stop: watch::Receiver<bool>)
             None
         }
     };
+    let send = state.ssh_compose.sending(&target.name, &what);
     let result = send_recheck(state, target, list, stop).await;
     let (event, news) = match result {
         Ok(answer) => {
             let event = with_answer(event, &answer);
             match answer.refused {
                 None => {
-                    state
-                        .ssh_compose
-                        .confirmed(&target.name, what.clone(), change);
-                    state.ssh_compose.done_with(target, &what, change);
+                    let ssh_compose = &state.ssh_compose;
+                    if ssh_compose.confirmed(&target.name, what.clone(), change, send) {
+                        ssh_compose.done_with(target, &what, change);
+                    }
                     (event, true)
                 }
                 Some(why) => {
