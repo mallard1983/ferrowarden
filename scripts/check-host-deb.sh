@@ -61,10 +61,10 @@ check_all() {
     /usr/share/doc/ferrowarden-host/copyright; do
     expect_listed "$p"
   done
-  grep -q "^d /run/ferrowarden-exec " /usr/lib/tmpfiles.d/ferrowarden-exec.conf ||
-    bad "the tmpfiles.d entry does not make /run/ferrowarden-exec"
-  grep -q "^d /run/ferrowarden-exec/locks " /usr/lib/tmpfiles.d/ferrowarden-exec.conf ||
-    bad "the tmpfiles.d entry does not make /run/ferrowarden-exec/locks"
+  # The entries, every field: exactly these two lines and no other.
+  entries="$(grep -v -e "^#" -e "^[[:space:]]*$" /usr/lib/tmpfiles.d/ferrowarden-exec.conf | tr -s " ")"
+  want="$(printf "%s\n" "d /run/ferrowarden-exec 0755 root root -" "d /run/ferrowarden-exec/locks 0755 root root -")"
+  [ "$entries" = "$want" ] || bad "the tmpfiles.d entries are not the two expected lines: $entries"
   # No conffile, no user, no sudoers entry.
   [ ! -e /etc/sudoers.d/ferrowarden ] || bad "a sudoers entry was written"
   if dpkg-query -W -f="\${Conffiles}" ferrowarden-host | grep -q .; then

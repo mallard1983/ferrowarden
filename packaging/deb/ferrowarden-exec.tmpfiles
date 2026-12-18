@@ -4,7 +4,9 @@
 # directories in. /run is empty at every boot, so they are made then. Both are
 # root's and 0755: nobody else may write to them (docs/ferrowarden-exec.md,
 # "The state directory"). The entries below them belong to each run user and
-# are not made here: add two lines for each user, for example
+# are not made here: add two lines for each user to a file of your own, such
+# as /etc/tmpfiles.d/ferrowarden-exec-users.conf (this file is replaced at
+# every upgrade, so lines added to it are lost), for example
 #
 #   f /run/ferrowarden-exec/locks/1001 0600 fwrun fwrun -
 #   d /run/ferrowarden-exec/1001       0700 fwrun fwrun -
