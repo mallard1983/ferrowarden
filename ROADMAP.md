@@ -44,7 +44,7 @@ Hardening and quality work in the same release:
 | [#51](https://github.com/mallard1983/ferrowarden/issues/51) | **`actionlint`** on the workflow files in CI |
 | [#52](https://github.com/mallard1983/ferrowarden/issues/52) | **Integration test** for `vault.allow_hidden_passwords = true` |
 
-## v0.4.0 — Post-quantum readiness and crypto agility
+## v0.4.0 — Post-quantum readiness and crypto agility (released)
 
 Move the cryptography Ferrowarden controls toward post-quantum, and make it swappable by setting rather than by rewrite, before the SSH client is built on it. The reference is NSA's advisory [Immediate Actions to Push Toward Post-Quantum](https://media.defense.gov/2026/Dec/01/2004039413/-1/-1/0/CSA_Immediate_Actions_Push_Toward_PQC.PDF) (December 2026), with CNSA 2.0 as the target. Tracked in [#113](https://github.com/mallard1983/ferrowarden/issues/113). Formats Ferrowarden does not own (Bitwarden's vault format, TOTP, release signing) go in a written mitigation plan.
 
@@ -58,7 +58,7 @@ Move the cryptography Ferrowarden controls toward post-quantum, and make it swap
 | [#112](https://github.com/mallard1983/ferrowarden/issues/112) | **Report the negotiated TLS version and key exchange** of each connection, in metrics and events |
 | [#116](https://github.com/mallard1983/ferrowarden/issues/116) | **Post-quantum TLS to Vaultwarden**: a Traefik terminator in front of it (shipped in 0.4.0). `cnsa2` on the vault connection: the stack pins Traefik 3.8.1, the first release with ML-KEM-1024 (traefik/traefik#14453), and lists it (done) |
 
-## v0.5.0 — Agent SSH client
+## v0.5.0 — Agent SSH client (released)
 
 Run commands and deploy files on hosts without the agent holding SSH keys or seeing the secrets it deploys. The design was agreed on 2026-12-02: [docs/design/ssh-v0.5.0.md](docs/design/ssh-v0.5.0.md), tracked in [#20](https://github.com/mallard1983/ferrowarden/issues/20). Reading is free, every write waits for a person's yes, and no command ever gets inside Ferrowarden or the vault.
 

@@ -915,7 +915,7 @@ The public half of the key that signs install tickets, for the hosts that trust 
 
 ### SSH targets
 
-SSH targets are the hosts an agent will be able to run commands on, defined by the operator: an agent only ever names one. Targets can be defined, listed, changed and removed, and [`POST /v1/ssh/exec`](#post-v1sshexec) runs commands on them ([the design](design/ssh-v0.5.0.md), issue #17). There is no admin UI page for them yet.
+SSH targets are the hosts an agent can run commands on, defined by the operator: an agent only ever names one. Targets can be defined, listed, changed and removed, and [`POST /v1/ssh/exec`](#post-v1sshexec) runs commands on them ([the design](design/ssh-v0.5.0.md), issue #17). There is no admin UI page for them yet.
 
 A target is:
 
