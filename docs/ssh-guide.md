@@ -631,7 +631,7 @@ reads = ["/etc/ssl/certs"]
 
 ### `write-file`: a configuration file with a secret
 
-`POST /v1/ssh/write-file` needs no rule. It needs the write target's `write_paths`, a matching `allow` in the host's `install.conf`, and a vault item **bound to the target**: every item used in the template must hold `ssh://app1-rw` among its URIs (the item's URIs on the native backend, `ferrowarden_uris` on KV). An item not so bound is refused `403` ("Credential ... may not be sent to ..."; the event's reason is `credential_host_not_allowed`).
+`POST /v1/ssh/write-file` needs no rule. It needs the write target's `write_paths`, a matching `allow` in the host's `install.conf`, and a vault item **bound to the target**: every item used in the template must hold `ssh://app1-rw` among its URIs (the item's URIs on the native backend, `ferrowarden_uris` on KV), and the agent key must be allowed to use it: add `app_db_password` to the key's `credentials` ([4.2](#42-the-agents-key)), or the request is refused before anybody is asked. An item not so bound is refused `403` ("Credential ... may not be sent to ..."; the event's reason is `credential_host_not_allowed`).
 
 ```sh
 curl -s https://<ferrowarden-host>:3000/v1/ssh/write-file \
