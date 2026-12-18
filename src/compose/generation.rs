@@ -37,6 +37,14 @@ pub(crate) struct Record {
     /// The registration it was checked with, for a recheck after the
     /// registration is gone.
     pub registration: String,
+    /// The host the protected inputs were checked against, as the ticket of
+    /// the `up` or `pull` named it: a recheck judges them by the records of
+    /// this host, whatever host the ticket of the recheck names, so one
+    /// machine listed under two host names does not lose a generation to a
+    /// recheck made through the other. A record without it (from a build
+    /// before the field) is unreadable, and is treated as one is: nothing
+    /// is judged or removed by it.
+    pub host: String,
     /// The inputs that were protected then, each as Ferrowarden wrote it.
     pub protected: BTreeSet<String>,
     pub verdict: Verdict,
@@ -223,6 +231,7 @@ mod tests {
         Record {
             project: "app".into(),
             registration: "target a\n".into(),
+            host: "a.lab".into(),
             protected: BTreeSet::new(),
             verdict: Verdict::default(),
         }
@@ -251,6 +260,22 @@ mod tests {
 
         sweep(&base, "app", &|id| id == b.id).unwrap();
         assert!(!a.dir.exists() && b.dir.exists() && !c.dir.exists());
+    }
+
+    #[test]
+    fn a_record_keeps_its_host_and_one_without_is_unreadable() {
+        let d = tempfile::tempdir().unwrap();
+        let base = d.path().join("generations");
+        let g = Generation::create(&base, "app").unwrap();
+        g.save(b"{}", &record()).unwrap();
+        assert_eq!(g.record().unwrap().host, "a.lab");
+        // A record made before the field existed.
+        let json = std::fs::read_to_string(g.dir.join(RECORD)).unwrap();
+        assert!(json.contains("\"host\":\"a.lab\""));
+        let old = json.replace("\"host\":\"a.lab\",", "");
+        assert_ne!(old, json);
+        std::fs::write(g.dir.join(RECORD), old).unwrap();
+        assert_eq!(g.record().unwrap_err().0, reason::STATE_FAILED);
     }
 
     #[test]

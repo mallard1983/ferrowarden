@@ -369,6 +369,9 @@ pub fn signed_call(
     let now = u64::try_from(Utc::now().timestamp()).unwrap_or(0);
     let ticket = ComposeTicket {
         target: target.name.clone(),
+        // What write-file puts in an install ticket's `target`, so a file it
+        // wrote is recorded under the same value the helper looks for.
+        host: target.host.clone(),
         action,
         project: project.map(str::to_owned),
         list_sha384: list.sha384,

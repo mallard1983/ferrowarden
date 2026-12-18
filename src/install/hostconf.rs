@@ -82,7 +82,7 @@ pub(crate) fn parse(text: &str) -> Result<HostConf, ()> {
         match words.as_slice() {
             [] => {}
             ["target", name] => {
-                if !name_ok(name, crate::ticket::MAX_TARGET) || targets.iter().any(|t| t == name) {
+                if !name_ok(name, crate::ticket::MAX_HOST) || targets.iter().any(|t| t == name) {
                     return Err(());
                 }
                 targets.push((*name).to_owned());

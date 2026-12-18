@@ -124,7 +124,7 @@ impl Lab {
 
     /// Writes a file as the installer does, record first.
     fn written(&self, path: &str, content: &str) {
-        self.record(path, "host-a", content);
+        self.record(path, "host-a.lab", content);
         put(path, content.as_bytes(), 0o600);
     }
 
@@ -140,11 +140,17 @@ impl Lab {
 
     /// Stdin for a call: a ticket for it, and a list.
     fn input(&self, project: Option<&str>, action: Action, list: &str) -> Vec<u8> {
+        self.input_on("host-a.lab", project, action, list)
+    }
+
+    /// Stdin for a call whose ticket names `host`.
+    fn input_on(&self, host: &str, project: Option<&str>, action: Action, list: &str) -> Vec<u8> {
         let mut ticket_id = [0u8; 16];
         fsx::fill_random(&mut ticket_id).unwrap();
         let now = now_unix().ok().unwrap();
         let ticket = ComposeTicket {
             target: "host-a".into(),
+            host: host.into(),
             action,
             project: project.map(Into::into),
             list_sha384: Sha384::digest(list.as_bytes()).into(),
@@ -428,9 +434,9 @@ fn e2e_a_protected_input_is_one_ferrowarden_wrote() {
         0o600,
     );
     assert_eq!(lab.call(Action::Up), Err(reason::INPUT_NOT_WRITTEN_HERE));
-    // Written through another target.
+    // Written for another host.
     let content = format!("PASSWORD={}\n", lab.secret);
-    lab.record("/srv/app/.env", "host-b", &content);
+    lab.record("/srv/app/.env", "host-b.lab", &content);
     put("/srv/app/.env", content.as_bytes(), 0o600);
     assert_eq!(lab.call(Action::Up), Err(reason::INPUT_NOT_WRITTEN_HERE));
     lab.written("/srv/app/.env", &content);
@@ -479,6 +485,36 @@ fn e2e_a_new_list_removes_what_no_longer_passes() {
     // with the newer list as if it had.
     lab.rev.store(1, Ordering::Relaxed);
     assert_eq!(lab.call(Action::Up), Err(reason::LIST_NOT_ADOPTED));
+    assert_eq!(sh("docker ps -aq"), "");
+}
+
+#[test]
+#[ignore = "needs the host of scripts/compose-helper-test.sh"]
+fn e2e_a_generation_is_rechecked_by_the_host_it_was_started_through() {
+    let lab = Lab::new();
+    assert_eq!(lab.call(Action::Up), Ok(strings(&BOTH_RUN)));
+    let list = r#"{"protected":[]}"#;
+    // The same machine under another name: a recheck through it has no
+    // records under that name, and the generation keeps its containers.
+    let recheck = |host: &str| {
+        lab.send(
+            &["--recheck"],
+            &lab.input_on(host, None, Action::Recheck, list),
+        )
+    };
+    assert_eq!(recheck("host-b.lab"), Ok(vec![]));
+    assert_eq!(sh("docker ps -q | wc -l").trim(), "2");
+    // The records are the other name's now: the generation, made through
+    // the first, is judged by it and no longer passes, whoever asks.
+    lab.record(
+        "/srv/app/.env",
+        "host-b.lab",
+        &format!("PASSWORD={}\n", lab.secret),
+    );
+    assert_eq!(
+        recheck("host-b.lab"),
+        Ok(strings(&["removed app holder", "removed app plain"]))
+    );
     assert_eq!(sh("docker ps -aq"), "");
 }
 

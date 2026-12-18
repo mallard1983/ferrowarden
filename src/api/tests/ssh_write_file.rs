@@ -748,10 +748,25 @@ async fn the_installers_reasons_the_handler_passes_on_are_the_installers_own() {
     let reason = text.split("pub mod reason {").nth(1).unwrap();
     let reason = reason.split('}').next().unwrap();
     let mut tokens: Vec<&str> = reason.lines().filter_map(|l| l.split('"').nth(1)).collect();
-    // `internal` is the installer's own failure and is never passed on.
-    tokens.retain(|t| *t != "internal");
+    // The ticket's own reasons, which the installer prints too. The match has
+    // no wildcard: a new variant does not compile until it is listed here.
+    use crate::ssh::ticket::TicketError;
+    for e in [
+        TicketError::Malformed,
+        TicketError::BadSignature,
+        TicketError::Expired,
+        TicketError::NotYetValid,
+    ] {
+        match e {
+            TicketError::Malformed
+            | TicketError::BadSignature
+            | TicketError::Expired
+            | TicketError::NotYetValid => tokens.push(e.reason()),
+        }
+    }
     let mut known: Vec<&str> = crate::api::ssh_write_file::INSTALLER_REASONS.to_vec();
     tokens.sort_unstable();
+    tokens.dedup();
     known.sort_unstable();
     assert_eq!(tokens, known);
 }

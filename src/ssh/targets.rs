@@ -700,8 +700,11 @@ fn normalize_host(raw: &str) -> Result<String, String> {
     if raw.is_empty() {
         return Err("host must not be empty".to_string());
     }
-    if raw.len() > 253 {
-        return Err("host is longer than 253 characters".to_string());
+    if raw.len() > super::ticket::MAX_HOST {
+        return Err(format!(
+            "host is longer than {} characters",
+            super::ticket::MAX_HOST
+        ));
     }
     if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err("host must not contain spaces or control characters".to_string());
