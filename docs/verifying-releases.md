@@ -7,7 +7,7 @@ Each check is independent. Do the ones that match how you install:
 | You install by | Check |
 |---|---|
 | Docker Compose from the repository (the usual way) | [1. The tag](#1-the-tag-is-signed-by-the-maintainer), then build from it |
-| A release archive (`ferrowarden`, `ferrowarden-mcp`, or the host binaries `ferrowarden-exec` and `ferrowarden-install`) | [2. The archive](#2-the-archive-matches-the-release-and-was-built-by-the-workflow), and [1](#1-the-tag-is-signed-by-the-maintainer) for the source it came from |
+| A release archive (`ferrowarden`, `ferrowarden-mcp`, or the host programs `ferrowarden-exec`, `ferrowarden-install` and `ferrowarden-compose`) or the host `.deb` | [2. The archive](#2-the-archive-matches-the-release-and-was-built-by-the-workflow), and [1](#1-the-tag-is-signed-by-the-maintainer) for the source it came from |
 | Reviewing the dependencies | [3. The SBOM](#3-the-sbom-lists-what-the-release-is-built-from) |
 
 What these checks prove, and what they do not, is at the [end of the page](#what-this-proves-and-what-it-does-not).
@@ -18,10 +18,11 @@ A release `vX.Y.Z` is:
 
 - **A signed, annotated git tag** `vX.Y.Z` on the commit it was built from. The release workflow refuses to build from a tag that is not signed by one of the maintainer's signing keys on GitHub (`verify-tag` in `.github/workflows/release.yml`).
 - **Archives** `ferrowarden-X.Y.Z-<target>.tar.gz` (`.zip` on Windows) for Linux x86_64 and aarch64, macOS on Apple silicon and Windows x86_64. Each holds `ferrowarden`, `ferrowarden-mcp`, `LICENSE` and `README.md`.
-- **Host archives** `ferrowarden-host-X.Y.Z-<target>.tar.gz` for Linux x86_64 and aarch64 (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`): the two programs an SSH target runs, `ferrowarden-exec` and `ferrowarden-install`, statically linked, with `LICENSE` and `README.md` (the host requirements, Linux 6.12 or later with Landlock, are in [ferrowarden-exec.md](ferrowarden-exec.md)). They are checked exactly as the other archives are.
-- **`SHA256SUMS`**: the SHA-256 of each archive.
+- **Host archives** `ferrowarden-host-X.Y.Z-<target>.tar.gz` for Linux x86_64 and aarch64 (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`): the three programs an SSH target runs, `ferrowarden-exec`, `ferrowarden-install` and `ferrowarden-compose`, statically linked, with `LICENSE` and `README.md` (the host requirements, Linux 6.12 or later with Landlock, are in [ferrowarden-exec.md](ferrowarden-exec.md)). They are checked exactly as the other archives are.
+- **Host packages** `ferrowarden-host_X.Y.Z_<arch>.deb` for `amd64` and `arm64`: the same three programs as the host archive, in the places and with the modes [ferrowarden-exec.md](ferrowarden-exec.md#installing-the-host-programs-the-deb) lists, and the directories they keep their state in. The package makes no user and writes no sudoers entry. They are checked exactly as the archives are.
+- **`SHA256SUMS`**: the SHA-256 of each archive and package.
 - **`ferrowarden-X.Y.Z.cdx.json`**: the SBOM, a [CycloneDX](https://cyclonedx.org/) list of every crate the release is built from, with its version, licence and checksum.
-- **Attestations** on each archive, signed by GitHub Actions through [Sigstore](https://www.sigstore.dev/): a [SLSA](https://slsa.dev/) build provenance (which workflow, from which commit and tag, built it) and the SBOM.
+- **Attestations** on each archive and package, signed by GitHub Actions through [Sigstore](https://www.sigstore.dev/): a [SLSA](https://slsa.dev/) build provenance (which workflow, from which commit and tag, built it) and the SBOM.
 
 There is no published Docker image: the Compose deployment builds the image on your machine from the source you checked out ([setup.md](setup.md)).
 
@@ -67,7 +68,7 @@ docker compose build
 
 ## 2. The archive matches the release and was built by the workflow
 
-Download the archive for your platform and `SHA256SUMS` from the release page, then:
+Download the archive (or the `.deb`) for your platform and `SHA256SUMS` from the release page, then:
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS
@@ -85,6 +86,8 @@ gh attestation verify ferrowarden-X.Y.Z-<target>.tar.gz \
 ```
 
 This checks a Sigstore signature that GitHub Actions made when the release workflow ran: the archive was built by `release.yml` in this repository, from the tag `vX.Y.Z`. An archive built anywhere else, or by another workflow, or from another ref, fails. The output names the commit; it should be the one the tag points at (`git rev-parse vX.Y.Z^{commit}`).
+
+A `.deb` is checked the same way: `sha256sum --check` as above, and `gh attestation verify ferrowarden-host_X.Y.Z_<arch>.deb` with the same options. To look inside a package before you install it, `dpkg-deb -I ferrowarden-host_X.Y.Z_<arch>.deb` shows its control data (and the `postinst` script is listed there), and `dpkg-deb -c` lists every file with its owner and mode.
 
 ## 3. The SBOM lists what the release is built from
 

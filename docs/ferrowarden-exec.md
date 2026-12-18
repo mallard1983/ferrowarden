@@ -57,6 +57,22 @@ Every step that fails before the program starts ends with ONE `refused` frame wh
 
 The program the wrapper starts is not affected: `execve` of an ordinary (readable, not set-id) file makes a process dumpable again, so the program can read its own `/proc/self`. Tests check all of it, in process and over a real `sshd`, including that a program cannot open a queued wrapper's `environ`, `fd/0`, `fd/1` and `exe` (each fails with "Permission denied").
 
+## Installing the host programs: the `.deb`
+
+Each release has a Debian package, `ferrowarden-host_<version>_<arch>.deb` (`amd64` and `arm64`; [verifying-releases.md](verifying-releases.md) says how to check it), as well as the host archive. `dpkg -i` puts in place, all owned by root:
+
+| Path | Mode |
+|---|---|
+| `/usr/local/bin/ferrowarden-exec` | `0711` (execute-only, as the wrapper requires) |
+| `/usr/local/sbin/ferrowarden-install` | `0755` |
+| `/usr/local/sbin/ferrowarden-compose` | `0755` |
+| `/etc/ferrowarden-exec/`, `/etc/ferrowarden-exec/compose/` | `0755` |
+| `/var/lib/ferrowarden-install/` | `0755` |
+| `/var/lib/ferrowarden-install/spent/`, `/var/lib/ferrowarden-compose/` | `0700` |
+| `/usr/lib/tmpfiles.d/ferrowarden-exec.conf` | `0644`: makes `/run/ferrowarden-exec` and `/run/ferrowarden-exec/locks` (root, `0755`) at every boot, on a host whose boot applies `tmpfiles.d` (systemd does); the package's `postinst` makes them at once when `systemd-tmpfiles` is there. On a host without it, make them as root (`install -d -m 0755`) at every boot: `/run` is emptied at each boot, so making them once is not enough, and until they are there every run is refused `host_not_prepared` |
+
+The programs are under `/usr/local` because they are named by these fixed paths (the wrapper starts the other two, and the sudoers entries and login shells name them). The package makes **no user and no sudoers entry**, and ships no file in `/etc`, so removing it deletes nothing of yours: `/var/lib` keeps its contents. What stays the operator's, as described on this page: the run users and their login shell, the per-user `/run/ferrowarden-exec/locks/<uid>` and `/run/ferrowarden-exec/<uid>/` (a `tmpfiles.d` line each, in a file of your own such as `/etc/tmpfiles.d/ferrowarden-exec-users.conf`, as the comments in the package's `ferrowarden-exec.conf` show; lines added to the package's file are lost at the next upgrade), the sudoers entries, `install.pub`, `install.conf` and the project registrations of `ferrowarden-compose`. `dpkg-deb -c` on the file lists what it holds.
+
 ## The state directory
 
 Runs of one user never overlap: every run takes an exclusive `flock` and holds it until the program and the sweep have ended and the end frame (or the refusal) has been written; the descriptor closes as the wrapper exits. The lock is a file the run user cannot unlink or replace: a lock file in a directory that user owns could be removed while a run holds it, and the next wrapper would create and lock a new file, overlapping the first run. So install makes the lock file in a directory of root's (the run user has no write access to it), and the wrapper only opens it. The file belongs to the run user and is mode 0600: with mode 0644 any local user could `flock` it read-only and keep the run user out (`target_busy`), and `flock` needs no write access, so only its owner may open it. The marker is the one thing the wrapper creates as the run user, so it lives in the user's own directory. Install creates:

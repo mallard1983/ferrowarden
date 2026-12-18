@@ -1,0 +1,17 @@
+#!/bin/sh
+# ferrowarden-host: make the directories under /run now, not only at the next
+# boot. Nothing else is done here: no user is made, no sudoers entry written.
+set -e
+
+case "$1" in
+  configure)
+    if command -v systemd-tmpfiles >/dev/null 2>&1; then
+      # A host without a running systemd (a chroot, a container) cannot make
+      # them now; they are made at boot either way, so that is not an error.
+      systemd-tmpfiles --create ferrowarden-exec.conf ||
+        echo "ferrowarden-host: could not make /run/ferrowarden-exec now; it is made at boot" >&2
+    fi
+    ;;
+esac
+
+exit 0
