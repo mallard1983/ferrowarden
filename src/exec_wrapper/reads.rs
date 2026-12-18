@@ -16,8 +16,6 @@
 //! there) is [`Incomplete`], which the caller treats as a refusal. Nothing
 //! from the host goes into an error value.
 
-// The call is wired in mod.rs by a later step; until then only tests use it.
-
 use std::collections::{HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fs::Metadata;

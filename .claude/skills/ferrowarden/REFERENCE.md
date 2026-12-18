@@ -121,6 +121,57 @@ Rotate the password of a credential in the managed collection, in two phases. Yo
 
 ---
 
+### POST /v1/ssh/exec
+
+Runs one command on an SSH target the operator defined, as a limited user, and returns its output with secrets removed. No MCP tool: call it over HTTP. Ask the operator for the target names and what each allows; there is no endpoint that lists them.
+
+**Headers:** `X-Agent-Key: <token>`, `Content-Type: application/json`
+
+**Request body** (any other field is `400`):
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `target` | string | yes | The target's name |
+| `argv` | array of strings | yes | The program, then its arguments. No shell: pipes, `&&`, `;`, redirects, globs and `$VAR` are plain characters. At most 1,024 elements. Must match one of the target's rules word for word. `{{vault:...}}` or `{{session:...}}` in it is `422` `ssh_placeholder_in_argv` |
+| `stdin` | string | no | Up to 1 MiB. `{{vault:...}}` placeholders in it are replaced just before it is sent (`{{session:...}}` is `400`). The way to pass a secret |
+| `timeout_secs` | number | no | 1 to 3600, default 120 (1800 for a Compose change) |
+
+**Response 200** (whenever the command ran, whatever its exit code):
+
+| Field | Type | Notes |
+|---|---|---|
+| `exit_code` | number or null | `null` after a signal or a timeout |
+| `signal` | number or null | The signal that ended the program |
+| `stdout`, `stderr` | string | Separate. Secrets and redaction-rule matches show as `[REDACTED]`; output that is withheld whole is `[WITHHELD: ...]` |
+| `stdout_encoding`, `stderr_encoding` | string | `"utf8"`, or `"base64"` for output that is not text |
+| `truncated` | boolean | Output was cut to the size limit, or withheld whole |
+| `duration_ms` | number | |
+| `timed_out` | boolean | The run was ended at `timeout_secs`; it may have done part of its work |
+| `ended_cleanly` | boolean | `false`: a process was left over; the next run on the host may be refused (`409` `ssh_refused`, `unsettled`) |
+| `bind_file_sha384` | string | Only after a rule that makes a plan file (`terraform plan -out=PATH`): the plan's hash |
+
+A write rule (the default) is **held** for a person's approval: `403` `approval_pending` with `approval_id` (and `runs_after` when the approver chose a later start): ask the user to approve it in the admin UI, then retry the **identical** request once. The approval is used up by the request, whatever the run does. `approval_denied`: stop. `429` `approval_limit_reached`: do not retry now. `409` `outside_window` (with `runs_after` when a window opens within 8 days): wait. `409` `ssh_no_plan`: an `apply` bound to a plan needs the plan command run first.
+
+Refusals, none to be worked round: `403` `ssh_no_rule`, `ssh_command_forbidden`, `ssh_path_protected`, `protected_container`; `404` `ssh_target_not_found`; `409` `ssh_target_disabled`, `ssh_rule_needs_write_key`; `409` `ssh_refused` with `reason` `target_busy` or `unsettled` (nothing ran; retry later), `403` `ssh_refused` with `reason` `protected_container` or `uid0`, and `502` `ssh_refused` for any other `reason`; `409` `ssh_target_changed`, `key_changed`, `credential_changed` (nothing ran; send it again); `502` `ssh_failed`; `503` `ssh_targets_busy`. A call to `ferrowarden-compose PROJECT ACTION` answers `ok` or `refused REASON` in `stdout` (`503` `ssh_compose_unavailable`, `502` `ssh_compose_unknown`).
+
+---
+
+### POST /v1/ssh/write-file
+
+Writes one file on an SSH target as root (`0600`, or `0640` for a group the operator named), replacing anything at the path. Secrets go in `content` as `{{vault:...}}` placeholders, so you make the file without seeing them. **Every request is held for a person's approval**, one-shot: the next write asks again.
+
+**Request body** (any other field is `400`):
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `target` | string | yes | A write target (a read target is `409` `ssh_write_needs_write_key`) |
+| `path` | string | yes | Absolute, no `.` or `..` component, no `*`; inside a place the operator allowed for the target (`403` `ssh_write_not_allowed`) |
+| `content` | string | yes | 1 byte to 1 MiB. `{{vault:...}}` placeholders are replaced just before it is written; each credential must be bound to the target (`403` naming the credential, no `code`) |
+
+**Response 200:** `{ "written": true, "path": "...", "bytes": N }`. Afterwards the path is protected: you cannot read it back, and a command that names it is `403` `ssh_path_protected`. `502` `ssh_write_unknown`: the file may or may not be in place; tell the user. `503` `ssh_write_unavailable`: tell the operator.
+
+---
+
 ### GET /health
 
 Returns `200 OK` with no body. No authentication required. Used by health checks.
@@ -173,7 +224,7 @@ All error responses: `{ "error": "message" }`
 
 | Route group | Sustained rate | Burst |
 |---|---|---|
-| Agent endpoints (`/v1/credentials` (GET and POST), `/v1/forward`, `/v1/sessions`) | 120 req/min (operator-configurable) | 20 (operator-configurable) |
+| Agent endpoints (`/v1/credentials` (GET and POST), `/v1/forward`, `/v1/sessions`, `/v1/ssh/exec`, `/v1/ssh/write-file`) | 120 req/min (operator-configurable) | 20 (operator-configurable) |
 | Admin endpoints (`/v1/admin/*`, `/v1/unlock`) | 30 req/min | 5 |
 
 Limits are per source IP. `Retry-After` header on 429 gives seconds until the next token is available.

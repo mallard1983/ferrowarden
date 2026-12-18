@@ -31,7 +31,7 @@
 //! 7. every credential of the template is **bound to this target**: its item's
 //!    URIs hold `ssh://<target name>`. A credential not bound to an SSH
 //!    target is never written to one: the operator binds what each target may
-//!    receive (`ssh_write_credential_not_bound` is the forward's own
+//!    receive (a `403` with no `code`, as a forward's; the event's reason is
 //!    `credential_host_not_allowed`);
 //! 8. the credential map holds each item as a forward needs it, and the
 //!    target's key is a **write** key (`ssh_write_needs_write_key`, 409);

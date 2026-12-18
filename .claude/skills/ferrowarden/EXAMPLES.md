@@ -314,3 +314,38 @@ POST /v1/credentials/agent_keycloak_svc/rotate/commit   { "rotation_id": "6WnQ3x
 ```
 
 Abort (`POST /v1/credentials/agent_keycloak_svc/rotate/abort`, same body) only if Keycloak **confirmed that it rejected** the change, and tell the user. If you do not know (a timeout, a lost answer), first find out which password Keycloak accepts (a harmless authenticated call with `{{vault:agent_keycloak_svc:next}}`): commit if it takes the new one, abort if it does not, and ask the user if you cannot tell. `409` `rotation_mismatch` means the pending value is not the one your id names: read `GET /v1/credentials?detail=true` for the current `rotation_id`. If the commit answers `409` with `"code": "vault_conflict"`, someone edited the item meanwhile: nothing was overwritten, so read the credential again and retry. You never saw either password.
+
+## Run a command on a host, and put a secret on stdin
+
+The operator told you the targets: `docker1-ro` (commands that only look) and `docker1-rw` (commands that change the host). Look first, on the read target:
+
+```
+POST /v1/ssh/exec
+{ "target": "docker1-ro", "argv": ["docker", "ps", "--all"], "timeout_secs": 60 }
+200 { "exit_code": 0, "signal": null, "stdout": "CONTAINER ID   IMAGE ...\n", "stderr": "", "stdout_encoding": "utf8", "stderr_encoding": "utf8",
+      "truncated": false, "duration_ms": 412, "timed_out": false, "ended_cleanly": true }
+```
+
+A `200` means the command ran: read `exit_code`. To log the host in to a registry, the secret goes on stdin as a placeholder, never in `argv`:
+
+```
+POST /v1/ssh/exec
+{ "target": "docker1-rw",
+  "argv": ["docker", "login", "--username", "svc", "--password-stdin", "registry.lab"],
+  "stdin": "{{vault:registry_token}}\n" }
+403 { "error": "Approval required: ...", "code": "approval_pending", "approval_id": "..." }
+```
+
+That is a write, so a person must approve it. Tell the user: "I want to run `docker login` on `docker1-rw` with the registry token; please approve approval `<approval_id>` in the Ferrowarden admin UI." When they say it is done, send the **identical** request once. The approval is used up by it: do not send it again to check. If the answer is `403` `ssh_no_rule`, do not try other arguments or programs: tell the user the exact command you need so the operator can add a rule.
+
+---
+
+## Write a config file that holds a secret
+
+```
+POST /v1/ssh/write-file
+{ "target": "docker1-rw", "path": "/srv/stacks/app/.env",
+  "content": "DB_PASSWORD={{vault:app_db_password}}\nAPP_ENV=prod\n" }
+```
+
+It is always held for approval (`403` `approval_pending`, then retry the identical request once the user has approved). On success: `200 { "written": true, "path": "/srv/stacks/app/.env", "bytes": <size of the finished file> }`. The file now belongs to root and its path is protected: you cannot read it back, and a command that names it is refused. If the answer is `502` `ssh_write_unknown`, the file may or may not be in place: tell the user and do not send it again unless they ask.
