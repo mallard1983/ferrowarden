@@ -42,7 +42,7 @@ data /srv/app-data
 
 | Line | How many | Meaning |
 |---|---|---|
-| `target <name>` | 1 or more | A Ferrowarden target whose tickets may act on the project |
+| `target <name>` | 1 or more | A Ferrowarden target, by its **name** (not its `host`, which is what `install.conf` names), whose tickets may act on the project |
 | `write-user <user>` | 0 or 1 | The one account besides root that may be able to change the project's files: a write target's run user, whose every change a person approved |
 | `directory <path>` | 1 | The project directory |
 | `compose <path>` | 1 | The compose file |

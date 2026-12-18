@@ -231,7 +231,7 @@ sha256sum /etc/ferrowarden-exec/install.pub   # the same as "sha256" of GET /v1/
 
 (`GET /v1/admin/ssh/install-key` gives the same key as base64, with its SHA-256, [with the admin key](api-reference.md#get-v1adminsshinstall-key). `ssh.install_key_file` names another key file if you make the key yourself; Ferrowarden makes none there.)
 
-Then `/etc/ferrowarden-exec/install.conf`: which targets this host serves and where a file may go. Root-owned, writable by nobody else.
+Then `/etc/ferrowarden-exec/install.conf`: the host name the write targets use (their `host`, exactly as in Ferrowarden, not their name) and where a file may go. Root-owned, writable by nobody else.
 
 ```text
 target app1.lab
@@ -248,7 +248,7 @@ Ferrowarden has its own copy of the list, the target's `write_paths` ([4.3](#43-
 
 ### 3.8 Compose projects (for `ferrowarden-compose`)
 
-Install Docker and the Compose plugin as [What the host needs](ferrowarden-compose.md#what-the-host-needs) lists, and register each project in `/etc/ferrowarden-exec/compose/<project>.conf`. Every file Compose may read must be named:
+Install Docker and the Compose plugin as [What the host needs](ferrowarden-compose.md#what-the-host-needs) lists, and register each project in `/etc/ferrowarden-exec/compose/<project>.conf`. Its `target` lines name Ferrowarden targets by their **name** (`install.conf` names their host). Every file Compose may read must be named:
 
 ```text
 target app1-rw
@@ -258,7 +258,7 @@ compose /srv/app/compose.yml
 env /srv/app/.env
 ```
 
-Read [what a project may contain](ferrowarden-compose.md#what-a-project-may-contain) before you write the compose file: images pinned by digest, no `build`, no host networking, no Docker socket, bind mounts only below the registration's roots, and a service that holds a secret may have no bind mount a run user can read. The helper checks all of it at every call. `.env` must be a file that `write-file` wrote, or a call is refused `input_not_written_here`. A project's name may not contain `ferrowarden`, `vaultwarden`, `openbao`, `bao` or `vault`.
+Read [what a project may contain](ferrowarden-compose.md#what-a-project-may-contain) before you write the compose file: images pinned by digest, no `build`, no host networking, no Docker socket, bind mounts only below the registration's roots, and a service that holds a secret may have no bind mount a run user can read. The helper checks all of it at every call. `.env` must be a file that `write-file` wrote, with the content it wrote, through a target with the same `host` as the target the Compose call comes through, or a call is refused `input_not_written_here`. A project's name may not contain `ferrowarden`, `vaultwarden`, `openbao`, `bao` or `vault`.
 
 ### 3.9 Look at the host once
 
@@ -685,7 +685,7 @@ Pin the new key before the host changes: `PATCH` the target's `host_keys` with t
 
 ### Rotate the install key
 
-Delete the default key file (`install_key.pk8`, in the directory of `keys_file`), or for a configured `ssh.install_key_file` replace it with a new key you made (Ferrowarden makes none there), restart Ferrowarden, and put the new public key on **every host** (`/etc/ferrowarden-exec/install.pub`, [3.7](#37-the-installers-key-and-configuration-for-write-file)). `ferrowarden-compose` shares that key, so a Compose change needs it too. Until a host has the new key it refuses the new tickets (a signature failure, which `write-file` reports as `ssh_write_refused` with `unknown`) and nothing else changes: reads and plain runs carry on.
+Delete the default key file (`install_key.pk8`, in the directory of `keys_file`), or for a configured `ssh.install_key_file` replace it with a new key you made (Ferrowarden makes none there), restart Ferrowarden, and put the new public key on **every host** (`/etc/ferrowarden-exec/install.pub`, [3.7](#37-the-installers-key-and-configuration-for-write-file)). `ferrowarden-compose` shares that key, so a Compose change needs it too. Until a host has the new key it refuses the new tickets (`ssh_write_refused` with `bad_signature`) and nothing else changes: reads and plain runs carry on.
 
 ### Upgrade the host programs
 
@@ -750,7 +750,7 @@ The answers, by who said no. `reason` is in the body of an `ssh_refused`; the fu
 | `403` "Credential ... may not be sent to ..." (no `code`; the event's reason is `credential_host_not_allowed`) | An item in the template is not bound to `ssh://<target name>` | Add that URI to the item |
 | `409` `ssh_write_needs_write_key` | The target's key is a read key | Use a write target |
 | `409` `ssh_write_limit` | 512 paths a host, 65,536 in all, 64 credential names for one path | Reuse a path |
-| `409` `ssh_write_refused` | The installer refused; the message carries its reason: `host_not_prepared` (`install.pub`, `install.conf` or its state directory missing or not root's), `path_not_allowed`, `group_refused`, `path_in_container_mount`, `ticket_expired`, `mounts_unknown`, ... A reason this build does not list, a ticket's `bad_signature` among them, is passed on as `unknown` | The reason says it: [the installer](ferrowarden-exec.md#the-installer-ferrowarden-install). `unknown` or `ticket_expired` for every write: the host has an old `install.pub`, or its clock is off |
+| `409` `ssh_write_refused` | The installer refused; the message carries its reason: `host_not_prepared` (`install.pub`, `install.conf` or its state directory missing or not root's), `path_not_allowed`, `group_refused`, `path_in_container_mount`, `ticket_expired`, `mounts_unknown`, ... a ticket's own `bad_ticket`, `bad_signature` and `ticket_not_yet_valid`, and `internal`. A reason this build does not list is passed on as `unknown` | The reason says it: [the installer](ferrowarden-exec.md#the-installer-ferrowarden-install). `bad_signature` for every write: the host has an old `install.pub`. `ticket_expired` or `ticket_not_yet_valid`: a clock is off |
 | `502` `ssh_write_unknown` | The file may or may not be in place: the connection was lost, a timeout, `write_unsynced`, the installer missing, `sudo` refusing it | Check the file on the host. The path stays protected either way |
 | `503` `ssh_compose_unavailable` | A Compose change, and Ferrowarden cannot make the ticket: no install key, or the host's targets have over 1,024 protected paths together | Fix the key; fewer patterns |
 | `502` `ssh_compose_unknown` | No valid answer from the helper: it timed out, the connection was lost, the helper is missing: the project may have changed | Ask for `status` |

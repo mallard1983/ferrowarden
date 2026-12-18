@@ -185,7 +185,7 @@ A profile can name an SSH key (`git_key`) for a target whose commands fetch from
 - **How both are started.** With a cleared environment (`PATH`, the fixed one, and `HOME`, the private directory's `home`; `ssh-add` also has `SSH_AUTH_SOCK`), no descriptor but 0 to 2, `no_new_privs`, and a session of their own (so there is no terminal to ask a passphrase on: an encrypted key is unusable). They are **not confined by Landlock**: they are not the run's program, and the agent writes only its socket. A read run's [reads check](#the-reads-check) covers both programs and the directories above them when the request has a git key, so a copy the run user could change is refused. The agent is non-dumpable on its own (OpenSSH's `ssh-agent` disables `ptrace` and core dumps for itself), so another process of the run user cannot read the key out of its memory; the key can still be used by any process of the run user that reaches the socket while the main command runs, which is the point of an agent: the main command's own processes are the ones that hold it.
 - **Its end.** As soon as the main command has ended, before the final sweep, the agent's process group gets `SIGTERM`, a short wait, then `SIGKILL`, and is reaped, so the sweep does not find it as a leftover. This is done on every path out of the run after the agent started, and a drop of the handle kills it too. An agent that cannot be reaped makes the run not end cleanly.
 - **A failure** (the agent will not start, no socket in 5 seconds, `ssh-add` fails or times out, the key is not one OpenSSH can read) ends whatever was started and is `git_key_unusable`, with nothing run, when no `prepare` command ran (its message says so when it was the run's time that ran out). After a `prepare` command the run ends with exit code 127, as a command that cannot be started after something ran does, and is marked timed out when the run's time ran out.
-- **Host keys.** The wrapper does not set `StrictHostKeyChecking` or a known-hosts file: OpenSSH's usual files apply. OpenSSH finds `~/.ssh/known_hosts` from the account's home in the password database, not from `HOME`, so the run user's own file is used if it has one; a read run is confined to its private directory and cannot read it, so for read runs, and to keep one place for it, the operator installs the git server's host key in `/etc/ssh/ssh_known_hosts` (`ssh-keyscan` on a machine you trust, then check the fingerprint), or the command fails to verify the host.
+- **Host keys.** The wrapper does not set `StrictHostKeyChecking` or a known-hosts file: OpenSSH's usual files apply. OpenSSH finds `~/.ssh/known_hosts` from the account's home in the password database, not from `HOME`, so the run user's own file is used if it has one, and a read run can read it too (its Landlock ruleset does not restrict reading). To keep one place for it that the run user cannot change, the operator installs the git server's host key in `/etc/ssh/ssh_known_hosts` (`ssh-keyscan` on a machine you trust, then check the fingerprint), or the command fails to verify the host.
 
 ## Install requests
 
@@ -209,10 +209,10 @@ fwwrite ALL=(root) NOPASSWD: /usr/local/sbin/ferrowarden-install ""
 
 Then, each owned by root and writable by nobody else (mode bits and ACL; the installer walks to each from `/` without following a link and refuses `host_not_prepared` otherwise):
 - `/etc/ferrowarden-exec/install.pub`: the public half of the key Ferrowarden signs tickets with, as the 2592 raw bytes of an ML-DSA-87 public key. Ferrowarden holds the private half; a host cannot make a ticket for itself or for another host.
-- `/etc/ferrowarden-exec/install.conf`: the targets this host serves and where a file may go:
+- `/etc/ferrowarden-exec/install.conf`: the host name this host's write targets use (each target's `host`, written exactly as in Ferrowarden, not the target's name) and where a file may go:
 
   ```text
-  target app-write
+  target app1.lab
   allow /srv/app
   allow /srv/mail group mailsvc
   ```
