@@ -2816,3 +2816,15 @@ fn only_a_patch_that_empties_rules_and_write_paths_counts_as_taking_access_away(
     assert!(!and_host.only_empties_access());
     assert!(!TargetPatch::default().only_empties_access());
 }
+
+#[test]
+fn the_longest_host_is_the_one_every_ticket_can_carry() {
+    let key = ed25519();
+    let longest = format!("{0}.{0}.{0}.{1}", "x".repeat(63), "x".repeat(61));
+    assert_eq!(longest.len(), crate::ssh::ticket::MAX_HOST);
+    let t = make(&spec("t", &longest, "agent", &key), Profile::Compatible).unwrap();
+    assert_eq!(t.host, longest);
+    let over = format!("{0}.{0}.{0}.{1}", "x".repeat(63), "x".repeat(62));
+    assert_eq!(over.len(), crate::ssh::ticket::MAX_HOST + 1);
+    assert!(refused(&spec("t", &over, "agent", &key), Profile::Compatible).contains("host"));
+}

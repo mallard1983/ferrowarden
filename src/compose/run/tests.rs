@@ -244,3 +244,53 @@ fn a_file_counts_as_written_only_for_the_tickets_host() {
     // A target's name is not a host.
     assert!(!wrote_on(&records, "app-host", "/srv/app/.env", None));
 }
+
+#[test]
+fn a_generation_is_judged_by_the_records_of_its_own_host() {
+    use std::collections::BTreeSet;
+    let record = |host: &str| Record {
+        project: "app".into(),
+        registration: String::new(),
+        host: host.into(),
+        protected: BTreeSet::from(["/srv/app/.env".to_owned()]),
+        verdict: Default::default(),
+    };
+    let written = [written::Written {
+        path: "/srv/app/.env".into(),
+        target: "a.lab".into(),
+        sha384: [1; 48],
+    }];
+    let inputs = || ["/srv/app/.env", "/srv/app/plain"].into_iter();
+    let protected = |p: &str| p == "/srv/app/.env";
+    // Started through a.lab, which has the record; the call that rechecks
+    // names another host, which is not looked at.
+    assert!(inputs_still_ours(
+        &written,
+        &record("a.lab"),
+        inputs(),
+        &protected
+    ));
+    // The generation's own host has no record of the file.
+    assert!(!inputs_still_ours(
+        &written,
+        &record("b.lab"),
+        inputs(),
+        &protected
+    ));
+    // Protected now but not when the generation was made.
+    let mut not_then = record("a.lab");
+    not_then.protected.clear();
+    assert!(!inputs_still_ours(
+        &written,
+        &not_then,
+        inputs(),
+        &protected
+    ));
+    // Not protected now: nothing to say.
+    assert!(inputs_still_ours(
+        &written,
+        &record("b.lab"),
+        inputs(),
+        &|_| false
+    ));
+}

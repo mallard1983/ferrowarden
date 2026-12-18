@@ -313,7 +313,7 @@ async fn admit(
                 .to_string(),
         ));
     }
-    if target.host.len() > ticket::MAX_TARGET {
+    if target.host.len() > ticket::MAX_HOST {
         return Err(FerroError::SshWriteUnavailable(format!(
             "the host name of SSH target {} is too long for an install ticket",
             target.name

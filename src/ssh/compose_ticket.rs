@@ -44,7 +44,7 @@
 //! | 0x08 | not_before  | `u64`, unix seconds |
 //! | 0x09 | expires     | `u64`, unix seconds, after `not_before` by at most [`MAX_LIFETIME`] seconds |
 //! | 0x0a | approval_id | UTF-8, 1 to [`MAX_APPROVAL_ID`] bytes: the host's log can name the approval; nothing reads it. Present for every action but `recheck`, which nobody approves, and absent for `recheck` |
-//! | 0x0b | host        | the target's host, exactly as the install ticket carries it (`ssh_write_file` puts the same value in an install ticket's `target`): UTF-8, 1 to [`MAX_TARGET`] bytes, no control characters. A file the installer wrote on this host is recorded under it |
+//! | 0x0b | host        | the target's host, exactly as the install ticket carries it (`ssh_write_file` puts the same value in an install ticket's `target`): UTF-8, 1 to [`MAX_HOST`] bytes (the same limit as target validation and the install ticket), no control characters. A file the installer wrote on this host is recorded under it |
 //!
 //! The signature is ML-DSA-87 over [`SIGN_CONTEXT`] followed by everything
 //! before `sig_len` (the magic, the version, `body_len` and the body), and is
@@ -83,6 +83,8 @@ pub const MAX_LIFETIME: u64 = 900;
 pub const CLOCK_SKEW: u64 = 120;
 /// The longest target name, in bytes.
 pub const MAX_TARGET: usize = 128;
+/// The longest host, in bytes: the one limit of every host check.
+pub use super::ticket::MAX_HOST;
 /// The longest project name, in bytes.
 pub const MAX_PROJECT: usize = 63;
 /// The longest approval id, in bytes.
@@ -422,7 +424,7 @@ fn parse_body(body: &[u8]) -> Result<ComposeTicket, TicketError> {
     let not_before = not_before.ok_or_else(bad)?;
     let expires = expires.ok_or_else(bad)?;
     if !plain_name(target, MAX_TARGET)
-        || !plain_name(host, MAX_TARGET)
+        || !plain_name(host, MAX_HOST)
         || list_size == 0
         || list_size > MAX_LIST
         || expires <= not_before
@@ -631,13 +633,13 @@ mod tests {
     fn host_bounds() {
         let k = key();
         let t = ticket();
-        for ok in ["a".to_string(), "h".repeat(MAX_TARGET)] {
+        for ok in ["a".to_string(), "h".repeat(MAX_HOST)] {
             let b = with_field(&t, TAG_HOST, ok.clone().into_bytes(), &k);
             assert_eq!(verify(&b, &k).unwrap().host, ok);
         }
         for bad in [
             Vec::new(),
-            vec![b'h'; MAX_TARGET + 1],
+            vec![b'h'; MAX_HOST + 1],
             vec![0xff, 0xfe],
             b"a\0b".to_vec(),
             b"a\nb".to_vec(),

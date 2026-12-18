@@ -256,6 +256,22 @@ fn wrote_on(
         .any(|w| w.path == path && w.target == host && sha384.is_none_or(|h| w.sha384 == *h))
 }
 
+/// Whether every input of a generation that is protected now was protected
+/// when it was made and is one the installer wrote for the host the
+/// generation was checked against (the record's, not the calling ticket's).
+fn inputs_still_ours<'p>(
+    written: &[written::Written],
+    record: &Record,
+    inputs: impl Iterator<Item = &'p str>,
+    protected_now: &dyn Fn(&str) -> bool,
+) -> bool {
+    let mut inputs = inputs;
+    inputs.all(|path| {
+        !protected_now(path)
+            || (record.protected.contains(path) && wrote_on(written, &record.host, path, None))
+    })
+}
+
 struct Helper<'a> {
     cfg: &'a Config,
     fs: fsx::Fs,
@@ -681,13 +697,16 @@ impl<'a> Helper<'a> {
         // have been so when it was made. The values in one that was not are
         // unknown to Ferrowarden, whatever it wrote there since, and the
         // services that have them were not checked as ones that hold a
-        // secret. And it must still be one that `write-file` wrote on this
-        // host (the ticket's), as for an `up`.
-        for (_, path) in then.inputs() {
-            let by_us = host.wrote(path, None);
-            if fs.protected(path) && !(by_us && record.protected.contains(path)) {
-                return Ok(false);
-            }
+        // secret. And it must still be one that `write-file` wrote on the
+        // host the generation's `up` named, not the host this call's ticket
+        // names: one machine may be listed under two host names.
+        if !inputs_still_ours(
+            &host.written,
+            &record,
+            then.inputs().map(|(_, path)| path),
+            &|path| fs.protected(path),
+        ) {
+            return Ok(false);
         }
         match policy::recheck(&record.verdict, &fs) {
             Ok(()) => Ok(true),
@@ -1090,6 +1109,7 @@ impl<'a> Helper<'a> {
             &Record {
                 project: reg.project.clone(),
                 registration: text.to_owned(),
+                host: host.name.clone(),
                 protected: found
                     .before
                     .keys()

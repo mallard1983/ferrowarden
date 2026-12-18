@@ -39,7 +39,7 @@ use sha2::{Digest, Sha384};
 
 use super::fsx::{self, effective_uid, hex};
 use super::spent;
-use crate::ticket::{valid_path, MAX_TARGET};
+use crate::ticket::{valid_path, MAX_HOST};
 
 /// The most records a reader looks at. A directory with more is refused, not
 /// read in part.
@@ -91,7 +91,7 @@ fn is_temp_name(name: &OsStr) -> bool {
 }
 
 fn target_ok(target: &str) -> bool {
-    !target.is_empty() && target.len() <= MAX_TARGET && target.chars().all(|c| !c.is_control())
+    !target.is_empty() && target.len() <= MAX_HOST && target.chars().all(|c| !c.is_control())
 }
 
 /// The 48 bytes of 96 lower-case hex characters, or `None`.
@@ -266,7 +266,13 @@ mod tests {
         assert!(record(&t.fd, "/a/../b", "t", &h).is_err());
         assert!(record(&t.fd, "/a", "", &h).is_err());
         assert!(record(&t.fd, "/a", "t\n", &h).is_err());
-        assert!(record(&t.fd, "/a", &"t".repeat(MAX_TARGET + 1), &h).is_err());
+        assert!(record(&t.fd, "/a", &"t".repeat(MAX_HOST + 1), &h).is_err());
+        // The longest host a target can have is recorded and found again.
+        let longest = "t".repeat(MAX_HOST);
+        record(&t.fd, "/b", &longest, &h).unwrap();
+        assert_eq!(lookup(&t.fd, "/b").unwrap().unwrap().target, longest);
+        assert_eq!(all(&t.fd).unwrap().len(), 1);
+        std::fs::remove_file(t.d.path().join("written").join(name_of("/b"))).unwrap();
         assert_eq!(all(&t.fd).unwrap().len(), 0);
         assert!(lookup(&t.fd, "relative").is_err());
     }

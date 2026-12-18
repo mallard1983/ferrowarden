@@ -22,7 +22,7 @@
 //!
 //! | tag  | name        | value |
 //! |------|-------------|-------|
-//! | 0x01 | target      | the target's name, UTF-8, 1 to [`MAX_TARGET`] bytes, no control characters |
+//! | 0x01 | target      | the target's host (what `ferrowarden-install` matches against its `target` lines), UTF-8, 1 to [`MAX_HOST`] bytes, no control characters |
 //! | 0x02 | path        | the file to write: absolute, at most [`MAX_PATH`] bytes, no NUL, no empty, `.` or `..` component, not `/`, no trailing `/` |
 //! | 0x03 | group       | 0 or 1 times: a group name, UTF-8, 1 to [`MAX_GROUP`] bytes, no `:` or control character. Absent: the file is `root:root` 0600. Present: `root:<group>` 0640 |
 //! | 0x04 | sha384      | 48 bytes: the SHA-384 of the content |
@@ -70,6 +70,12 @@ pub const CLOCK_SKEW: u64 = 120;
 pub const MAX_PATH: usize = 4096;
 /// The longest target name, in bytes.
 pub const MAX_TARGET: usize = 128;
+/// The longest host, in bytes: a DNS name's maximum, and what SSH target
+/// validation accepts. Every check of a host (the install ticket's `target`,
+/// the compose ticket's `host`, the installer's `target` lines and its
+/// record of what it wrote) uses this one limit, so a host that can be a
+/// target can be named in every ticket.
+pub const MAX_HOST: usize = 253;
 /// The longest group name, in bytes.
 pub const MAX_GROUP: usize = 32;
 /// The longest approval id, in bytes.
@@ -346,7 +352,7 @@ fn parse_body(body: &[u8]) -> Result<Ticket, TicketError> {
     let size = size.ok_or_else(bad)?;
     let not_before = not_before.ok_or_else(bad)?;
     let expires = expires.ok_or_else(bad)?;
-    if !plain_name(target, MAX_TARGET, true)
+    if !plain_name(target, MAX_HOST, true)
         || !valid_path(path)
         || !plain_name(approval_id, MAX_APPROVAL_ID, true)
         || group.is_some_and(|g| !plain_name(g, MAX_GROUP, false))
@@ -458,13 +464,13 @@ mod tests {
     fn target_bounds() {
         let k = key();
         let t = ticket();
-        for ok in ["a".to_string(), "t".repeat(MAX_TARGET)] {
-            let b = with_field(&t, TAG_TARGET, ok.into_bytes(), &k);
-            assert!(verify(&b, &k).is_ok());
+        for ok in ["a".to_string(), "t".repeat(MAX_HOST)] {
+            let b = with_field(&t, TAG_TARGET, ok.clone().into_bytes(), &k);
+            assert_eq!(verify(&b, &k).unwrap().target, ok);
         }
         for bad in [
             Vec::new(),
-            vec![b't'; MAX_TARGET + 1],
+            vec![b't'; MAX_HOST + 1],
             vec![0xff, 0xfe],
             b"a\0b".to_vec(),
         ] {

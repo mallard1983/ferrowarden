@@ -261,3 +261,50 @@ fn a_ticket_carries_the_targets_host_as_write_file_does() {
     assert_eq!(ticket.host, t.host);
     assert_eq!(ticket.host, "t.lab");
 }
+
+/// The longest host target validation accepts: 3 labels of 63 and one of 61.
+fn longest_host() -> String {
+    let h = format!("{0}.{0}.{0}.{1}", "x".repeat(63), "x".repeat(61));
+    assert_eq!(h.len(), crate::ssh::ticket::MAX_HOST);
+    h
+}
+
+#[test]
+fn a_target_with_the_longest_host_can_make_a_compose_ticket_and_an_install_ticket() {
+    use crate::ssh::ticket::Ticket;
+    use aws_lc_rs::signature::{KeyPair, ML_DSA_87_SIGNING};
+    let k = PqdsaKeyPair::generate(&ML_DSA_87_SIGNING).unwrap();
+    let public = k.public_key().as_ref().to_vec();
+    let now = u64::try_from(Utc::now().timestamp()).unwrap();
+    let host = longest_host();
+    let s = spec("app-host", &host, &["/srv/a"]);
+    let t = Target::from_spec(&s, Profile::Compatible, Source::Api, None).unwrap();
+    assert_eq!(t.host.len(), crate::ssh::ticket::MAX_HOST);
+
+    let list = HostList {
+        json: b"{}".to_vec(),
+        sha384: [3; 48],
+        rev: 1,
+    };
+    let call = signed_call(&t, Action::Recheck, None, None, list, &k);
+    let ticket = ComposeTicket::verify(&call.ticket, &public, now).unwrap();
+    assert_eq!(ticket.host, t.host);
+
+    // What write-file puts in an install ticket's `target`.
+    let install = Ticket {
+        target: t.host.clone(),
+        path: "/srv/a/.env".to_string(),
+        group: None,
+        sha384: [4; 48],
+        size: 1,
+        ticket_id: [5; 16],
+        not_before: now,
+        expires: now + 60,
+        approval_id: "a1".to_string(),
+    }
+    .encode_signed(&k);
+    assert_eq!(
+        Ticket::verify(&install, &public, now).unwrap().target,
+        t.host
+    );
+}
