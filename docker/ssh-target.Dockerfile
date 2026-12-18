@@ -15,35 +15,40 @@
 # Debian), built from this repository's own source: src/bin/ferrowarden-exec.rs
 # includes src/ssh/frame.rs and src/exec_wrapper/ by path, and
 # src/bin/ferrowarden-install.rs includes src/ssh/ticket.rs, src/install/ and
-# src/exec_wrapper/unix_http.rs and src/exec_wrapper/sockets.rs.
+# src/exec_wrapper/unix_http.rs and src/exec_wrapper/sockets.rs, and
+# src/bin/ferrowarden-compose.rs those, src/ssh/compose_ticket.rs and
+# src/compose/.
 FROM rust:1.100-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS builder
 
 WORKDIR /build
 
 # Cache the compilation of the dependencies apart from the wrapper's source:
-# the manifest declares four binaries, so each gets a stub for this layer.
+# the manifest declares five binaries, so each gets a stub for this layer.
 COPY Cargo.toml Cargo.lock ./
 RUN mkdir -p src/bin \
     && echo "fn main() {}" > src/main.rs \
     && echo "fn main() {}" > src/bin/ferrowarden-mcp.rs \
     && echo "fn main() {}" > src/bin/ferrowarden-exec.rs \
-    && echo "fn main() {}" > src/bin/ferrowarden-install.rs
+    && echo "fn main() {}" > src/bin/ferrowarden-install.rs \
+    && echo "fn main() {}" > src/bin/ferrowarden-compose.rs
 # The crate downloads are kept in a BuildKit cache (the registry only; the
 # compiled output stays in the image layer), so that a build that fails on the
 # network starts again from what it already has.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    cargo build --release --bin ferrowarden-exec --bin ferrowarden-install
+    cargo build --release --bin ferrowarden-exec --bin ferrowarden-install --bin ferrowarden-compose
 
-# The wrapper's and the installer's own source, and nothing else of the server.
+# The wrapper's and the two helpers' own source, and nothing else of the server.
 COPY src/bin/ferrowarden-exec.rs ./src/bin/ferrowarden-exec.rs
 COPY src/bin/ferrowarden-install.rs ./src/bin/ferrowarden-install.rs
-COPY src/ssh/frame.rs src/ssh/ticket.rs ./src/ssh/
+COPY src/bin/ferrowarden-compose.rs ./src/bin/ferrowarden-compose.rs
+COPY src/ssh/frame.rs src/ssh/ticket.rs src/ssh/compose_ticket.rs ./src/ssh/
 COPY src/exec_wrapper ./src/exec_wrapper
 COPY src/install ./src/install
+COPY src/compose ./src/compose
 # The stubs above have a newer mtime than the copy: touch so Cargo rebuilds.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    touch src/bin/ferrowarden-exec.rs src/bin/ferrowarden-install.rs \
-    && cargo build --release --bin ferrowarden-exec --bin ferrowarden-install
+    touch src/bin/ferrowarden-exec.rs src/bin/ferrowarden-install.rs src/bin/ferrowarden-compose.rs \
+    && cargo build --release --bin ferrowarden-exec --bin ferrowarden-install --bin ferrowarden-compose
 
 # ── Runtime stage ────────────────────────────────────────────────────────────
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
@@ -109,6 +114,28 @@ RUN apt-get update \
     && chown root:root /etc/ferrowarden-exec/install.conf \
     && chmod 0644 /etc/ferrowarden-exec/install.conf \
     && install -d -o root -g root -m 0755 /srv/fw-write /srv/fw-write-group
+
+# `ferrowarden-compose` (#98), as docs/ferrowarden-compose.md sets it up, with one
+# registration. This host has no Docker, so no project can come up: what the
+# suite proves here is everything before that, from the rule to the helper's
+# answer (scripts/compose-helper-test.sh has the projects, with a daemon of its
+# own). The Compose plugin is a stand-in that only fails.
+COPY --from=builder --chown=root:root --chmod=0755 \
+    /build/target/release/ferrowarden-compose /usr/local/sbin/ferrowarden-compose
+RUN printf '%s\n' 'fwwrite ALL=(root) NOPASSWD: /usr/local/sbin/ferrowarden-compose' \
+        > /etc/sudoers.d/ferrowarden-compose \
+    && chmod 0440 /etc/sudoers.d/ferrowarden-compose \
+    && visudo -c \
+    && install -d -o root -g root -m 0700 /var/lib/ferrowarden-compose \
+    && install -d -o root -g root -m 0755 /etc/ferrowarden-exec/compose /srv/app \
+        /usr/local/libexec/docker/cli-plugins \
+    && printf '%s\n' '#!/bin/sh' 'exit 1' \
+        > /usr/local/libexec/docker/cli-plugins/docker-compose \
+    && chmod 0755 /usr/local/libexec/docker/cli-plugins/docker-compose \
+    && printf '%s\n' 'services: {}' > /srv/app/compose.yml \
+    && printf '%s\n' 'target e2e-compose' 'write-user fwwrite' 'directory /srv/app' \
+        'compose /srv/app/compose.yml' \
+        > /etc/ferrowarden-exec/compose/app.conf
 
 # Small programs for the commands the tests run (root's, mode 0755: a read
 # run's program may not be changeable by its user).

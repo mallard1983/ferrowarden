@@ -146,6 +146,7 @@ fn rule(index: usize, kind: Kind, profile: Option<&str>) -> RuleMatch {
         profile: profile.map(str::to_string),
         bind_file: None,
         makes_bind_file: None,
+        compose: None,
     }
 }
 

@@ -113,6 +113,7 @@ fn host() -> Host {
         // The real ones are not for a test: each install test writes its own.
         sudo: tmp.path().join("no-sudo"),
         installer: tmp.path().join("no-installer"),
+        compose_helper: tmp.path().join("no-compose-helper"),
         install_wait: Duration::from_secs(20),
     };
     Host {
@@ -139,6 +140,7 @@ impl Host {
             makes_bind_file: None,
             git_key: None,
             install: None,
+            compose: None,
         }
     }
 
@@ -3301,6 +3303,7 @@ mod ssh_session {
             makes_bind_file: None,
             git_key: None,
             install: None,
+            compose: None,
         }
     }
 
@@ -5100,7 +5103,7 @@ mod install {
     /// the end of the input reaches the child), relays SIGTERM to it, and exits
     /// only when the installer has (its status). It does not relay SIGKILL,
     /// which nothing can: killing it leaves the installer running.
-    const FAKE_SUDO: &str = "#!/bin/sh
+    pub(super) const FAKE_SUDO: &str = "#!/bin/sh
 [ \"$1\" = -n ] || exit 3
 shift
 exec 3<&0
@@ -5117,7 +5120,7 @@ done
 exit $st
 ";
 
-    fn script(dir: &Path, name: &str, body: &str) -> std::path::PathBuf {
+    pub(super) fn script(dir: &Path, name: &str, body: &str) -> std::path::PathBuf {
         let path = dir.join(name);
         fs::write(&path, body).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
@@ -5141,12 +5144,12 @@ exit $st
     }
 
     /// Whether the process `pid` exists (a zombie counts).
-    fn process_exists(pid: i32) -> bool {
+    pub(super) fn process_exists(pid: i32) -> bool {
         // SAFETY: signal 0 only checks that the process exists.
         unsafe { libc::kill(pid, 0) == 0 }
     }
 
-    fn pid_in(path: &Path) -> i32 {
+    pub(super) fn pid_in(path: &Path) -> i32 {
         fs::read_to_string(path).unwrap().trim().parse().unwrap()
     }
 
@@ -5161,7 +5164,7 @@ exit $st
         req
     }
 
-    fn refused_message(reply: &Reply) -> String {
+    pub(super) fn refused_message(reply: &Reply) -> String {
         match &reply.last {
             ResponseFrame::Refused { message, .. } => message.clone(),
             other => panic!("not a refusal: {other:?}"),
@@ -5482,6 +5485,603 @@ echo ok"#,
         fs::write(h._tmp.path().join("release"), "").unwrap();
         assert_eq!(reply.refusal(), ReasonCode::TargetBusy);
         ended_ok(&t.join().unwrap());
+    }
+}
+
+mod compose {
+    use super::install::{pid_in, process_exists, refused_message, script, FAKE_SUDO};
+    use super::*;
+    use crate::frame::{Compose, COMPOSE_RECHECK, COMPOSE_STATUS};
+
+    /// The longest the helper lives, as `src/compose/run.rs` has it.
+    const HELPER_MAX_SECS: u64 = 1800;
+
+    /// A host whose `sudo` is the stand-in and whose compose helper is
+    /// `body`. The body finds the host's directory in `"$d"`, as an
+    /// installer's does.
+    fn host_with_helper(body: &str) -> Host {
+        let mut h = host();
+        let dir = h._tmp.path().to_path_buf();
+        h.cfg.sudo = script(&dir, "sudo", FAKE_SUDO);
+        h.cfg.compose_helper = script(
+            &dir,
+            "compose-helper",
+            &format!("#!/bin/sh\nd=${{0%/*}}\n{body}\n"),
+        );
+        h
+    }
+
+    fn call(h: &Host, action: &str, project: Option<&str>, ticket: &[u8], list: &[u8]) -> Request {
+        let mut req = h.request(&[]);
+        req.argv = Vec::new();
+        req.env = Vec::new();
+        req.compose = Some(Compose {
+            action: action.to_owned(),
+            project: project.map(str::to_owned),
+            ticket: ticket.to_vec(),
+            list: list.to_vec(),
+        });
+        req
+    }
+
+    fn up(h: &Host) -> Request {
+        call(h, "up", Some("app"), b"the-ticket", br#"{"protected":[]}"#)
+    }
+
+    fn status(h: &Host) -> Request {
+        let mut req = call(h, COMPOSE_STATUS, Some("app"), b"", b"");
+        req.kind = TargetKind::Read;
+        req
+    }
+
+    fn unavailable(reply: &Reply, what: &str) {
+        assert!(!reply.ok, "{what}");
+        assert_eq!(reply.refusal(), ReasonCode::ComposeUnavailable, "{what}");
+        assert_eq!(
+            refused_message(reply),
+            super::super::MSG_COMPOSE_UNAVAILABLE,
+            "{what}"
+        );
+        assert!(reply.stdout.is_empty() && reply.stderr.is_empty(), "{what}");
+    }
+
+    const OK_WITH_SERVICES: &str =
+        "ok\nservice db running healthy -\nservice web exited none 1\nremoved app old\n";
+    const SAY_OK_WITH_SERVICES: &str = "printf 'ok\\nservice db running healthy -\\nservice web exited none 1\\nremoved app old\\n'";
+
+    #[test]
+    fn an_ok_answer_is_relayed_whole_with_exit_0() {
+        let h = host_with_helper(&format!("cat >/dev/null; {SAY_OK_WITH_SERVICES}"));
+        let reply = run(&h, &up(&h));
+        ended_ok(&reply);
+        assert_eq!(reply.stdout_text(), OK_WITH_SERVICES);
+        assert!(reply.stderr.is_empty());
+    }
+
+    #[test]
+    fn a_refusal_is_relayed_with_its_removed_lines_and_exit_1() {
+        let h = host_with_helper(
+            "cat >/dev/null; printf 'refused input_not_written_here\\nremoved app web\\nremoved app db\\n'; exit 1",
+        );
+        let reply = run(&h, &up(&h));
+        assert!(reply.ok, "the call was answered");
+        let (exit, timed_out, clean) = reply.end();
+        assert_eq!(exit, ExitStatus::Code(1));
+        assert!(!timed_out && clean);
+        assert_eq!(
+            reply.stdout_text(),
+            "refused input_not_written_here\nremoved app web\nremoved app db\n"
+        );
+    }
+
+    #[test]
+    fn up_gets_the_project_and_the_action_and_the_ticket_and_list_as_framed() {
+        let h = host_with_helper(r#"printf '%s\n' "$@" > "$d/argv"; cat > "$d/stdin"; echo ok"#);
+        let ticket = vec![7u8; 5000];
+        let list = vec![b'l'; 300_000];
+        let reply = run(&h, &call(&h, "up", Some("my-app"), &ticket, &list));
+        ended_ok(&reply);
+        assert_eq!(
+            fs::read_to_string(h._tmp.path().join("argv")).unwrap(),
+            "my-app\nup\n"
+        );
+        let mut want = (ticket.len() as u32).to_be_bytes().to_vec();
+        want.extend_from_slice(&ticket);
+        want.extend_from_slice(&(list.len() as u32).to_be_bytes());
+        want.extend_from_slice(&list);
+        assert_eq!(fs::read(h._tmp.path().join("stdin")).unwrap(), want);
+    }
+
+    #[test]
+    fn every_action_with_a_project_is_passed_as_the_second_argument() {
+        for action in ["up", "down", "pull", "start", "stop", "restart"] {
+            let h = host_with_helper(r#"printf '%s\n' "$@" > "$d/argv"; cat >/dev/null; echo ok"#);
+            let reply = run(
+                &h,
+                &call(&h, action, Some("app"), b"t", br#"{"protected":[]}"#),
+            );
+            ended_ok(&reply);
+            assert_eq!(
+                fs::read_to_string(h._tmp.path().join("argv")).unwrap(),
+                format!("app\n{action}\n")
+            );
+        }
+    }
+
+    #[test]
+    fn a_recheck_is_the_flag_alone_with_the_ticket_and_list() {
+        let h = host_with_helper(r#"printf '%s\n' "$@" > "$d/argv"; cat > "$d/stdin"; echo ok"#);
+        let reply = run(
+            &h,
+            &call(&h, COMPOSE_RECHECK, None, b"tk", br#"{"protected":["/a"]}"#),
+        );
+        ended_ok(&reply);
+        assert_eq!(
+            fs::read_to_string(h._tmp.path().join("argv")).unwrap(),
+            "--recheck\n"
+        );
+        let mut want = 2u32.to_be_bytes().to_vec();
+        want.extend_from_slice(b"tk");
+        let list = br#"{"protected":["/a"]}"#;
+        want.extend_from_slice(&(list.len() as u32).to_be_bytes());
+        want.extend_from_slice(list);
+        assert_eq!(fs::read(h._tmp.path().join("stdin")).unwrap(), want);
+    }
+
+    #[test]
+    fn a_status_sends_nothing_and_works_for_a_read_target() {
+        let h = host_with_helper(
+            r#"printf '%s\n' "$@" > "$d/argv"; cat > "$d/stdin"; printf 'ok\nservice web running none -\n'"#,
+        );
+        let reply = run(&h, &status(&h));
+        ended_ok(&reply);
+        assert_eq!(reply.stdout_text(), "ok\nservice web running none -\n");
+        assert_eq!(
+            fs::read_to_string(h._tmp.path().join("argv")).unwrap(),
+            "app\nstatus\n"
+        );
+        assert!(fs::read(h._tmp.path().join("stdin")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_helper_runs_in_slash_with_only_path_in_its_environment() {
+        let h = host_with_helper(
+            r#"cat >/dev/null; pwd > "$d/seen"; env | sort >> "$d/seen"; echo ok"#,
+        );
+        let reply = run(&h, &up(&h));
+        ended_ok(&reply);
+        let text = fs::read_to_string(h._tmp.path().join("seen")).unwrap();
+        let mut lines = text.lines();
+        assert_eq!(lines.next(), Some("/"));
+        let env: Vec<&str> = lines.collect();
+        assert!(
+            env.iter().all(|l| l.starts_with("PATH=")
+                || l.starts_with("PWD=")
+                || l.starts_with("SHLVL=")
+                || l.starts_with("_=")),
+            "{env:?}"
+        );
+        assert!(
+            env.contains(&"PATH=/usr/sbin:/usr/bin:/sbin:/bin"),
+            "{env:?}"
+        );
+    }
+
+    #[test]
+    fn answers_that_do_not_follow_the_grammar_are_unavailable_and_relay_nothing() {
+        let w128 = "a".repeat(128);
+        let w129 = "a".repeat(129);
+        let r64 = "a".repeat(64);
+        let r65 = "a".repeat(65);
+        let cases: Vec<String> = [
+            // Nothing, or the wrong exit code for the first line.
+            "exit 0".to_owned(),
+            "exit 1".to_owned(),
+            "echo ok; exit 1".to_owned(),
+            "echo ok; exit 2".to_owned(),
+            "echo 'refused bad_ticket'; exit 0".to_owned(),
+            "echo 'refused bad_ticket'; exit 2".to_owned(),
+            // The first line.
+            "printf 'ok'".to_owned(),
+            "echo 'ok please'".to_owned(),
+            "echo 'refused'; exit 1".to_owned(),
+            "echo 'refused '; exit 1".to_owned(),
+            "echo 'refused Bad'; exit 1".to_owned(),
+            "echo 'refused a b'; exit 1".to_owned(),
+            "echo 'refused bad1'; exit 1".to_owned(),
+            "echo 'refused /etc/shadow'; exit 1".to_owned(),
+            format!("echo 'refused {r65}'; exit 1"),
+            "echo 'sudo: a password is required'; exit 1".to_owned(),
+            "echo ' ok'".to_owned(),
+            "printf 'ok\\r\\n'".to_owned(),
+            "printf 'ok\\n\\n'".to_owned(),
+            "printf '\\nok\\n'".to_owned(),
+            "printf 'ok\\0\\n'".to_owned(),
+            "printf 'ok\\n\\377\\n'".to_owned(),
+            // Lines after it.
+            "printf 'ok\\nok\\n'".to_owned(),
+            "printf 'ok\\nrefused x\\n'".to_owned(),
+            "printf 'ok\\nsurprise\\n'".to_owned(),
+            "printf 'ok\\nservice web running healthy'".to_owned(),
+            "printf 'ok\\nservice web running healthy -'".to_owned(),
+            "printf 'ok\\nservice web running healthy\\n'".to_owned(),
+            "printf 'ok\\nservice web running healthy - extra\\n'".to_owned(),
+            "printf 'ok\\nservice  web running healthy -\\n'".to_owned(),
+            "printf 'ok\\nservice web running healthy x\\n'".to_owned(),
+            "printf 'ok\\nservice web running healthy +1\\n'".to_owned(),
+            "printf 'ok\\nservice web running healthy 1.5\\n'".to_owned(),
+            "printf 'ok\\nservice web running healthy --\\n'".to_owned(),
+            "printf 'ok\\nservice web running healthy 99999999999999999999\\n'".to_owned(),
+            "printf 'ok\\nservice web/x running healthy -\\n'".to_owned(),
+            "printf 'ok\\nservice web run?ning healthy -\\n'".to_owned(),
+            "printf 'ok\\nservice ?? running healthy -\\n'".to_owned(),
+            format!("printf 'ok\\nservice {w129} running healthy -\\n'"),
+            "printf 'ok\\nremoved app\\n'".to_owned(),
+            "printf 'ok\\nremoved app web db\\n'".to_owned(),
+            "printf 'ok\\nremoved a/b web\\n'".to_owned(),
+            format!("printf 'ok\\nremoved app {w129}\\n'"),
+            "printf 'ok\\nremoved  app web\\n'".to_owned(),
+            "printf 'ok\\nremoved app web \\n'".to_owned(),
+            "printf 'ok\\n\\nremoved app web\\n'".to_owned(),
+            "printf 'ok\\nremoved app web\\r\\n'".to_owned(),
+            // A service after a refusal.
+            "printf 'refused x\\nservice web running healthy -\\n'; exit 1".to_owned(),
+            // Killed by a signal, after a good answer.
+            "echo ok; kill -9 $$".to_owned(),
+        ]
+        .into_iter()
+        .collect();
+        for body in cases {
+            let h = host_with_helper(&format!("cat >/dev/null; {body}"));
+            let reply = run(&h, &up(&h));
+            unavailable(&reply, &body);
+        }
+        // The same grammar, at its limits, is fine.
+        for (body, text) in [
+            (
+                format!("printf 'ok\\nservice {w128} {w128} {w128} -\\nremoved {w128} {w128}\\n'"),
+                format!("ok\nservice {w128} {w128} {w128} -\nremoved {w128} {w128}\n"),
+            ),
+            (
+                format!("echo 'refused {r64}'; exit 1"),
+                format!("refused {r64}\n"),
+            ),
+            (
+                "printf 'ok\\nservice ? ? ? -1\\nservice a.b_c-D e f 0\\nservice a b c 137\\n'"
+                    .to_owned(),
+                "ok\nservice ? ? ? -1\nservice a.b_c-D e f 0\nservice a b c 137\n".to_owned(),
+            ),
+        ] {
+            let h = host_with_helper(&format!("cat >/dev/null; {body}"));
+            let reply = run(&h, &up(&h));
+            assert_eq!(reply.stdout_text(), text, "{body}");
+            assert!(reply.ok, "{body}");
+        }
+    }
+
+    #[test]
+    fn an_answer_of_the_largest_size_is_relayed_and_one_byte_more_is_not() {
+        let max = super::super::compose::MAX_ANSWER;
+        // `ok\n`, lines of 16 bytes, and one that makes up the rest.
+        let lines = (max - 3) / 16 - 1;
+        let rest = max - 3 - lines * 16;
+        assert_eq!(rest, 16 + (max - 3) % 16);
+        let tail = |extra: usize| {
+            format!(
+                "removed a {}",
+                "b".repeat(rest - 1 - "removed a ".len() + extra)
+            )
+        };
+        let body = |extra: usize| {
+            format!(
+                "cat >/dev/null; {{ echo ok; yes 'removed app web' | head -n {lines}; echo '{}'; }}",
+                tail(extra)
+            )
+        };
+        let h = host_with_helper(&body(0));
+        let reply = run(&h, &up(&h));
+        ended_ok(&reply);
+        assert_eq!(reply.stdout.len(), max);
+        let h = host_with_helper(&body(1));
+        unavailable(&run(&h, &up(&h)), "one byte over");
+    }
+
+    #[test]
+    fn a_helper_that_never_stops_talking_is_unavailable_and_ended() {
+        let h = host_with_helper("cat >/dev/null; { echo ok; yes 'removed app web'; }");
+        let reply = run(&h, &up(&h));
+        unavailable(&reply, "endless");
+    }
+
+    #[test]
+    fn a_helper_that_is_not_there_is_unavailable() {
+        // No sudo at all.
+        let h = host();
+        unavailable(&run(&h, &up(&h)), "no sudo");
+        // Sudo, and no helper: the stand-in cannot run it.
+        let mut h = host();
+        let dir = h._tmp.path().to_path_buf();
+        h.cfg.sudo = script(&dir, "sudo", FAKE_SUDO);
+        unavailable(&run(&h, &up(&h)), "no helper");
+    }
+
+    #[test]
+    fn sudo_that_refuses_the_user_is_unavailable() {
+        let mut h = host_with_helper("echo ok");
+        let dir = h._tmp.path().to_path_buf();
+        h.cfg.sudo = script(
+            &dir,
+            "sudo-no",
+            "#!/bin/sh\necho 'ok' \necho 'sudo: a password is required' >&2\nexit 1\n",
+        );
+        unavailable(&run(&h, &up(&h)), "sudo refuses");
+    }
+
+    #[test]
+    fn a_helper_that_does_not_answer_in_time_is_gone_when_the_wrapper_returns() {
+        // It said something valid first: none of it is relayed.
+        let h = host_with_helper(r#"echo $$ > "$d/started"; echo ok; exec sleep 60"#);
+        let mut req = up(&h);
+        req.timeout_ms = 500;
+        let begun = Instant::now();
+        let reply = run(&h, &req);
+        assert!(begun.elapsed() < Duration::from_secs(10));
+        unavailable(&reply, "timeout");
+        assert!(!process_exists(pid_in(&h._tmp.path().join("started"))));
+    }
+
+    #[test]
+    fn the_wrapper_waits_for_a_helper_that_is_slow_to_end() {
+        let h = host_with_helper(
+            r#"trap 'sleep 1; touch "$d/wound-up"; exit 0' TERM
+echo $$ > "$d/started"
+while :; do sleep 0.1; done"#,
+        );
+        let mut req = up(&h);
+        req.timeout_ms = 500;
+        let reply = run(&h, &req);
+        unavailable(&reply, "slow end");
+        assert!(h._tmp.path().join("wound-up").exists());
+        assert!(!process_exists(pid_in(&h._tmp.path().join("started"))));
+    }
+
+    #[test]
+    fn a_helper_that_never_reads_cannot_hold_the_wrapper_past_the_timeout() {
+        let h = host_with_helper("exec sleep 60");
+        let mut req = call(
+            &h,
+            "up",
+            Some("app"),
+            b"t",
+            &vec![b'x'; crate::frame::MAX_COMPOSE_LIST],
+        );
+        req.timeout_ms = 500;
+        let begun = Instant::now();
+        let reply = run(&h, &req);
+        assert!(begun.elapsed() < Duration::from_secs(10));
+        unavailable(&reply, "never reads");
+    }
+
+    #[test]
+    fn a_largest_list_is_fed_without_a_deadlock() {
+        let h = host_with_helper("sleep 0.2; cat >/dev/null; echo ok");
+        let req = call(
+            &h,
+            "up",
+            Some("app"),
+            &vec![b't'; crate::frame::MAX_COMPOSE_TICKET],
+            &vec![b'x'; crate::frame::MAX_COMPOSE_LIST],
+        );
+        ended_ok(&run(&h, &req));
+    }
+
+    #[test]
+    fn the_caller_going_away_does_not_end_the_helper_and_the_lock_is_kept_to_its_end() {
+        let h = host_with_helper(
+            r#"cat >/dev/null; echo $$ > "$d/started"
+i=0
+while [ ! -e "$d/release" ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done
+touch "$d/finished"; echo ok"#,
+        );
+        let dir = h._tmp.path().to_path_buf();
+        let (r, w) = sys::pipe().unwrap();
+        let cfg = h.cfg.clone();
+        let bytes = up(&h).encode().unwrap().to_vec();
+        let server = std::thread::spawn(move || {
+            let mut input = &bytes[..];
+            let ok = serve(&cfg, &mut input, w.as_raw_fd(), launch_ok());
+            (ok, Instant::now())
+        });
+        for _ in 0..200 {
+            if dir.join("started").exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(dir.join("started").exists());
+        // Ferrowarden goes away.
+        drop(r);
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(
+            !server.is_finished(),
+            "the wrapper must wait for the helper"
+        );
+        assert!(process_exists(pid_in(&dir.join("started"))));
+        // Another run of the user finds the lock held.
+        let mut second = h.sh("true");
+        second.timeout_ms = 100;
+        assert_eq!(run(&h, &second).refusal(), ReasonCode::TargetBusy);
+        let released = Instant::now();
+        fs::write(dir.join("release"), "").unwrap();
+        let (ok, ended) = server.join().unwrap();
+        assert!(dir.join("finished").exists());
+        assert!(!ok, "there was nobody to tell");
+        assert!(ended.duration_since(released) < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_reader_that_does_not_read_cannot_hold_the_wrapper_after_the_answer() {
+        // An answer of well over what a pipe holds, and nobody reading it.
+        let h =
+            host_with_helper("cat >/dev/null; { echo ok; yes 'removed app web' | head -n 12000; }");
+        let (r, w) = sys::pipe().unwrap();
+        let cfg = h.cfg.clone();
+        let bytes = up(&h).encode().unwrap().to_vec();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut input = &bytes[..];
+            let _ = tx.send(serve(&cfg, &mut input, w.as_raw_fd(), launch_ok()));
+        });
+        // Bounded: a wrapper that waited for the reader would never end, and
+        // the pipe is not read here.
+        let ok = rx.recv_timeout(Duration::from_secs(10));
+        drop(r);
+        assert_eq!(ok, Ok(false), "the wrapper was held by its reader");
+    }
+
+    #[test]
+    fn a_compose_request_gets_the_same_host_checks_as_a_run() {
+        let mut h = host_with_helper(r#"touch "$d/started"; echo ok"#);
+        let bogus = h._tmp.path().join("docker.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&bogus).unwrap();
+        h.cfg.runtime_sockets = Some(vec![bogus]);
+        h.cfg.runtime_timeout = Duration::from_millis(300);
+        let write = run(&h, &h.sh("true"));
+        assert!(!write.ok);
+        let reason = write.refusal();
+        assert_ne!(reason, ReasonCode::ComposeUnavailable);
+        let message = refused_message(&write);
+        let reply = run(&h, &up(&h));
+        assert!(!reply.ok);
+        assert_eq!(reply.refusal(), reason);
+        assert_eq!(refused_message(&reply), message);
+        // A status for a read target is judged as a read run is, which has
+        // a stricter rule about runtimes: refused, and not started.
+        let reply = run(&h, &status(&h));
+        assert!(!reply.ok);
+        assert_ne!(reply.refusal(), ReasonCode::ComposeUnavailable);
+        let read = run(&h, &{
+            let mut r = h.sh("true");
+            r.kind = TargetKind::Read;
+            r.reads = vec![b"/usr/bin/true".to_vec()];
+            r
+        });
+        assert_eq!(reply.refusal(), read.refusal());
+        assert_eq!(refused_message(&reply), refused_message(&read));
+        assert!(!h._tmp.path().join("started").exists());
+        // A recheck runs nothing of the run user and only takes containers
+        // away: the same host does not keep it from the helper.
+        let recheck = call(
+            &h,
+            COMPOSE_RECHECK,
+            None,
+            b"the-ticket",
+            br#"{"protected":[]}"#,
+        );
+        let reply = run(&h, &recheck);
+        ended_ok(&reply);
+        assert!(h._tmp.path().join("started").exists());
+    }
+
+    #[test]
+    fn a_change_for_a_read_target_is_refused_at_parse() {
+        let h = host_with_helper("echo ok");
+        let mut req = up(&h);
+        req.kind = TargetKind::Read;
+        assert!(req.encode().is_err());
+    }
+
+    #[test]
+    fn a_name_or_action_that_is_not_one_never_reaches_the_helper() {
+        let h = host_with_helper(r#"touch "$d/started"; cat >/dev/null; echo ok"#);
+        for (action, project) in [
+            ("up", Some("-p")),
+            ("up", Some("a b")),
+            ("up", Some("../x")),
+            ("up", Some("")),
+            ("up", None),
+            ("logs", Some("app")),
+            (COMPOSE_RECHECK, Some("app")),
+        ] {
+            // These cannot be sent, so they are handed to the wrapper as
+            // the type holds them: it refuses them itself.
+            let req = call(&h, action, project, b"t", b"{}");
+            let c = req.compose.as_ref().unwrap();
+            let out = super::super::compose::run(&h.cfg, c, Duration::from_secs(5));
+            assert_eq!(out, super::super::compose::Outcome::Unavailable);
+        }
+        assert!(!h._tmp.path().join("started").exists());
+    }
+
+    #[test]
+    fn the_wrapper_waits_as_long_as_the_helper_lives() {
+        let helper = include_str!("../compose/run.rs");
+        assert!(
+            helper.contains(&format!(
+                "pub(crate) const CALL_MAX_SECS: u64 = {HELPER_MAX_SECS};"
+            )),
+            "the helper's alarm and the wrapper's reasoning have drifted apart"
+        );
+        assert_eq!(
+            Config::fixed().compose_helper,
+            Path::new("/usr/local/sbin/ferrowarden-compose")
+        );
+        // The wait after SIGTERM is the installer's: SIGTERM ends the helper
+        // at once, so it is only a bound.
+        assert_eq!(
+            Config::fixed().install_wait,
+            super::super::install::END_WAIT
+        );
+    }
+
+    #[test]
+    fn the_helper_leaves_sigterm_at_its_default_and_unblocked() {
+        let main = include_str!("../bin/ferrowarden-compose.rs");
+        assert!(main.contains("install::arm_deadline(compose::run::CALL_MAX_SECS)"));
+        let install = include_str!("../install/mod.rs");
+        assert!(install.contains("for sig in [libc::SIGALRM, libc::SIGTERM]"));
+        assert!(install.contains("libc::SIG_DFL"));
+        assert!(install.contains("libc::SIG_UNBLOCK"));
+    }
+
+    #[test]
+    fn the_reasons_the_helper_has_are_ones_the_wrapper_relays() {
+        // Each reason of the helper's source, found as its constants are
+        // written, is a word of `a-z` and `_` of at most 64: the wrapper's
+        // grammar takes nothing else. (The helper's own test runs its real
+        // answers through the wrapper's grammar.)
+        let sources = [
+            include_str!("../compose/mod.rs"),
+            include_str!("../compose/docker.rs"),
+            include_str!("../compose/hostfs.rs"),
+            include_str!("../compose/policy.rs"),
+        ];
+        let mut found = 0;
+        for text in sources {
+            let mut in_reasons = false;
+            for line in text.lines() {
+                if line.contains("mod reason {") {
+                    in_reasons = true;
+                } else if in_reasons && line.starts_with('}') {
+                    in_reasons = false;
+                }
+                let Some(at) = line.find(" = \"") else {
+                    continue;
+                };
+                if !in_reasons {
+                    continue;
+                }
+                let value = line[at + 4..].trim_end_matches(';').trim_end_matches('"');
+                let answer = format!("refused {value}\n");
+                assert_eq!(
+                    super::super::answer::validate(answer.as_bytes(), Some(1)),
+                    Some(false),
+                    "{value}"
+                );
+                found += 1;
+            }
+        }
+        assert!(found > 40, "{found}");
     }
 }
 

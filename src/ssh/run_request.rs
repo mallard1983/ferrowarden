@@ -166,6 +166,7 @@ pub fn build(inputs: RunInputs<'_>) -> Result<(ExecRequest, Vec<Zeroizing<String
         makes_bind_file: rule.makes_bind_file.as_ref().map(|p| p.as_bytes().to_vec()),
         git_key,
         install: None,
+        compose: None,
     };
     Ok((request, scrub))
 }

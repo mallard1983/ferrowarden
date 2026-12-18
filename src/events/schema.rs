@@ -102,12 +102,13 @@ pub enum Action {
     JournalFailed,
     JournalOutcomeUnknown,
     AuditUploadFailed,
+    SshComposeRecheck,
 }
 
 impl Action {
     /// Every action, in the order the audit view lists them. Keep in step
     /// with the enum: the `all_actions_are_listed` test counts the variants.
-    pub const ALL: [Action; 57] = [
+    pub const ALL: [Action; 58] = [
         Action::Forward,
         Action::CredentialsList,
         Action::AgentAuth,
@@ -165,6 +166,7 @@ impl Action {
         Action::JournalFailed,
         Action::JournalOutcomeUnknown,
         Action::AuditUploadFailed,
+        Action::SshComposeRecheck,
     ];
 
     /// The action whose wire name (`as_str`) is `name`.
@@ -231,13 +233,14 @@ impl Action {
             Action::JournalFailed => "journal_failed",
             Action::JournalOutcomeUnknown => "journal_outcome_unknown",
             Action::AuditUploadFailed => "audit_upload_failed",
+            Action::SshComposeRecheck => "ssh_compose_recheck",
         }
     }
 
     /// ECS `event.category`.
     fn category(self) -> &'static str {
         match self {
-            Action::SshExec | Action::SshWriteFile => "process",
+            Action::SshExec | Action::SshWriteFile | Action::SshComposeRecheck => "process",
             Action::Forward
             | Action::CredentialsList
             | Action::RequestRejected
@@ -367,6 +370,7 @@ impl Action {
             Action::JournalFailed => "audit journal",
             Action::JournalOutcomeUnknown => "audit journal recovery",
             Action::AuditUploadFailed => "audit archive",
+            Action::SshComposeRecheck => "recheck of Compose projects",
         }
     }
 
@@ -430,6 +434,7 @@ impl Action {
             Action::JournalFailed => "the audit journal could not be written",
             Action::JournalOutcomeUnknown => "a change's outcome is unknown after a restart",
             Action::AuditUploadFailed => "the audit archive could not upload",
+            Action::SshComposeRecheck => "Compose projects checked against the protected paths",
         }
     }
 }
@@ -544,12 +549,14 @@ pub enum Reason {
     SshWriteLimit,
     SshWriteRefused,
     SshWriteUnknown,
+    SshComposeUnavailable,
+    SshComposeUnknown,
 }
 
 impl Reason {
     /// Every reason, in declaration order (tests and the notifier tables).
     #[cfg(test)]
-    pub const ALL: [Reason; 80] = [
+    pub const ALL: [Reason; 82] = [
         Reason::MissingKey,
         Reason::InvalidKey,
         Reason::MissingAdminKey,
@@ -630,6 +637,8 @@ impl Reason {
         Reason::SshWriteLimit,
         Reason::SshWriteRefused,
         Reason::SshWriteUnknown,
+        Reason::SshComposeUnavailable,
+        Reason::SshComposeUnknown,
     ];
 
     /// The wire code (`event.reason`), the same text serde writes.
@@ -715,6 +724,8 @@ impl Reason {
             Reason::SshWriteLimit => "ssh_write_limit",
             Reason::SshWriteRefused => "ssh_write_refused",
             Reason::SshWriteUnknown => "ssh_write_unknown",
+            Reason::SshComposeUnavailable => "ssh_compose_unavailable",
+            Reason::SshComposeUnknown => "ssh_compose_unknown",
         }
     }
 
@@ -878,6 +889,10 @@ impl Reason {
             Reason::SshWriteLimit => "the host has as many written paths as it may have",
             Reason::SshWriteRefused => "the host's installer refused the file",
             Reason::SshWriteUnknown => "whether the file was written is not known",
+            Reason::SshComposeUnavailable => {
+                "a Compose project cannot be run: no key to sign the ticket with, or too many protected paths on the host"
+            }
+            Reason::SshComposeUnknown => "what ferrowarden-compose did is not known",
         }
     }
 }
@@ -969,6 +984,8 @@ impl From<&FerroError> for Reason {
             FerroError::SshWriteLimit(_) => Reason::SshWriteLimit,
             FerroError::SshWriteRefused(_) => Reason::SshWriteRefused,
             FerroError::SshWriteUnknown(_) => Reason::SshWriteUnknown,
+            FerroError::SshComposeUnavailable(_) => Reason::SshComposeUnavailable,
+            FerroError::SshComposeUnknown(_) => Reason::SshComposeUnknown,
             FerroError::Config(_) => Reason::InternalError,
             FerroError::UnlockEndpointDisabled => Reason::InvalidRequest,
             FerroError::InvalidRequest(_) => Reason::InvalidRequest,
@@ -1162,7 +1179,10 @@ impl SecurityEvent {
         let action = self.event.action;
         let denied = self.event.reason.is_some_and(Reason::is_denial);
         self.event.types = match action {
-            Action::Forward | Action::SshExec | Action::SshWriteFile => {
+            Action::Forward
+            | Action::SshExec
+            | Action::SshWriteFile
+            | Action::SshComposeRecheck => {
                 if denied {
                     vec!["access", "denied"]
                 } else {

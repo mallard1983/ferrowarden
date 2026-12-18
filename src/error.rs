@@ -371,6 +371,19 @@ pub enum FerroError {
     #[error("Whether the file was written is not known ({0}): it may have been written. Ferrowarden treats the path as holding a secret either way.")]
     SshWriteUnknown(String),
 
+    // A call of the host's `ferrowarden-compose` that Ferrowarden cannot make:
+    // there is no key to sign its ticket with, or the host's protected paths
+    // do not fit in a list. Checked before anybody is asked and again after
+    // the approval; nothing is sent either way. Code
+    // `ssh_compose_unavailable`, 503.
+    #[error("Running a Compose project on an SSH target is not available: {0}. Nothing was sent to the target.")]
+    SshComposeUnavailable(String),
+
+    // Whether the helper did it is not known: a timeout, a lost connection, or
+    // no answer. Code `ssh_compose_unknown`, 502.
+    #[error("What ferrowarden-compose did is not known ({0}): the project may have changed. Ask for its status.")]
+    SshComposeUnknown(String),
+
     // Config errors
     #[error("Configuration error: {0}")]
     Config(String),
@@ -501,6 +514,8 @@ impl FerroError {
             FerroError::SshWriteLimit(_) => Some("ssh_write_limit"),
             FerroError::SshWriteRefused(_) => Some("ssh_write_refused"),
             FerroError::SshWriteUnknown(_) => Some("ssh_write_unknown"),
+            FerroError::SshComposeUnavailable(_) => Some("ssh_compose_unavailable"),
+            FerroError::SshComposeUnknown(_) => Some("ssh_compose_unknown"),
             FerroError::SshRefused { .. } => Some("ssh_refused"),
             FerroError::SshFailed(_) => Some("ssh_failed"),
             _ => None,
@@ -515,6 +530,7 @@ impl FerroError {
             FerroError::VaultUnavailable
             | FerroError::SshTargetsBusy
             | FerroError::SshWriteUnavailable(_)
+            | FerroError::SshComposeUnavailable(_)
             | FerroError::ShuttingDown
             | FerroError::JournalUnavailable => (StatusCode::SERVICE_UNAVAILABLE, self.to_string()),
             FerroError::AmbiguousCredential(_) => (StatusCode::CONFLICT, self.to_string()),
@@ -560,9 +576,9 @@ impl FerroError {
                 },
                 self.to_string(),
             ),
-            FerroError::SshFailed(_) | FerroError::SshWriteUnknown(_) => {
-                (StatusCode::BAD_GATEWAY, self.to_string())
-            }
+            FerroError::SshFailed(_)
+            | FerroError::SshWriteUnknown(_)
+            | FerroError::SshComposeUnknown(_) => (StatusCode::BAD_GATEWAY, self.to_string()),
             FerroError::SessionHostNotAllowed { .. } => (StatusCode::FORBIDDEN, self.to_string()),
             FerroError::SessionsDisabled => (StatusCode::BAD_REQUEST, self.to_string()),
             FerroError::ApprovalPending { .. } | FerroError::ApprovalDenied => {

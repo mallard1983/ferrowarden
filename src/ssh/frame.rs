@@ -45,6 +45,7 @@
 //! | 0x0b | makes_bind_file | 0 or 1 | a path (checked like a `reads` path) the main command writes. The wrapper has the command write to a path in the private directory instead and, when it exits with code 0, hashes the file while copying it to the path, and returns the hash as the end frame's `bind_file_sha384` |
 //! | 0x0c | git_key | 0 or 1 | an OpenSSH private key as text, 1 to [`MAX_GIT_KEY`] bytes, no NUL. A secret. The wrapper loads it into a private `ssh-agent` for the main command only |
 //! | 0x0d | install | 0 or 1 | `ticket_len: u32`, the ticket (1 to [`MAX_INSTALL_TICKET`] bytes), then the file content, which is the rest of the value (1 to [`MAX_INSTALL_CONTENT`] bytes). The content is a secret. A request with `install` writes a file instead of running a program: it has no argv, cwd, env, stdin, prepare, reads, bind_file, makes_bind_file or git_key, and its kind is write. The wrapper hands the ticket and the content to the host's installer, which checks the ticket |
+//! | 0x0e | compose | 0 or 1 | one call of the host's `ferrowarden-compose`: `action_len: u32`, the action (one of [`COMPOSE_ACTIONS`]), `project_len: u32`, the project's name (1 to [`MAX_COMPOSE_PROJECT`] lower-case letters, digits and `-`, not at either end; none for `recheck`), `ticket_len: u32`, the ticket (1 to [`MAX_COMPOSE_TICKET`] bytes), then the list of protected paths the ticket names, which is the rest of the value (1 to [`MAX_COMPOSE_LIST`] bytes). `status` has neither ticket nor list. A request with `compose` carries nothing else that an `install` request may not, and its kind is write, except that `status` may have either. The wrapper hands all of it to the helper, which checks the ticket, and returns the helper's answer as stdout with exit code 0 (`ok`) or 1 (`refused`) |
 //!
 //! **Response**: the header, then frames until exactly one *final* frame.
 //! A frame is `type: u8, len: u32, payload: len bytes`:
@@ -75,9 +76,8 @@
 //! ticket for helpers, a bind-file path and its expected SHA-384, a git key)
 //! gets a required tag, and an older wrapper refuses the whole request rather
 //! than run it without the check. Something that is only advice gets an
-//! optional tag. Tags 0x0e to 0x0f in a request are reserved for those later
-//! fields; until one is defined here it is an unknown required tag and is
-//! refused. Anything that changes what a known tag means needs a new version.
+//! optional tag. Tag 0x0f in a request is reserved for such a later field;
+//! until it is defined here it is an unknown required tag and is refused. Anything that changes what a known tag means needs a new version.
 //!
 //! # Limits
 //!
@@ -150,6 +150,32 @@ pub const MAX_GIT_KEY: usize = 16 * 1024;
 pub const MAX_INSTALL_TICKET: usize = 16 * 1024;
 /// Largest file an install request may carry, in bytes.
 pub const MAX_INSTALL_CONTENT: usize = 1024 * 1024;
+/// Longest compose ticket, in bytes. The helper takes the same limit.
+pub const MAX_COMPOSE_TICKET: usize = 16 * 1024;
+/// Longest list of protected paths a compose call carries, in bytes. The
+/// helper takes the same limit.
+pub const MAX_COMPOSE_LIST: usize = 4 * 1024 * 1024;
+/// Longest answer of the helper the wrapper relays, in bytes: as much as a
+/// list may be. A recheck names what it removed of every project of the
+/// host, and their number has no limit of its own.
+pub const MAX_COMPOSE_ANSWER: usize = 4 * 1024 * 1024;
+/// Longest name of a compose project, in bytes.
+pub const MAX_COMPOSE_PROJECT: usize = 63;
+/// The calls of `ferrowarden-compose`.
+pub const COMPOSE_ACTIONS: [&str; 8] = [
+    "up",
+    "down",
+    "pull",
+    "start",
+    "stop",
+    "restart",
+    COMPOSE_STATUS,
+    COMPOSE_RECHECK,
+];
+/// The call that changes nothing and needs no ticket.
+pub const COMPOSE_STATUS: &str = "status";
+/// The call that names no project.
+pub const COMPOSE_RECHECK: &str = "recheck";
 
 /// Field tags: request fields, then end fields, then refusal fields. The
 /// numbering restarts for each message kind.
@@ -167,6 +193,7 @@ mod tag {
     pub const MAKES_BIND_FILE: u8 = 0x0b;
     pub const GIT_KEY: u8 = 0x0c;
     pub const INSTALL: u8 = 0x0d;
+    pub const COMPOSE: u8 = 0x0e;
     pub const EXIT: u8 = 0x01;
     pub const TIMED_OUT: u8 = 0x02;
     pub const ENDED_CLEANLY: u8 = 0x03;
@@ -622,6 +649,133 @@ fn parse_install(value: &[u8]) -> Result<Install, FrameError> {
     })
 }
 
+/// One call of the host's `ferrowarden-compose`, the root helper that runs
+/// registered Compose projects. The wrapper runs nothing of the run user's
+/// for it; it hands all of it to the helper.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Compose {
+    /// One of [`COMPOSE_ACTIONS`].
+    pub action: String,
+    /// The project: `None` for a recheck and for nothing else.
+    pub project: Option<String>,
+    /// The ticket, as the helper reads it (empty for `status`). Not a secret,
+    /// but not shown.
+    pub ticket: Vec<u8>,
+    /// The protected paths the ticket names (empty for `status`). Policy.
+    pub list: Vec<u8>,
+}
+
+impl fmt::Debug for Compose {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Compose")
+            .field("action", &self.action)
+            .field("project", &self.project)
+            .field("ticket_len", &self.ticket.len())
+            .field("list_len", &self.list.len())
+            .finish()
+    }
+}
+
+impl Compose {
+    fn value_len(&self) -> usize {
+        12 + self.action.len()
+            + self.project.as_ref().map_or(0, String::len)
+            + self.ticket.len()
+            + self.list.len()
+    }
+
+    /// Parses the value of a `compose` field. [`Self::validate`] judges what
+    /// it says; here only the lengths are, before anything is copied.
+    fn parse(value: &[u8]) -> Result<Compose, FrameError> {
+        fn part<'a>(rest: &mut &'a [u8], max: usize) -> Result<&'a [u8], FrameError> {
+            let bad = FrameError::Malformed { what: "compose" };
+            let Some((len, after)) = rest.split_first_chunk::<4>() else {
+                return Err(bad);
+            };
+            let len = u32::from_be_bytes(*len) as usize;
+            if len > max || len > after.len() {
+                return Err(bad);
+            }
+            let (part, after) = after.split_at(len);
+            *rest = after;
+            Ok(part)
+        }
+        let text = |bytes: &[u8]| {
+            std::str::from_utf8(bytes)
+                .map(str::to_owned)
+                .map_err(|_| FrameError::NotUtf8 { what: "compose" })
+        };
+        let mut rest = value;
+        let action = text(part(&mut rest, MAX_COMPOSE_PROJECT)?)?;
+        let project = text(part(&mut rest, MAX_COMPOSE_PROJECT)?)?;
+        let ticket = part(&mut rest, MAX_COMPOSE_TICKET)?;
+        if rest.len() > MAX_COMPOSE_LIST {
+            return Err(FrameError::TooLarge {
+                what: "the compose list",
+                len: rest.len() as u64,
+                max: MAX_COMPOSE_LIST as u64,
+            });
+        }
+        Ok(Compose {
+            action,
+            project: (!project.is_empty()).then_some(project),
+            ticket: ticket.to_vec(),
+            list: rest.to_vec(),
+        })
+    }
+
+    /// The call itself: a known action, a project exactly when the action has
+    /// one, spelled as a project's name is, and a ticket with its list
+    /// exactly when the action needs them. The name becomes an argument of a
+    /// command that root runs, so nothing but a name passes.
+    fn validate(&self, kind: TargetKind) -> Result<(), FrameError> {
+        let bad = |what| Err(FrameError::Malformed { what });
+        if !COMPOSE_ACTIONS.contains(&self.action.as_str()) {
+            return bad("compose: an unknown action");
+        }
+        match &self.project {
+            None if self.action != COMPOSE_RECHECK => {
+                return bad("compose: no project");
+            }
+            Some(_) if self.action == COMPOSE_RECHECK => {
+                return bad("compose: a recheck with a project");
+            }
+            Some(name) if !valid_compose_project(name) => {
+                return bad("compose: not the name of a project");
+            }
+            _ => {}
+        }
+        if self.action == COMPOSE_STATUS {
+            if !self.ticket.is_empty() || !self.list.is_empty() {
+                return bad("compose: a status with a ticket or a list");
+            }
+            return Ok(());
+        }
+        if kind != TargetKind::Write {
+            return bad("compose: a change for a read target");
+        }
+        if self.ticket.is_empty() || self.ticket.len() > MAX_COMPOSE_TICKET {
+            return bad("compose: the ticket is empty, or longer than the limit");
+        }
+        if self.list.is_empty() || self.list.len() > MAX_COMPOSE_LIST {
+            return bad("compose: the list is empty, or longer than the limit");
+        }
+        Ok(())
+    }
+}
+
+/// Whether `name` is spelled as the name of a compose project is: the same
+/// rule as `compose_ticket::valid_project` (this file includes no other, and
+/// a test keeps the two together).
+pub fn valid_compose_project(name: &str) -> bool {
+    let b = name.as_bytes();
+    let plain = |c: &u8| c.is_ascii_lowercase() || c.is_ascii_digit();
+    b.len() <= MAX_COMPOSE_PROJECT
+        && b.first().is_some_and(plain)
+        && b.last().is_some_and(plain)
+        && b.iter().all(|c| plain(c) || *c == b'-')
+}
+
 /// Bit 0 of a `prepare` field's flags.
 const PREPARE_MAY_CONNECT: u8 = 0x01;
 
@@ -659,6 +813,9 @@ pub struct Request {
     /// request has no argv, cwd, env, stdin, prepare, reads, bind file or git
     /// key, and its kind is write.
     pub install: Option<Install>,
+    /// A call of the host's `ferrowarden-compose`, instead of a program to
+    /// run: as for `install`, nothing else goes with it.
+    pub compose: Option<Compose>,
 }
 
 impl fmt::Debug for Request {
@@ -694,6 +851,7 @@ impl fmt::Debug for Request {
             )
             .field("git_key_len", &self.git_key.as_ref().map(|k| k.len()))
             .field("install", &self.install)
+            .field("compose", &self.compose)
             .finish()
     }
 }
@@ -759,7 +917,15 @@ impl Request {
     /// end accepts (limits aside).
     pub fn validate(&self, limits: &RequestLimits) -> Result<(), FrameError> {
         if let Some(install) = &self.install {
+            if self.compose.is_some() {
+                return Err(FrameError::Malformed {
+                    what: "a request with both install and compose",
+                });
+            }
             self.validate_install(install)?;
+        } else if let Some(compose) = &self.compose {
+            self.runs_no_program()?;
+            compose.validate(self.kind)?;
         } else if self.argv.is_empty() {
             return Err(FrameError::EmptyArgv);
         }
@@ -770,8 +936,8 @@ impl Request {
                 max: limits.max_argv,
             });
         }
-        // An install request has no program (`validate_install` saw to that).
-        if self.install.is_none() {
+        // One with `install` or `compose` has no program (seen to above).
+        if self.install.is_none() && self.compose.is_none() {
             validate_argv_content(&self.argv)?;
         }
         if let Some(cwd) = &self.cwd {
@@ -837,7 +1003,8 @@ impl Request {
         // that names nothing would be checked against nothing; a write target
         // is held for approval and has no such check.
         match self.kind {
-            TargetKind::Read if self.reads.is_empty() => {
+            // (The state of a compose project is not read from paths.)
+            TargetKind::Read if self.reads.is_empty() && self.compose.is_none() => {
                 return Err(FrameError::Malformed {
                     what: "a read target's request lists no reads paths",
                 });
@@ -892,36 +1059,43 @@ impl Request {
         Ok(())
     }
 
-    /// What an install request may and may not carry: nothing that names a
-    /// program or something for it to run with, and the write kind. (The
+    /// What a request that a root helper of the host answers may not carry:
+    /// anything that names a program or something for it to run with. (The
     /// fields that are not about a program, the timeout and the protected
     /// patterns, are checked as for any request.)
-    fn validate_install(&self, install: &Install) -> Result<(), FrameError> {
+    fn runs_no_program(&self) -> Result<(), FrameError> {
         let extra = |what| Err(FrameError::Malformed { what });
         if !self.argv.is_empty() {
-            return extra("an install request with argv");
+            return extra("an install or compose request with argv");
         }
         if self.cwd.is_some() {
-            return extra("an install request with cwd");
+            return extra("an install or compose request with cwd");
         }
         if !self.env.is_empty() {
-            return extra("an install request with environment entries");
+            return extra("an install or compose request with environment entries");
         }
         if !self.stdin.is_empty() {
-            return extra("an install request with stdin");
+            return extra("an install or compose request with stdin");
         }
         if !self.prepare.is_empty() {
-            return extra("an install request with prepare commands");
+            return extra("an install or compose request with prepare commands");
         }
         if !self.reads.is_empty() {
-            return extra("an install request with reads paths");
+            return extra("an install or compose request with reads paths");
         }
         if self.bind_file.is_some() || self.makes_bind_file.is_some() {
-            return extra("an install request with a bind file");
+            return extra("an install or compose request with a bind file");
         }
         if self.git_key.is_some() {
-            return extra("an install request with a git key");
+            return extra("an install or compose request with a git key");
         }
+        Ok(())
+    }
+
+    /// An install request: no program, the write kind, a ticket and content.
+    fn validate_install(&self, install: &Install) -> Result<(), FrameError> {
+        let extra = |what| Err(FrameError::Malformed { what });
+        self.runs_no_program()?;
         if self.kind != TargetKind::Write {
             return extra("an install request for a read target");
         }
@@ -1013,6 +1187,15 @@ impl Request {
             out.extend_from_slice(&i.ticket);
             out.extend_from_slice(&i.content);
         }
+        if let Some(c) = &self.compose {
+            put_u8_tag_and_len(&mut out, tag::COMPOSE, c.value_len())?;
+            let project = c.project.as_deref().unwrap_or("");
+            for part in [c.action.as_bytes(), project.as_bytes(), &c.ticket] {
+                put_u32(&mut out, part.len())?;
+                out.extend_from_slice(part);
+            }
+            out.extend_from_slice(&c.list);
+        }
         // What was written is what the length said; a difference would be a
         // mistake in `body_len`, and a message that lies about its length is
         // not sent.
@@ -1068,6 +1251,9 @@ impl Request {
         if let Some(i) = &self.install {
             total = total.checked_add(field(install_value_len(i))?)?;
         }
+        if let Some(c) = &self.compose {
+            total = total.checked_add(field(c.value_len())?)?;
+        }
         Some(total)
     }
 
@@ -1097,6 +1283,7 @@ impl Request {
         let mut makes_bind_file = None;
         let mut git_key = None;
         let mut install = None;
+        let mut compose = None;
         let mut fields = Fields {
             rest: body,
             what: "request field",
@@ -1225,6 +1412,11 @@ impl Request {
                         return Err(FrameError::DuplicateField { tag: t });
                     }
                 }
+                tag::COMPOSE => {
+                    if compose.replace(Compose::parse(value)?).is_some() {
+                        return Err(FrameError::DuplicateField { tag: t });
+                    }
+                }
                 t if is_optional(t) => {} // A newer sender's advice: safe to ignore.
                 t => return Err(FrameError::UnknownRequiredTag { tag: t }),
             }
@@ -1252,6 +1444,7 @@ impl Request {
             makes_bind_file,
             git_key,
             install,
+            compose,
         };
         req.validate(limits)?;
         if timeout_ms.is_none() {
@@ -1357,6 +1550,11 @@ pub enum ReasonCode {
     /// in time, or it said something it should not. Whether anything was
     /// written is not known.
     InstallUnavailable,
+    /// The wrapper could not get an answer from the host's
+    /// `ferrowarden-compose`: it is not installed, sudo does not allow the run
+    /// user it, it did not answer in time, or it said something it should
+    /// not. What it did is not known.
+    ComposeUnavailable,
     Other(String),
 }
 
@@ -1379,6 +1577,7 @@ impl ReasonCode {
             ReasonCode::GitKeyUnusable => "git_key_unusable",
             ReasonCode::InstallRefused => "install_refused",
             ReasonCode::InstallUnavailable => "install_unavailable",
+            ReasonCode::ComposeUnavailable => "compose_unavailable",
             ReasonCode::Other(s) => s,
         }
     }
@@ -1401,6 +1600,7 @@ impl ReasonCode {
             "git_key_unusable" => ReasonCode::GitKeyUnusable,
             "install_refused" => ReasonCode::InstallRefused,
             "install_unavailable" => ReasonCode::InstallUnavailable,
+            "compose_unavailable" => ReasonCode::ComposeUnavailable,
             other => ReasonCode::Other(other.to_string()),
         }
     }

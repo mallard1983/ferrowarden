@@ -148,6 +148,7 @@ use std::time::Duration;
 use zeroize::Zeroizing;
 
 use crate::api::credentials::authenticate_agent;
+use crate::api::ssh_compose;
 use crate::api::strict_json::StrictJson;
 use crate::approvals::{self, GateResult, GateTrace};
 use crate::error::{FerroError, FerroResult};
@@ -163,7 +164,7 @@ use crate::proxy::CredentialPlan;
 use crate::redact::{ItemRedact, RedactSet};
 use crate::ssh::approval::{self, Decision};
 use crate::ssh::exec::{
-    run_budget, run_guarded, secrets_of, substitute_stdin, ExecOutcome, Options,
+    run_budget, run_guarded, secrets_of, substitute_stdin, ExecOutcome, ExecRequest, Options,
     DEFAULT_TIMEOUT_SECS, MAX_ARGV, MAX_ARGV_BYTES, MAX_STDIN_BYTES, MAX_TIMEOUT_SECS,
 };
 use crate::ssh::frame::ExitStatus;
@@ -284,6 +285,9 @@ struct Audit {
     /// How many redaction rules (items and profile) applied to the output: a
     /// number, never a rule.
     redact_rules: Option<usize>,
+    /// What the host's `ferrowarden-compose` answered, for a rule that calls
+    /// it.
+    compose: Option<crate::ssh::compose::Answer>,
     /// The journal's record of the run, once its intent was written: the
     /// request's end writes its outcome.
     op: Option<crate::journal::Op>,
@@ -367,7 +371,7 @@ async fn admit(
     audit: &mut Audit,
 ) -> FerroResult<ExecOutcome> {
     check_command(&payload.argv, payload.stdin.as_deref())?;
-    let timeout = payload.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS);
+    let mut timeout = payload.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS);
     if !(1..=MAX_TIMEOUT_SECS).contains(&timeout) {
         return Err(FerroError::InvalidRequest(format!(
             "timeout_secs must be from 1 to {MAX_TIMEOUT_SECS}"
@@ -445,7 +449,19 @@ async fn admit(
         Ok(rule) => rule,
     };
     let (kind, profile_name) = (rule.kind, rule.profile.clone());
+    let compose = rule.compose.clone();
     audit.rule = Some(rule);
+    // A change to a Compose project may have images to pull, and one that is
+    // cut off half way leaves the project half way: with no limit asked for,
+    // it has the helper's own.
+    if compose.as_ref().is_some_and(|c| c.change.is_some()) {
+        if payload.timeout_secs.is_none() {
+            timeout = ssh_compose::CHANGE_TIMEOUT_SECS;
+            audit.timeout_secs = Some(timeout);
+        }
+        // What the ticket needs, before anybody is asked.
+        ssh_compose::ready(state, &target).await?;
+    }
 
     // The credentials of the rule's profile depend on the rule, so they are
     // checked against the key's policy now, as those of stdin were. The
@@ -724,21 +740,31 @@ async fn admit(
     // the memory for it is taken.
     let mut budget = run_budget();
     let stdin = substitute_stdin(payload.stdin.as_deref().unwrap_or(""), &values, &mut budget)?;
-    let (request, scrub) = run_request::build(RunInputs {
-        argv: payload.argv.into_iter().map(String::into_bytes).collect(),
-        stdin,
-        rule,
-        profile: profile_name
-            .as_deref()
-            .and_then(|name| target.profiles.get(name)),
-        class: key.access.class(),
-        values: &values,
-        // The plan the request was bound to before the gate: never looked up
-        // again, so a plan recorded while it waited cannot take its place.
-        plan_sha384: plan.as_ref().map(|record| record.sha384),
-        git_key,
-        budget: &mut budget,
-    })?;
+    let mut sent: Option<ssh_compose::Sent> = None;
+    let (request, scrub) = if let Some(call) = &matched.compose {
+        // The host's helper answers: there is no program to run. The ticket
+        // is made now, after every wait, with the protected paths of now.
+        let approval_id = audit.gate.by.first().map(|b| b.approval_id.clone());
+        let (compose, list) = ssh_compose::call(state, &target, call, approval_id).await?;
+        sent = list;
+        (ExecRequest::compose(compose), Vec::new())
+    } else {
+        run_request::build(RunInputs {
+            argv: payload.argv.into_iter().map(String::into_bytes).collect(),
+            stdin,
+            rule,
+            profile: profile_name
+                .as_deref()
+                .and_then(|name| target.profiles.get(name)),
+            class: key.access.class(),
+            values: &values,
+            // The plan the request was bound to before the gate: never looked up
+            // again, so a plan recorded while it waited cannot take its place.
+            plan_sha384: plan.as_ref().map(|record| record.sha384),
+            git_key,
+            budget: &mut budget,
+        })?
+    };
     // The values are in the request now (and in `scrub`, for the output).
     drop(values);
     let mut scrub = scrub;
@@ -751,6 +777,14 @@ async fn admit(
             .as_deref()
             .and_then(|name| target.profiles.get(name)),
     );
+    // The helper's answer is fixed words and the operator's names, which the
+    // wrapper has checked line by line: a redaction rule could only make it
+    // unreadable, after the project has changed.
+    let redact = if matched.compose.is_some() {
+        RedactSet::default()
+    } else {
+        redact
+    };
     audit.redact_rules = Some(redact.rule_count());
     let options = Options {
         card: !fields.cards.is_empty() || written.card,
@@ -758,7 +792,13 @@ async fn admit(
         ..Options::new(
             state.config.crypto.ssh(),
             Duration::from_secs(timeout),
-            state.config.max_response_bytes,
+            // The helper's whole answer, whatever the limit of other output:
+            // a cut one could name a service that is not there.
+            if matched.compose.is_some() {
+                ssh_compose::max_answer(state)
+            } else {
+                state.config.max_response_bytes
+            },
         )
     };
     // The last look at the time, after every wait and fetch (the target's key,
@@ -774,7 +814,7 @@ async fn admit(
     // And once more after the connection, the channel and the wrapper's
     // acknowledgement, which take time, just before the request is sent. The
     // gap that is left is the few instants between that look and the write.
-    let outcome = run_guarded(
+    let result = run_guarded(
         &target,
         &key,
         request,
@@ -791,7 +831,13 @@ async fn admit(
             ))
         },
     )
-    .await?;
+    .await;
+    if matched.compose.is_some() {
+        let (outcome, answer) = ssh_compose::answer(state, &target, sent, result)?;
+        audit.compose = Some(answer);
+        return Ok(outcome);
+    }
+    let outcome = result?;
     // A run that made the plan file leaves the plan for the next request that
     // applies it. Nothing is recorded for a run that returned no hash.
     state.plans.record(&target, matched, &outcome, Utc::now());
@@ -1466,6 +1512,15 @@ fn event(
         if let Some(profile) = &rule.profile {
             event = event.detail_str("profile", profile);
         }
+        // The call of the host's compose helper: the operator's words.
+        if let Some(call) = &rule.compose {
+            event = event
+                .detail_str("compose_project", &call.project)
+                .detail_str("compose_action", call.action());
+        }
+    }
+    if let Some(answer) = &audit.compose {
+        event = ssh_compose::with_answer(event, answer);
     }
     // The plan the request was bound to: its hash, never its output or path.
     if let Some(hash) = &audit.bind_file_sha384 {

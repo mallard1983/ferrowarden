@@ -48,6 +48,7 @@ fn rule(path: Option<&str>) -> RuleMatch {
         profile: None,
         bind_file: None,
         makes_bind_file: path.map(String::from),
+        compose: None,
     }
 }
 

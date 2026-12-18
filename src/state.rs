@@ -131,6 +131,10 @@ pub struct AppState {
     /// in, kept per host: they are protected paths of every target of the
     /// host ([`crate::ssh::written`]).
     pub ssh_written: Arc<crate::ssh::written::WrittenStore>,
+    /// The protected paths that go with each call of a host's
+    /// `ferrowarden-compose`, and how the last recheck of each target went
+    /// ([`crate::ssh::compose`]).
+    pub ssh_compose: Arc<crate::ssh::compose::HostLists>,
     /// The key that signs install tickets, if there is one
     /// ([`crate::ssh::install_key`]). Set by [`AppState::with_install_key`]
     /// at start; none makes `write-file` answer `ssh_write_unavailable`. Read
@@ -244,6 +248,7 @@ impl AppState {
             plans: Arc::new(crate::ssh::plans::PlanStore::default()),
             approvers: Arc::new(approvers),
             ssh_targets: Arc::new(ssh_targets),
+            ssh_compose: Arc::default(),
             ssh_written: Arc::new(crate::ssh::written::WrittenStore::new(
                 crate::ssh::written::store_path(
                     config_written_file.as_deref(),
