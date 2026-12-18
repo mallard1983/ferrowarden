@@ -49,6 +49,8 @@ pub(crate) mod reason {
     /// since it did.
     pub const INPUT_NOT_WRITTEN_HERE: &str = "input_not_written_here";
     pub const DOTENV_NOT_REGISTERED: &str = "dotenv_not_registered";
+    /// An `env_file` or `label_file` that is not a registered `env` input.
+    pub const FILE_NOT_REGISTERED: &str = "file_not_registered";
     pub const INPUTS_CHANGED: &str = "inputs_changed";
     pub const MOUNT_IN_WRITABLE_MOUNT: &str = "mount_in_writable_mount";
     pub const LABEL_RESERVED: &str = "label_reserved";

@@ -133,7 +133,7 @@ Runs one command on an SSH target the operator defined, as a limited user, and r
 |---|---|---|---|
 | `target` | string | yes | The target's name |
 | `argv` | array of strings | yes | The program, then its arguments. No shell: pipes, `&&`, `;`, redirects, globs and `$VAR` are plain characters. At most 1,024 elements. Must match one of the target's rules word for word. `{{vault:...}}` or `{{session:...}}` in it is `422` `ssh_placeholder_in_argv` |
-| `stdin` | string | no | Up to 1 MiB. `{{vault:...}}` placeholders in it are replaced just before it is sent (`{{session:...}}` is `400`). The way to pass a secret |
+| `stdin` | string | no | Up to 1 MiB. `{{vault:...}}` placeholders in it are replaced just before it is sent (`{{session:...}}` is `400`). The way to pass a secret; each credential must be bound to the target (`403` naming the credential, no `code`) |
 | `timeout_secs` | number | no | 1 to 3600, default 120 (1800 for a Compose change) |
 
 **Response 200** (whenever the command ran, whatever its exit code):

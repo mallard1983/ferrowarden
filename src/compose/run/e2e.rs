@@ -20,6 +20,9 @@ use crate::install::reason as install_reason;
 
 const IMAGE: &str =
     "busybox@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028";
+/// The installer's configuration: the hosts and ports this host serves. The
+/// same machine under a second name, as a host may be.
+const INSTALL_CONF: &str = "target host-a.lab 22\ntarget host-b.lab 22\nallow /srv/app\n";
 const REGISTRATION: &str = "target host-a\ndirectory /srv/app\ncompose /srv/app/compose.yml\n\
      include /srv/app/more.yml\nenv /srv/app/.env\nfile /srv/app/key\n\
      file /srv/app/plain.conf\nroot /srv/app/data\nroot /srv/app/conf\ndata /srv/media\n";
@@ -59,7 +62,12 @@ impl Lab {
                 && std::env::var("FW_COMPOSE_TEST_LAB").is_ok_and(|v| v == "1"),
             "run scripts/compose-helper-test.sh"
         );
+        // What a test mounted under /srv goes first. /srv itself is a
+        // `nosuid` mount, as the place a project may write to must be.
         sh("docker ps -aq | xargs -r docker rm -f; docker volume prune -af; \
+            awk '$5 ~ \"^/srv/\" {print $5}' /proc/self/mountinfo | sort -r | xargs -r -n1 umount -l; \
+            awk '$5 == \"/srv\" && $6 ~ /(^|,)nosuid(,|$)/' /proc/self/mountinfo | grep -q . \
+              || { mkdir -p /srv && mount --bind /srv /srv && mount -o remount,bind,nosuid /srv; }; \
             rm -rf /etc/ferrowarden-exec /var/lib/ferrowarden-* /srv/* /run/ferrowarden-exec; \
             mkdir -p /etc/ferrowarden-exec/compose /run/ferrowarden-exec; \
             mkdir -p -m 0700 /var/lib/ferrowarden-compose /var/lib/ferrowarden-install; \
@@ -68,6 +76,11 @@ impl Lab {
         put(
             "/etc/ferrowarden-exec/install.pub",
             &crate::ticket::public_key_raw(&key),
+            0o644,
+        );
+        put(
+            "/etc/ferrowarden-exec/install.conf",
+            INSTALL_CONF.as_bytes(),
             0o644,
         );
         put(
@@ -129,13 +142,20 @@ impl Lab {
     }
 
     fn record(&self, path: &str, target: &str, content: &str) {
+        self.record_at(path, target, 22, content);
+    }
+
+    /// A record of the installer for `target` on `port`.
+    fn record_at(&self, path: &str, target: &str, port: u16, content: &str) {
         let fs = fsx::Fs::new("/".into(), 0);
         let dir = fs
             .open_private_dir(&Config::fixed().written_dir, true)
             .ok()
             .unwrap();
         let hash: [u8; 48] = Sha384::digest(content.as_bytes()).into();
-        written::record(&dir, path, target, &hash).ok().unwrap();
+        written::record(&dir, path, target, port, &hash)
+            .ok()
+            .unwrap();
     }
 
     /// Stdin for a call: a ticket for it, and a list.
@@ -145,12 +165,28 @@ impl Lab {
 
     /// Stdin for a call whose ticket names `host`.
     fn input_on(&self, host: &str, project: Option<&str>, action: Action, list: &str) -> Vec<u8> {
+        self.input_for("host-a", host, 22, project, action, list)
+    }
+
+    /// Stdin for a call whose ticket names the target `target`, on `host`
+    /// and `port`.
+    fn input_for(
+        &self,
+        target: &str,
+        host: &str,
+        port: u16,
+        project: Option<&str>,
+        action: Action,
+        list: &str,
+    ) -> Vec<u8> {
         let mut ticket_id = [0u8; 16];
         fsx::fill_random(&mut ticket_id).unwrap();
         let now = now_unix().ok().unwrap();
+        let approved = project.is_some() && action != Action::Status;
         let ticket = ComposeTicket {
-            target: "host-a".into(),
+            target: target.into(),
             host: host.into(),
+            port,
             action,
             project: project.map(Into::into),
             list_sha384: Sha384::digest(list.as_bytes()).into(),
@@ -159,7 +195,7 @@ impl Lab {
             ticket_id,
             not_before: now - 1,
             expires: now + 600,
-            approval_id: project.map(|_| "approval".into()),
+            approval_id: approved.then(|| "approval".into()),
         }
         .encode_signed(&self.key);
         let mut out = Vec::new();
@@ -201,6 +237,14 @@ impl Lab {
         self.call_with(action, r#"{"protected":[]}"#)
     }
 
+    /// `status` of the project, with a ticket of its own.
+    fn status(&self) -> Result<Vec<String>, &'static str> {
+        self.send(
+            &["app", "status"],
+            &self.input(Some("app"), Action::Status, r#"{"protected":[]}"#),
+        )
+    }
+
     /// `up` of the two services with `extra` in the plain one.
     fn up_with(&self, extra: &str) -> Result<Vec<String>, &'static str> {
         self.project(&self.services(extra));
@@ -229,8 +273,7 @@ fn e2e_a_project_goes_up_and_down() {
     let lab = Lab::new();
     assert_eq!(lab.call(Action::Start), Err(reason::NOT_UP));
     assert_eq!(lab.call(Action::Up), Ok(strings(&BOTH_RUN)));
-    // `status` needs no ticket.
-    assert_eq!(lab.send(&["app", "status"], b""), Ok(strings(&BOTH_RUN)));
+    assert_eq!(lab.status(), Ok(strings(&BOTH_RUN)));
 
     // The service got its secret both ways, and can make no device.
     let holder = container("holder");
@@ -309,6 +352,122 @@ fn e2e_a_ticket_is_good_for_one_call_it_names() {
 
 #[test]
 #[ignore = "needs the host of scripts/compose-helper-test.sh"]
+fn e2e_status_needs_a_ticket_for_a_target_the_project_serves() {
+    let lab = Lab::new();
+    assert_eq!(lab.call(Action::Up), Ok(strings(&BOTH_RUN)));
+    let list = r#"{"protected":[]}"#;
+    // No ticket at all.
+    assert_eq!(lab.send(&["app", "status"], b""), Err(reason::BAD_INPUT));
+    // A ticket of another target, which the registration does not serve,
+    // on a host and port this host does serve.
+    let other = lab.input_for(
+        "host-b",
+        "host-a.lab",
+        22,
+        Some("app"),
+        Action::Status,
+        list,
+    );
+    assert_eq!(
+        lab.send(&["app", "status"], &other),
+        Err(reason::WRONG_TARGET)
+    );
+    // A ticket for another project, or for another action.
+    let input = lab.input(Some("aa"), Action::Status, list);
+    assert_eq!(
+        lab.send(&["app", "status"], &input),
+        Err(reason::TICKET_MISMATCH)
+    );
+    let input = lab.input(Some("app"), Action::Status, list);
+    assert_eq!(
+        lab.send(&["app", "up"], &input),
+        Err(reason::TICKET_MISMATCH)
+    );
+    // A status ticket is not spent: it changes nothing.
+    assert_eq!(lab.send(&["app", "status"], &input), Ok(strings(&BOTH_RUN)));
+    assert_eq!(lab.send(&["app", "status"], &input), Ok(strings(&BOTH_RUN)));
+    // Nor does it take its list: the one it brought is not the host's, so a
+    // recheck with a lower revision than the status's is still taken.
+    let newer = lab.input(
+        Some("app"),
+        Action::Status,
+        r#"{"protected":["/srv/app/data"]}"#,
+    );
+    assert_eq!(lab.send(&["app", "status"], &newer), Ok(strings(&BOTH_RUN)));
+    lab.rev.store(2, Ordering::Relaxed);
+    let recheck = lab.input(None, Action::Recheck, list);
+    assert_eq!(lab.send(&["--recheck"], &recheck), Ok(vec![]));
+    assert_eq!(sh("docker ps -q | wc -l").trim(), "2");
+}
+
+#[test]
+#[ignore = "needs the host of scripts/compose-helper-test.sh"]
+fn e2e_a_ticket_is_for_a_host_and_port_the_installer_serves() {
+    let lab = Lab::new();
+    let list = r#"{"protected":[]}"#;
+    let up = |host: &str, port: u16| {
+        lab.send(
+            &["app", "up"],
+            &lab.input_for("host-a", host, port, Some("app"), Action::Up, list),
+        )
+    };
+    // The same host on another port, and a host it does not serve.
+    assert_eq!(up("host-a.lab", 2222), Err(reason::WRONG_TARGET));
+    assert_eq!(up("host-c.lab", 22), Err(reason::WRONG_TARGET));
+    assert_eq!(up("Host-a.lab", 22), Err(reason::WRONG_TARGET));
+    // Served on that port too: the files were written through port 22, so
+    // a ticket for 2222 finds no record of them.
+    put(
+        "/etc/ferrowarden-exec/install.conf",
+        format!("{INSTALL_CONF}target host-a.lab 2222\n").as_bytes(),
+        0o644,
+    );
+    assert_eq!(up("host-a.lab", 2222), Err(reason::INPUT_NOT_WRITTEN_HERE));
+    for path in ["/srv/app/.env", "/srv/app/key"] {
+        let content = std::fs::read_to_string(path).unwrap();
+        lab.record_at(path, "host-a.lab", 2222, &content);
+    }
+    assert_eq!(up("host-a.lab", 2222), Ok(strings(&BOTH_RUN)));
+    // A host without the installer's configuration, or with one in the old
+    // form, is not prepared.
+    put(
+        "/etc/ferrowarden-exec/install.conf",
+        b"target host-a.lab\n",
+        0o644,
+    );
+    assert_eq!(lab.status(), Err(reason::HOST_NOT_PREPARED));
+    std::fs::remove_file("/etc/ferrowarden-exec/install.conf").unwrap();
+    assert_eq!(lab.status(), Err(reason::HOST_NOT_PREPARED));
+}
+
+#[test]
+#[ignore = "needs the host of scripts/compose-helper-test.sh"]
+fn e2e_a_writable_bind_must_be_on_a_nosuid_mount() {
+    let lab = Lab::new();
+    // A file system of its own in the directory `plain` writes to, on which
+    // a set-user-ID program would work.
+    sh("mkdir -p /srv/app/data/disk && mount -t tmpfs -o mode=0755 tmpfs /srv/app/data/disk");
+    assert_eq!(lab.call(Action::Up), Err(hostfs::reason::BIND_NOT_NOSUID));
+    assert_eq!(sh("docker ps -aq"), "");
+    sh("mount -o remount,nosuid /srv/app/data/disk");
+    assert_eq!(lab.call(Action::Up), Ok(strings(&BOTH_RUN)));
+    // Remounted without it while the project runs: the next recheck takes
+    // the containers.
+    sh("mount -o remount,suid /srv/app/data/disk");
+    let recheck = lab.send(
+        &["--recheck"],
+        &lab.input(None, Action::Recheck, r#"{"protected":[]}"#),
+    );
+    assert_eq!(
+        recheck,
+        Ok(strings(&["removed app holder", "removed app plain"]))
+    );
+    assert_eq!(sh("docker ps -aq"), "");
+    sh("umount /srv/app/data/disk");
+}
+
+#[test]
+#[ignore = "needs the host of scripts/compose-helper-test.sh"]
 fn e2e_what_would_show_a_secret_is_refused() {
     let lab = Lab::new();
     // Good files, so that only the limit on what Compose reads refuses them.
@@ -333,6 +492,16 @@ fn e2e_what_would_show_a_secret_is_refused() {
         (
             "    env_file: [./unlisted.env]\n",
             docker::reason::RENDER_FAILED,
+        ),
+        // A file of the program directories can be opened, so it is the
+        // check on the inputs that refuses it.
+        (
+            "    env_file: [/usr/lib/os-release]\n",
+            reason::FILE_NOT_REGISTERED,
+        ),
+        (
+            "    label_file: [/usr/lib/os-release]\n",
+            reason::FILE_NOT_REGISTERED,
         ),
         (
             "    extends: {file: ./unlisted.yml, service: x}\n",

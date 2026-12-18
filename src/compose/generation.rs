@@ -45,6 +45,9 @@ pub(crate) struct Record {
     /// before the field) is unreadable, and is treated as one is: nothing
     /// is judged or removed by it.
     pub host: String,
+    /// The SSH port of that host, as the ticket of the `up` or `pull` named
+    /// it: a record of a file is of a host and a port.
+    pub port: u16,
     /// The inputs that were protected then, each as Ferrowarden wrote it.
     pub protected: BTreeSet<String>,
     pub verdict: Verdict,
@@ -232,6 +235,7 @@ mod tests {
             project: "app".into(),
             registration: "target a\n".into(),
             host: "a.lab".into(),
+            port: 22,
             protected: BTreeSet::new(),
             verdict: Verdict::default(),
         }

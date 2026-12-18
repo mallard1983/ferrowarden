@@ -941,8 +941,9 @@ fn the_compose_names_are_those_of_the_ticket() {
     assert_eq!(MAX_COMPOSE_LIST as u64, compose_ticket::MAX_LIST);
     assert_eq!(MAX_COMPOSE_PROJECT, compose_ticket::MAX_PROJECT);
     for word in COMPOSE_ACTIONS {
+        // `status` too: it has a ticket of its own.
         let known = Action::parse(word).map(Action::as_str);
-        assert_eq!(known, (word != COMPOSE_STATUS).then_some(word));
+        assert_eq!(known, Some(word));
     }
     for name in ["a", "app-1", "-a", "a-", "", "A", "a_b", "a.b", "0"] {
         assert_eq!(

@@ -27,7 +27,7 @@ const CHANGES: &str = "a rule for ferrowarden-compose is a write rule, unless it
 pub struct ComposeCall {
     pub project: String,
     /// What to do; `None` is `status`, which changes nothing and needs no
-    /// ticket.
+    /// approval (its ticket names none).
     pub change: Option<Action>,
 }
 

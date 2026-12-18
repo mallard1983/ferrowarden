@@ -114,6 +114,34 @@ fn the_users_of_a_protected_env_file_are_found() {
 }
 
 #[test]
+fn an_env_or_label_file_that_is_not_an_input_is_refused() {
+    let inputs = BTreeSet::from(["/srv/app/x.env", "/srv/app/.env"]);
+    let refused = |named: Value| service_files_are_inputs(&named, &inputs).err().map(|r| r.0);
+    let ok = serde_json::json!({ "services": {
+        "a": { "env_file": [{ "path": "/srv/app/x.env" }, "/srv/app/.env"] },
+        "b": { "label_file": ["/srv/app/x.env"] },
+        "c": { "label_file": "/srv/app/x.env" },
+        "d": {},
+    }});
+    assert_eq!(refused(ok), None);
+    for named in [
+        serde_json::json!({ "services": { "a": { "env_file": [{ "path": "/usr/lib/os-release" }] } } }),
+        serde_json::json!({ "services": { "a": { "env_file": ["/srv/app/y.env"] } } }),
+        serde_json::json!({ "services": { "a": { "label_file": ["/usr/lib/os-release"] } } }),
+        serde_json::json!({ "services": { "a": { "label_file": "/usr/lib/os-release" } } }),
+    ] {
+        assert_eq!(refused(named), Some(reason::FILE_NOT_REGISTERED));
+    }
+    for bad in [
+        serde_json::json!({}),
+        serde_json::json!({ "services": { "a": { "env_file": "/srv/app/x.env" } } }),
+        serde_json::json!({ "services": { "a": { "label_file": [{ "file": "x" }] } } }),
+    ] {
+        assert_eq!(refused(bad), Some(docker::reason::RENDER_FAILED));
+    }
+}
+
+#[test]
 fn a_network_of_the_project_is_labelled_and_an_external_one_is_not() {
     let label = |mut n: Value| label_network(&mut n).map(|()| n["labels"][NETWORK_LABEL].clone());
     for own in [
@@ -198,12 +226,25 @@ fn a_file_counts_as_written_only_for_the_tickets_host() {
     let record = |path: &str, target: &str, byte: u8| written::Written {
         path: path.into(),
         target: target.into(),
+        port: 22,
         sha384: [byte; 48],
     };
     let records = [
         record("/srv/app/.env", "app.example.net", 1),
         record("/srv/app/key", "other.example.net", 2),
     ];
+    let wrote_on =
+        |written: &[written::Written], host: &str, path: &str, sha: Option<&[u8; 48]>| {
+            wrote_on(written, host, 22, path, sha)
+        };
+    // The same host on another port is another machine.
+    assert!(!super::wrote_on(
+        &records,
+        "app.example.net",
+        2222,
+        "/srv/app/.env",
+        None
+    ));
     // Written by a ticket for the ticket's host, with that content.
     assert!(wrote_on(
         &records,
@@ -252,12 +293,14 @@ fn a_generation_is_judged_by_the_records_of_its_own_host() {
         project: "app".into(),
         registration: String::new(),
         host: host.into(),
+        port: 22,
         protected: BTreeSet::from(["/srv/app/.env".to_owned()]),
         verdict: Default::default(),
     };
     let written = [written::Written {
         path: "/srv/app/.env".into(),
         target: "a.lab".into(),
+        port: 22,
         sha384: [1; 48],
     }];
     let inputs = || ["/srv/app/.env", "/srv/app/plain"].into_iter();
@@ -283,6 +326,15 @@ fn a_generation_is_judged_by_the_records_of_its_own_host() {
     assert!(!inputs_still_ours(
         &written,
         &not_then,
+        inputs(),
+        &protected
+    ));
+    // The generation's host on another port has no record of it either.
+    let mut other_port = record("a.lab");
+    other_port.port = 2222;
+    assert!(!inputs_still_ours(
+        &written,
+        &other_port,
         inputs(),
         &protected
     ));

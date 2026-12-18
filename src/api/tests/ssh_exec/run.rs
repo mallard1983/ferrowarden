@@ -77,11 +77,11 @@ async fn lab(wait_secs: u64, script: impl Fn(&Request) -> Reply + Send + Sync + 
         }
         creds.insert(
             "app_token".into(),
-            vec![CredentialEntry::login("t1", &["https://app.lab"])],
+            vec![bound(CredentialEntry::login("t1", &["https://app.lab"]))],
         );
         creds.insert(
             "svc_password".into(),
-            vec![CredentialEntry::login("t2", &["https://svc.lab"])],
+            vec![bound(CredentialEntry::login("t2", &["https://svc.lab"]))],
         );
     }
     fake(&state).set_password("t1", &env_secret);
@@ -516,6 +516,33 @@ async fn a_plan_made_while_an_apply_is_held_does_not_change_the_hash_that_was_ap
         crate::digest::hex(&plan_hash(2))
     );
     again.abort();
+}
+
+#[tokio::test]
+async fn the_approval_of_an_apply_names_the_agent_key_whose_run_made_the_plan() {
+    let lab = lab(WAIT_LONG, planning_wrapper()).await;
+    // Another key makes the plan: recorded, not refused.
+    let (maker_id, maker_token) = make_agent(&lab.s.app, "agent-b").await;
+    let (status, j) = exec_as(&lab.s.app, &maker_token, make_plan_request()).await;
+    assert_eq!(status, StatusCode::OK, "{j}");
+
+    let (app, token) = (lab.s.app.clone(), lab.s.token.clone());
+    let sent = tokio::spawn(async move { exec_as(&app, &token, lab_apply()).await });
+    let open = wait_for_pending(&lab.s.state, 1).await;
+    let plan = open[0].ssh.as_ref().unwrap().plan.as_ref().unwrap();
+    assert_eq!(open[0].key_name, "agent-a", "agent-a asks to apply");
+    assert_eq!(plan.made_with.key_name, "agent-b");
+    assert_eq!(plan.made_with.key_id, maker_id);
+    assert_ne!(plan.made_with.key_id, open[0].key_id);
+    // The admin API's pending view carries it, by id and name.
+    let (status, listed) = admin(&lab.s.app, "GET", "/v1/admin/approvals", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let shown = &listed["pending"][0]["ssh"]["plan"]["made_with_key"];
+    assert_eq!(shown["name"], "agent-b");
+    assert_eq!(shown["id"], maker_id.as_str());
+    // Never a token.
+    assert!(!listed.to_string().contains(&maker_token));
+    sent.abort();
 }
 
 // ── What goes wrong ───────────────────────────────────────────────────────────

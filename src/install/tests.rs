@@ -14,6 +14,7 @@ use crate::ticket::{public_key_raw, MAX_LIFETIME};
 
 const NOW: u64 = 1_800_000_000;
 const TARGET: &str = "app-host";
+const PORT: u16 = 2222;
 
 fn euid() -> u32 {
     // SAFETY: no arguments, cannot fail.
@@ -116,7 +117,7 @@ fn host() -> Host {
         key,
     };
     h.set_conf(&format!(
-        "target {TARGET}\nallow /srv/fw-write\nallow /srv/fw-write-group group fwsvc\n"
+        "target {TARGET} {PORT}\nallow /srv/fw-write\nallow /srv/fw-write-group group fwsvc\n"
     ));
     h
 }
@@ -133,6 +134,7 @@ impl Host {
         aws_lc_rs::rand::fill(&mut ticket_id).unwrap();
         Ticket {
             target: TARGET.into(),
+            port: PORT,
             path: path.into(),
             group: None,
             sha384: Sha384::digest(content).into(),
@@ -331,11 +333,11 @@ fn the_host_must_be_prepared() {
         ),
         (
             "bad conf",
-            Box::new(move |h| h.set_conf("target a\nnonsense\n")),
+            Box::new(move |h| h.set_conf("target a 22\nnonsense\n")),
         ),
         (
             "conf allows /etc",
-            Box::new(move |h| h.set_conf("target app-host\nallow /etc/app\n")),
+            Box::new(move |h| h.set_conf("target app-host 2222\nallow /etc/app\n")),
         ),
         (
             "conf group-writable",
@@ -531,6 +533,24 @@ fn another_target_is_refused() {
 }
 
 #[test]
+fn the_same_host_on_another_port_is_another_target() {
+    let h = host();
+    let mut t = h.ticket("/srv/fw-write/a", b"x");
+    t.port = 22;
+    assert_eq!(refused(h.call(&h.signed(&t), b"x")), reason::WRONG_TARGET);
+    assert_eq!(h.spent_entries(), 0);
+    // Served on both, a ticket for either is taken, and the record says which.
+    h.set_conf(&format!(
+        "target {TARGET} 22\ntarget {TARGET} {PORT}\nallow /srv/fw-write\n"
+    ));
+    h.call(&h.signed(&t), b"x").unwrap();
+    let w = written::lookup(&h.written(), "/srv/fw-write/a")
+        .unwrap()
+        .unwrap();
+    assert_eq!((w.target.as_str(), w.port), (TARGET, 22));
+}
+
+#[test]
 fn paths_outside_the_allowed_directories_are_refused() {
     let h = host();
     for path in [
@@ -581,7 +601,7 @@ fn the_ticket_group_must_be_the_entrys() {
 fn a_group_a_run_user_is_in_is_refused() {
     let h = host();
     mkdir(&h.root.join("srv/fw-write-root"), 0o755);
-    h.set_conf("target app-host\nallow /srv/fw-write group fwwrite\nallow /srv/fw-write-group group nogroup\nallow /srv/fw-write-root group root\n");
+    h.set_conf("target app-host 2222\nallow /srv/fw-write group fwwrite\nallow /srv/fw-write-group group nogroup\nallow /srv/fw-write-root group root\n");
     for (path, group) in [
         ("/srv/fw-write/a", "fwwrite"),
         ("/srv/fw-write-group/a", "nogroup"),
@@ -1484,7 +1504,7 @@ fn host_with_containerd(conf_extra: &str) -> (Host, Config) {
         },
     ];
     h.set_conf(&format!(
-        "target {TARGET}\nallow /srv/fw-write\n{}",
+        "target {TARGET} {PORT}\nallow /srv/fw-write\n{}",
         conf_extra.replace("{containerd}", &containerd.display().to_string())
     ));
     (h, cfg)
@@ -1524,7 +1544,7 @@ fn the_line_without_a_docker_runtime_asked_stops_the_write() {
 fn a_bad_runtime_via_docker_line_is_not_prepared() {
     let h = host();
     h.set_conf(&format!(
-        "target {TARGET}\nallow /srv/fw-write\nruntime-via-docker relative.sock\n"
+        "target {TARGET} {PORT}\nallow /srv/fw-write\nruntime-via-docker relative.sock\n"
     ));
     let t = h.ticket("/srv/fw-write/a", b"x");
     assert_eq!(
@@ -1569,6 +1589,7 @@ fn an_install_leaves_a_record_made_with_the_directory() {
         .unwrap();
     assert_eq!(w.path, "/srv/fw-write/app.conf");
     assert_eq!(w.target, TARGET);
+    assert_eq!(w.port, PORT);
     assert_eq!(w.sha384, Host::sha(content));
     assert_eq!(written::all(&h.written()).unwrap(), vec![w]);
     let file = h

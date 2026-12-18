@@ -325,7 +325,7 @@ Content-Type: application/json
 |---|---|---|
 | `target` | yes | The target's name |
 | `argv` | yes | The program, then its arguments, one array element each. At most 1,024 elements |
-| `stdin` | no | Text for the program's standard input, up to 1 MiB. `{{vault:NAME}}` placeholders in it are replaced just before it is sent |
+| `stdin` | no | Text for the program's standard input, up to 1 MiB. `{{vault:NAME}}` placeholders in it are replaced just before it is sent. Each credential must be bound by the operator to that target |
 | `timeout_secs` | no | 1 to 3,600; default 120 (1,800 for a Compose change). The run is ended when it passes |
 
 There is no `cwd`, `env` or `profile` field and no other: an unknown field is `400`. The working directory and environment come from the **profile** the operator attached to the rule, and you cannot choose it.
@@ -464,6 +464,7 @@ Every refusal is an answer, not a fault to route round. Find the code in the tab
 | `403` `ssh_path_protected` | An argument names a path the target protects (a secrets file, or a file `write-file` wrote) | Do not try to reach the file another way. Tell the user |
 | `403` `protected_container` | The command would reach inside Ferrowarden, its vault or a container of their deployment | Stop. Never held for approval and never allowed |
 | `403` credential not available to this key | Your key's policy does not cover the target's key, or a credential in `stdin` or in the rule's profile | Do not try other names. Tell the user which credential or target you needed |
+| `403` "may not be sent to" (no `code`) | A credential in `stdin` is not bound by the operator to this target. Your key may still use it elsewhere | Do not try another credential or target. Tell the user which credential you needed on which target |
 | `422` `ssh_placeholder_in_argv` | A `{{vault:...}}` or `{{session:...}}` in `argv` | Move the secret to `stdin` |
 | `409` `ssh_rule_needs_write_key` | The rule is a write and the target's key is a read key | Ask the operator for the write target, or to mark the rule a read |
 | `409` `ssh_no_plan` | `apply` needs a recorded plan and there is none | Run the plan command first |

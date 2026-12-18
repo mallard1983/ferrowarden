@@ -101,7 +101,7 @@ use crate::middleware::request_context::RequestContext;
 use crate::policy::KeyPolicy;
 use crate::proxy::url_shape::Marked;
 use crate::sessions::Origin;
-use crate::ssh::plans::PlanOutput;
+use crate::ssh::plans::{MadeWith, PlanOutput};
 use crate::state::{AgentKey, AppState};
 
 /// How often expired approvals, grants and denials are swept.
@@ -484,7 +484,8 @@ impl ShownArgv {
 /// The plan a one-shot approval of a `bind_file` rule is bound to, as the
 /// approver sees it (issue #99): the recorded plan's hash, where and when it
 /// was made, and what the run that made it printed (already scrubbed and
-/// capped by the record, [`crate::ssh::plans`]).
+/// capped by the record, [`crate::ssh::plans`]), and the agent key whose run
+/// made it, which need not be the key that asks to apply it.
 ///
 /// It is shown on the surfaces where `argv` is shown, and nowhere else: the
 /// output can hold anything the plan prints, and `path` is the operator's
@@ -498,6 +499,8 @@ pub struct PlanShown {
     pub sha384: String,
     /// The name of the target whose run made the plan.
     pub made_by: String,
+    /// The agent key whose run made the plan: its id and name.
+    pub made_with: MadeWith,
     pub made_at: DateTime<Utc>,
     pub output: PlanOutput,
 }
@@ -514,6 +517,7 @@ impl PlanShown {
             "path": self.path,
             "sha384": self.sha384,
             "made_by": self.made_by,
+            "made_with_key": { "id": self.made_with.key_id, "name": self.made_with.key_name },
             "made_at": rfc3339(self.made_at),
             "output": output,
         })

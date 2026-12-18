@@ -8,10 +8,17 @@
 //! prepared):
 //!
 //! ```text
-//! target <name>                 (1 or more)
+//! target <host> <port>          (1 or more, each pair once)
 //! allow <absolute dir> [group <name>]
 //! runtime-via-docker <absolute socket path>     (0 or more, each path once)
 //! ```
+//!
+//! A `target` line names a host exactly as the SSH target in Ferrowarden
+//! writes it (its `host`, byte for byte) and the target's SSH port, in
+//! decimal (1 to 65535, no sign and no leading zero). The port is required:
+//! two machines behind one host name on different ports are two hosts, and
+//! a line without it would match either. A ticket is for this host only when
+//! its host and its port are those of one line.
 //!
 //! A path may be written only strictly under an `allow` directory (the
 //! directory itself is not a file to write), and with the group that entry
@@ -41,9 +48,16 @@ pub(crate) struct Allow {
     pub group: Option<String>,
 }
 
+/// One `target` line: a host and its SSH port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Served {
+    pub host: String,
+    pub port: u16,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HostConf {
-    pub targets: Vec<String>,
+    pub targets: Vec<Served>,
     pub allows: Vec<Allow>,
     /// The `runtime-via-docker` sockets.
     pub via_docker: Vec<String>,
@@ -65,6 +79,13 @@ pub(crate) fn name_ok(s: &str, max: usize) -> bool {
     !s.is_empty() && s.len() <= max && s.chars().all(|c| !c.is_control() && c != ':')
 }
 
+/// A port as a `target` line writes it: decimal, 1 to 65535, written as the
+/// number is (no sign, no leading zero).
+fn port(word: &str) -> Option<u16> {
+    let port: u16 = word.parse().ok()?;
+    (port != 0 && port.to_string() == word).then_some(port)
+}
+
 /// Parses the file. `Err` carries nothing: any fault is the same refusal.
 pub(crate) fn parse(text: &str) -> Result<HostConf, ()> {
     let mut targets = Vec::new();
@@ -81,11 +102,19 @@ pub(crate) fn parse(text: &str) -> Result<HostConf, ()> {
         let words: Vec<&str> = raw.split_whitespace().collect();
         match words.as_slice() {
             [] => {}
-            ["target", name] => {
-                if !name_ok(name, crate::ticket::MAX_HOST) || targets.iter().any(|t| t == name) {
+            ["target", host, number] => {
+                let port = port(number).ok_or(())?;
+                if !name_ok(host, crate::ticket::MAX_HOST)
+                    || targets
+                        .iter()
+                        .any(|t: &Served| t.host == *host && t.port == port)
+                {
                     return Err(());
                 }
-                targets.push((*name).to_owned());
+                targets.push(Served {
+                    host: (*host).to_owned(),
+                    port,
+                });
             }
             ["allow", root] => allows.push(allow(root, None)?),
             ["allow", root, "group", group] => allows.push(allow(root, Some(group))?),
@@ -127,8 +156,11 @@ fn allow(root: &str, group: Option<&str>) -> Result<Allow, ()> {
 }
 
 impl HostConf {
-    pub(crate) fn serves(&self, target: &str) -> bool {
-        self.targets.iter().any(|t| t == target)
+    /// Whether a `target` line names this host and this port, exactly.
+    pub(crate) fn serves(&self, host: &str, port: u16) -> bool {
+        self.targets
+            .iter()
+            .any(|t| t.host == host && t.port == port)
     }
 
     /// The entry that covers `path`: the longest root that has it strictly
@@ -151,10 +183,14 @@ mod tests {
     #[test]
     fn parses_targets_allows_comments_and_blank_lines() {
         let c = parse(
-            "# a comment\n\ntarget host-a\ntarget host-b\n   # indented comment\n\t#\nallow /srv/app\n  allow /srv/shared group fwsvc\n",
+            "# a comment\n\ntarget host-a 22\ntarget host-b 2222\n   # indented comment\n\t#\nallow /srv/app\n  allow /srv/shared group fwsvc\n",
         )
         .unwrap();
-        assert_eq!(c.targets, ["host-a", "host-b"]);
+        let served = |host: &str, port| Served {
+            host: host.into(),
+            port,
+        };
+        assert_eq!(c.targets, [served("host-a", 22), served("host-b", 2222)]);
         assert_eq!(
             c.allows,
             [
@@ -177,57 +213,74 @@ mod tests {
             "# only a comment\n",
             "allow /srv/app\n",
             "target\n",
+            // The port is required, and is a port.
+            "target a\n",
             "target a b\n",
-            "target a\ntarget a\n",
-            "target a\nbogus line\n",
-            "target a\nallow\n",
-            "target a\nallow relative\n",
-            "target a\nallow /srv/app/\n",
-            "target a\nallow /srv/../x\n",
-            "target a\nallow /srv/app group\n",
-            "target a\nallow /srv/app grp x\n",
-            "target a\nallow /srv/app group a b\n",
-            "target a\nallow /srv/app group a:b\n",
-            "target a\nallow /srv/app\nallow /srv/app group x\n",
-            "target a\nTarget b\n",
+            "target a 0\n",
+            "target a 65536\n",
+            "target a 022\n",
+            "target a +22\n",
+            "target a -1\n",
+            "target a 22 x\n",
+            "target a:b 22\n",
+            "target a 22\ntarget a 22\n",
+            "target a 22\nbogus line\n",
+            "target a 22\nallow\n",
+            "target a 22\nallow relative\n",
+            "target a 22\nallow /srv/app/\n",
+            "target a 22\nallow /srv/../x\n",
+            "target a 22\nallow /srv/app group\n",
+            "target a 22\nallow /srv/app grp x\n",
+            "target a 22\nallow /srv/app group a b\n",
+            "target a 22\nallow /srv/app group a:b\n",
+            "target a 22\nallow /srv/app\nallow /srv/app group x\n",
+            "target a 22\nTarget b\n",
             // A `#` that does not start a line is not a comment.
             "target a # trailing\n",
-            "target a\nallow /srv/app # trailing\n",
-            "target a\nallow /srv/app#x\n",
+            "target a 22\nallow /srv/app # trailing\n",
+            "target a 22\nallow /srv/app#x\n",
             "target a#b\n",
-            "target a\nallow /srv/app group g#\n",
-            "target a\nallow /srv/app\t#x\n",
+            "target a 22\nallow /srv/app group g#\n",
+            "target a 22\nallow /srv/app\t#x\n",
         ] {
             assert!(parse(bad).is_err(), "{bad:?}");
         }
     }
 
     #[test]
+    fn a_host_may_be_served_on_several_ports() {
+        let c = parse("target a 22\ntarget a 2222\ntarget b 22\n").unwrap();
+        assert!(c.serves("a", 22) && c.serves("a", 2222) && c.serves("b", 22));
+        assert!(!c.serves("b", 2222) && !c.serves("a", 23));
+        assert!(parse("target a 1\ntarget a 65535\n").is_ok());
+    }
+
+    #[test]
     fn runtime_via_docker_lines() {
         let c = parse(
-            "target t\nruntime-via-docker /run/containerd/containerd.sock\nruntime-via-docker /run/crio/crio.sock\n",
+            "target t 22\nruntime-via-docker /run/containerd/containerd.sock\nruntime-via-docker /run/crio/crio.sock\n",
         )
         .unwrap();
         assert_eq!(
             c.via_docker,
             ["/run/containerd/containerd.sock", "/run/crio/crio.sock"]
         );
-        assert!(parse("target t\n").unwrap().via_docker.is_empty());
+        assert!(parse("target t 22\n").unwrap().via_docker.is_empty());
         for bad in [
-            "target t\nruntime-via-docker\n",
-            "target t\nruntime-via-docker relative.sock\n",
-            "target t\nruntime-via-docker /a/b.sock extra\n",
-            "target t\nruntime-via-docker /a/b.sock\nruntime-via-docker /a/b.sock\n",
-            "target t\nruntime-via-docker /a/../b.sock\n",
-            "target t\nruntime-via-docker /a/b.sock/\n",
-            "target t\nruntime-via-docker /\n",
-            "target t\nruntime-via-docker /a/b.sock # c\n",
-            "target t\nRuntime-via-docker /a/b.sock\n",
+            "target t 22\nruntime-via-docker\n",
+            "target t 22\nruntime-via-docker relative.sock\n",
+            "target t 22\nruntime-via-docker /a/b.sock extra\n",
+            "target t 22\nruntime-via-docker /a/b.sock\nruntime-via-docker /a/b.sock\n",
+            "target t 22\nruntime-via-docker /a/../b.sock\n",
+            "target t 22\nruntime-via-docker /a/b.sock/\n",
+            "target t 22\nruntime-via-docker /\n",
+            "target t 22\nruntime-via-docker /a/b.sock # c\n",
+            "target t 22\nRuntime-via-docker /a/b.sock\n",
         ] {
             assert!(parse(bad).is_err(), "{bad:?}");
         }
         // A NUL cannot be in a path.
-        assert!(parse("target t\nruntime-via-docker /a\0b\n").is_err());
+        assert!(parse("target t 22\nruntime-via-docker /a\0b\n").is_err());
     }
 
     #[test]
@@ -251,7 +304,10 @@ mod tests {
             "/boot",
         ] {
             assert!(forbidden_root(bad), "{bad}");
-            assert!(parse(&format!("target t\nallow {bad}\n")).is_err(), "{bad}");
+            assert!(
+                parse(&format!("target t 22\nallow {bad}\n")).is_err(),
+                "{bad}"
+            );
         }
         for ok in [
             "/srv/app",
@@ -263,13 +319,13 @@ mod tests {
             "/optical",
         ] {
             assert!(!forbidden_root(ok), "{ok}");
-            assert!(parse(&format!("target t\nallow {ok}\n")).is_ok(), "{ok}");
+            assert!(parse(&format!("target t 22\nallow {ok}\n")).is_ok(), "{ok}");
         }
     }
 
     #[test]
     fn matching_is_by_component_and_strictly_under() {
-        let c = parse("target t\nallow /srv/app\nallow /srv/app/shared group g\n").unwrap();
+        let c = parse("target t 22\nallow /srv/app\nallow /srv/app/shared group g\n").unwrap();
         assert!(c.entry_for("/srv/app").is_none());
         assert!(c.entry_for("/srv/app/").is_none());
         assert!(c.entry_for("/srv/app2/x").is_none());
@@ -288,8 +344,8 @@ mod tests {
 
     #[test]
     fn serves_only_listed_targets() {
-        let c = parse("target a\ntarget b\n").unwrap();
-        assert!(c.serves("a") && c.serves("b"));
-        assert!(!c.serves("c") && !c.serves("") && !c.serves("A"));
+        let c = parse("target a 22\ntarget b 22\n").unwrap();
+        assert!(c.serves("a", 22) && c.serves("b", 22));
+        assert!(!c.serves("c", 22) && !c.serves("", 22) && !c.serves("A", 22));
     }
 }

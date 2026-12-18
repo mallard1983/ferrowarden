@@ -51,7 +51,8 @@ impl Tree {
             }],
             lists: Vec::new(),
             written: vec!["/srv/app/.env".into()],
-            mounts: Mounts::parse(b"1 0 8:1 / / rw - ext4 x rw\n").unwrap(),
+            // `nosuid`, as a host whose projects may write anywhere must be.
+            mounts: Mounts::parse(b"1 0 8:1 / / rw,nosuid - ext4 x rw\n").unwrap(),
             write_uid: None,
             running: false,
         };
@@ -124,6 +125,54 @@ fn a_directory_of_the_project_passes() {
     mode(&t.at("/srv/app/data"), 0o755);
     mode(&t.at("/srv/app"), 0o700);
     assert!(!t.bind("/srv/app/data", false).unwrap().readable_by_run_user);
+}
+
+#[test]
+fn a_writable_bind_must_be_nosuid_and_so_must_every_mount_under_it() {
+    let mut t = Tree::new();
+    t.dir("/srv/app/data/disk");
+    for (mountinfo, writable_ok) in [
+        // The root itself is not `nosuid`.
+        ("1 0 8:1 / / rw,relatime - ext4 x rw\n", false),
+        // A mount of its own that is.
+        (
+            "1 0 8:1 / / rw - ext4 x rw\n2 1 8:2 / /srv/app/data rw,nosuid,nodev - ext4 y rw\n",
+            true,
+        ),
+        // A mount under it that is not.
+        (
+            "1 0 8:1 / / rw,nosuid - ext4 x rw\n2 1 8:2 / /srv/app/data/disk rw - ext4 y rw\n",
+            false,
+        ),
+        // `nosuid` of the file system is not the mount's.
+        ("1 0 8:1 / / rw - ext4 x rw,nosuid\n", false),
+    ] {
+        t.mounts = Mounts::parse(mountinfo.as_bytes()).unwrap();
+        let writable = t.bind("/srv/app/data", false).err();
+        if writable_ok {
+            assert_eq!(writable, None, "{mountinfo}");
+        } else {
+            assert_eq!(writable, Some(reason::BIND_NOT_NOSUID), "{mountinfo}");
+        }
+        // Read-only, it does not matter.
+        assert!(t.bind("/srv/app/data", true).is_ok(), "{mountinfo}");
+        // A recheck of a running project asks too.
+        t.running = true;
+        assert_eq!(
+            t.bind("/srv/app/data", false).err(),
+            writable,
+            "{mountinfo}"
+        );
+        t.running = false;
+    }
+    // A file is no different from a directory.
+    t.file("/srv/app/data/f", 0o644);
+    t.mounts = Mounts::parse(b"1 0 8:1 / / rw - ext4 x rw\n").unwrap();
+    assert_eq!(
+        t.bind("/srv/app/data/f", false).err(),
+        Some(reason::BIND_NOT_NOSUID)
+    );
+    assert!(t.bind("/srv/app/data/f", true).is_ok());
 }
 
 #[test]

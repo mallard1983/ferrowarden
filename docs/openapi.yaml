@@ -1033,7 +1033,7 @@ paths:
           $ref: "#/components/responses/SshTargetNotFound"
         "409":
           description: |
-            `ssh_write_needs_write_key` (the target's key is a read key); `ssh_write_limit` (the host has as many written paths as it may: 512); `ssh_write_refused` (the host's installer refused the file: the `reason` in the message is one of its fixed codes, such as `path_not_allowed`, `group_refused`, `wrong_target`, `ticket_spent` or `host_not_prepared`; nothing was written, and the path stays recorded); `ssh_target_disabled`; `ssh_target_changed`; `key_changed`.
+            `ssh_write_needs_write_key` (the target's key is a read key); `ssh_write_limit` (the host has as many written paths as it may: 512); `ssh_refused` with `reason` `target_busy` or `unsettled` (the wrapper on the host ran nothing; try again later; nothing was sent to the installer); `ssh_write_refused` (the host's installer refused the file: the `reason` in the message is one of its fixed codes, such as `path_not_allowed`, `group_refused`, `wrong_target`, `ticket_spent` or `host_not_prepared`; nothing was written, and the path stays recorded); `ssh_target_disabled`; `ssh_target_changed`; `key_changed`.
           headers:
             X-Request-Id:
               $ref: "#/components/headers/XRequestId"
@@ -3489,7 +3489,7 @@ components:
           type: object
           description: |
             The plan the approval is bound to: a one-shot of a rule with `bind_file` only (never a grant), and only to the approver, as `argv` is. Never in an event, a notification or a metric.
-          required: [path, sha384, made_by, made_at, output]
+          required: [path, sha384, made_by, made_with_key, made_at, output]
           properties:
             path:
               type: string
@@ -3500,6 +3500,15 @@ components:
             made_by:
               type: string
               description: The name of the target whose run made the plan.
+            made_with_key:
+              type: object
+              description: The agent key whose run made the plan, which need not be the key asking to apply it.
+              required: [id, name]
+              properties:
+                id:
+                  type: string
+                name:
+                  type: string
             made_at:
               type: string
               format: date-time

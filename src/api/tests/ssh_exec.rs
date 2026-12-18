@@ -51,6 +51,35 @@ const GIT_KEY_HELD_ITEM: &str = "git_deploy_key_held";
 /// applies it from.
 const PLAN_PATH: &str = "/srv/plans/main.tfplan";
 
+/// Every target of these tests that takes stdin. An item the agent puts in
+/// stdin must hold `ssh://<target name>` among its URIs, so the items of the
+/// setups are bound to all of them; the tests of the binding drop it.
+const STDIN_TARGETS: &[&str] = &[
+    "docker1-ro",
+    "docker1-rw",
+    "docker1-read",
+    "docker1-rw-2222",
+    "clash",
+    "win-stdin",
+    "lab-ro",
+    "lab-rw",
+    "lab-redact",
+];
+
+/// `entry`, bound to every target of [`STDIN_TARGETS`].
+fn bound(mut entry: CredentialEntry) -> CredentialEntry {
+    bind(&mut entry);
+    entry
+}
+
+fn bind(entry: &mut CredentialEntry) {
+    if entry.kind != crate::vault::model::ItemKind::SshKey {
+        for t in STDIN_TARGETS {
+            entry.uris.push(format!("ssh://{t}"));
+        }
+    }
+}
+
 fn fake(state: &AppState) -> &FakeVault {
     match &*state.vault {
         crate::vault::ActiveVault::Fake(f) => f,
@@ -134,6 +163,7 @@ async fn setup_waiting(wait_secs: u64) -> Setup {
         let mut creds = state.credentials.write().await;
         for entry in creds.values_mut().flatten() {
             entry.has_username = entry.kind == crate::vault::model::ItemKind::Login;
+            bind(entry);
         }
     }
     // Were either asked for, the fake would count it.
@@ -985,7 +1015,7 @@ async fn the_approval_list_of_an_event_is_bounded_and_counts_what_it_left_out() 
     {
         let mut creds = s.state.credentials.write().await;
         for i in 0..100 {
-            let mut entry = CredentialEntry::login(&format!("i{i}"), &["https://x.lab"]);
+            let mut entry = bound(CredentialEntry::login(&format!("i{i}"), &["https://x.lab"]));
             entry.approval_required = true;
             creds.insert(format!("held_{i:03}"), vec![entry]);
         }
@@ -1022,7 +1052,7 @@ async fn the_largest_event_of_a_matched_request_fits_one_datagram() {
     {
         let mut creds = s.state.credentials.write().await;
         for (i, name) in names.iter().enumerate() {
-            let mut entry = CredentialEntry::login(&format!("i{i}"), &["https://x.lab"]);
+            let mut entry = bound(CredentialEntry::login(&format!("i{i}"), &["https://x.lab"]));
             entry.approval_required = true;
             creds.insert(name.clone(), vec![entry]);
         }
@@ -1085,7 +1115,10 @@ async fn many_placeholders_are_listed_in_order_up_to_the_event_limit_and_all_che
         for i in 0..100 {
             creds.insert(
                 format!("item_{i:03}"),
-                vec![CredentialEntry::login(&format!("i{i}"), &["https://x.lab"])],
+                vec![bound(CredentialEntry::login(
+                    &format!("i{i}"),
+                    &["https://x.lab"],
+                ))],
             );
         }
     }
@@ -1666,8 +1699,8 @@ async fn an_item_the_credential_map_does_not_give_is_refused_like_a_forward() {
         creds.insert(
             "registry_token".into(),
             vec![
-                CredentialEntry::login("a", &["https://x.lab"]),
-                CredentialEntry::login("b", &["https://x.lab"]),
+                bound(CredentialEntry::login("a", &["https://x.lab"])),
+                bound(CredentialEntry::login("b", &["https://x.lab"])),
             ],
         );
         creds.insert("vault_rw".into(), vec![CredentialEntry::ssh_key("sk")]);
@@ -2510,7 +2543,7 @@ async fn an_event_naming_many_grants_and_many_credentials_fits_one_datagram() {
     {
         let mut creds = s.state.credentials.write().await;
         for (i, name) in names.iter().enumerate() {
-            let mut entry = CredentialEntry::login(&format!("g{i}"), &["https://x.lab"]);
+            let mut entry = bound(CredentialEntry::login(&format!("g{i}"), &["https://x.lab"]));
             entry.approval_required = true;
             creds.insert(name.clone(), vec![entry]);
         }
@@ -3020,7 +3053,7 @@ async fn an_approval_request_with_many_long_names_fits_one_datagram() {
     {
         let mut creds = s.state.credentials.write().await;
         for (i, name) in names.iter().enumerate() {
-            let mut entry = CredentialEntry::login(&format!("g{i}"), &["https://x.lab"]);
+            let mut entry = bound(CredentialEntry::login(&format!("g{i}"), &["https://x.lab"]));
             entry.approval_required = true;
             creds.insert(name.clone(), vec![entry]);
         }
@@ -3513,9 +3546,13 @@ fn make_plan(s: &Setup, on: &str, hash: u8, stdout: crate::ssh::exec::Stream) {
             strict_kex: true,
         },
     };
+    let made_with = crate::ssh::plans::MadeWith {
+        key_id: "key-plan-1".into(),
+        key_name: "plan-maker".into(),
+    };
     s.state
         .plans
-        .record(&target, &rule, &outcome, chrono::Utc::now());
+        .record(&target, &rule, &outcome, &made_with, chrono::Utc::now());
 }
 
 fn plan_text(body: &str) -> crate::ssh::exec::Stream {
@@ -3588,6 +3625,8 @@ async fn a_plan_made_on_the_read_target_is_applied_on_the_write_target_of_the_sa
     assert_eq!(shown["path"], PLAN_PATH);
     assert_eq!(shown["sha384"], hash_hex(7).as_str());
     assert_eq!(shown["made_by"], "docker1-ro");
+    assert_eq!(shown["made_with_key"]["name"], "plan-maker");
+    assert_eq!(shown["made_with_key"]["id"], "key-plan-1");
     assert!(shown["made_at"].is_string());
     assert_eq!(shown["output"]["kind"], "text");
     assert_eq!(shown["output"]["text"], PLAN_MARKER);
@@ -4165,4 +4204,86 @@ async fn a_git_key_outside_a_window_or_unreadable_refuses_the_command() {
         assert!(!j.to_string().contains(GIT_KEY_ITEM), "{j}");
         assert_vault_untouched(&s);
     }
+}
+
+// ── A stdin item is bound to the target ───────────────────────────────────────
+
+/// `registry_token` with these URIs and nothing else.
+async fn set_registry_uris(s: &Setup, uris: &[&str]) {
+    let mut entry = CredentialEntry::login("r1", uris);
+    entry.has_username = true;
+    s.state
+        .credentials
+        .write()
+        .await
+        .insert("registry_token".into(), vec![entry]);
+}
+
+fn stdin_read() -> serde_json::Value {
+    json!({ "target": "docker1-ro", "argv": ["tf", "in"], "stdin": "{{vault:registry_token}}" })
+}
+
+#[tokio::test]
+async fn a_stdin_item_not_bound_to_the_target_is_403_with_no_code_and_asks_nobody() {
+    // Bound to its HTTP API only, and bound to another target: the same answer.
+    for uris in [
+        &["https://registry.lab"][..],
+        &["https://registry.lab", "ssh://docker1-rw"][..],
+        &["ssh://docker1-ro.evil"][..],
+    ] {
+        let s = setup_short().await;
+        set_registry_uris(&s, uris).await;
+        let (status, j) = exec(&s, stdin_read()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uris:?}: {j}");
+        assert!(j.get("code").is_none(), "no code, as a forward's: {j}");
+        let message = j["error"].as_str().unwrap();
+        assert!(
+            message.contains("registry_token") && message.contains("ssh://docker1-ro"),
+            "{message}"
+        );
+        let e = one_event(&s.state);
+        assert_eq!(e["event"]["reason"], "credential_host_not_allowed");
+        assert_eq!(e["http"]["response"]["status_code"], 403);
+        // Refused before the approval gate: nobody was asked, nothing fetched.
+        assert!(details(&e).get("approval_required").is_none(), "{e}");
+        assert_eq!(s.state.approvals.counts(chrono::Utc::now()), (0, 0));
+        assert!(events_of(&s.state, "approval_requested").is_empty());
+        assert_vault_untouched(&s);
+    }
+}
+
+#[tokio::test]
+async fn a_stdin_item_bound_to_the_target_passes_the_check() {
+    // The name in any letter case, with a trailing `/`, next to other URIs.
+    for uris in [
+        &["https://registry.lab", "ssh://docker1-ro"][..],
+        &["SSH://Docker1-RO/"][..],
+    ] {
+        let s = setup_short().await;
+        set_registry_uris(&s, uris).await;
+        // Held by the target's key, which carries `ferrowarden_approval`: the
+        // binding let it through to the gate.
+        let (_, view) = held(&s, &s.token, stdin_read()).await;
+        assert_eq!(view.ssh.as_ref().unwrap().target, "docker1-ro");
+    }
+}
+
+#[tokio::test]
+async fn an_item_of_a_profile_needs_no_binding() {
+    let s = setup_short().await;
+    // `free`'s item is bound to an HTTP API only: the operator chose it.
+    s.state.credentials.write().await.insert(
+        "vault_ro".into(),
+        vec![CredentialEntry::login("v1", &["https://vault.lab"])],
+    );
+    let (_, view) = held(
+        &s,
+        &s.token,
+        json!({ "target": "docker1-ro", "argv": ["tf", "plan"] }),
+    )
+    .await;
+    assert_eq!(view.ssh.as_ref().unwrap().profile.as_deref(), Some("free"));
+    assert!(events_of(&s.state, "ssh_exec")
+        .iter()
+        .all(|e| e["event"]["reason"] != "credential_host_not_allowed"));
 }

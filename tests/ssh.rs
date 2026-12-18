@@ -587,15 +587,20 @@ async fn a_read_rule_runs_on_the_read_target_and_the_event_records_it() {
     assert!(!text.contains("fw-work-line"), "the event holds the output");
 }
 
+/// The target of the stdin test: the seeded login `test_ssh_stdin_secret` is
+/// bound to `ssh://` and this name, as a credential in stdin must be.
+const STDIN_TARGET: &str = "e2e-stdin";
+
 /// A secret that a request puts in `stdin` and that the command prints comes
 /// back as `[REDACTED]`, and so does one that the profile puts in the command's
-/// environment: the output is scrubbed before it is returned.
+/// environment: the output is scrubbed before it is returned. A credential in
+/// stdin must be bound to the target; one in the profile's `env` need not be.
 #[tokio::test]
 async fn a_vault_secret_in_stdin_or_in_the_profile_env_is_redacted_from_the_output() {
     let Some(env) = Env::load().await else { return };
-    let name = format!("e2e-redact-{}", unique());
+    let name = STDIN_TARGET;
     env.target(
-        &name,
+        name,
         false,
         json!([
             { "allow": "cat", "kind": "read", "stdin": true, "profile": "p" },
@@ -607,15 +612,30 @@ async fn a_vault_secret_in_stdin_or_in_the_profile_env_is_redacted_from_the_outp
         } } }),
     )
     .await;
-    let stdin_value = seeded_password("test_api_token");
+    let stdin_value = seeded_password("test_ssh_stdin_secret");
     let env_value = seeded_password("test_bearer");
+
+    // An item bound to an HTTP host only is never piped into a command.
+    let (status, j, _) = env
+        .exec(&json!({
+            "target": name,
+            "argv": ["cat"],
+            "stdin": "{{vault:test_api_token}}\n",
+        }))
+        .await;
+    assert_eq!(status, 403, "an unbound stdin item was not refused");
+    assert!(j.get("code").is_none(), "the refusal has a code");
+    assert!(
+        !j.to_string().contains(&seeded_password("test_api_token")),
+        "the value came back"
+    );
 
     // `cat` prints what it was given.
     let (status, j, id) = env
         .exec(&json!({
             "target": name,
             "argv": ["cat"],
-            "stdin": "{{vault:test_api_token}}\n",
+            "stdin": "{{vault:test_ssh_stdin_secret}}\n",
         }))
         .await;
     // No response in a message here: if the scrub failed, it holds the value.
@@ -646,7 +666,7 @@ async fn a_vault_secret_in_stdin_or_in_the_profile_env_is_redacted_from_the_outp
     }
     let e = env.ssh_event(&id).await;
     let creds = e["ferrowarden"]["credentials"].to_string();
-    assert!(creds.contains("test_api_token") && creds.contains("test_bearer"));
+    assert!(creds.contains("test_ssh_stdin_secret") && creds.contains("test_bearer"));
 }
 
 /// A write rule on the write target is held for an approver, runs after the
@@ -1331,6 +1351,8 @@ async fn the_compose_helper_gets_the_protected_paths_and_an_approved_call() {
         json!([
             { "allow": "ferrowarden-compose app up" },
             { "allow": "ferrowarden-compose other up" },
+            { "allow": "ferrowarden-compose app status" },
+            { "allow": "ferrowarden-compose elsewhere status" },
         ]),
         json!({ "protected_paths": [first] }),
     )
@@ -1371,6 +1393,21 @@ async fn the_compose_helper_gets_the_protected_paths_and_an_approved_call() {
         assert_eq!(d["compose_project"], project);
         assert_eq!(d["compose_action"], "up");
         assert_eq!(d["compose_result"], answer);
+    }
+
+    // A `status` has a ticket of its own, for this target: the helper gets
+    // as far as Docker for the project registered for it, and refuses one
+    // registered for another target only (docker/ssh-target.Dockerfile).
+    for (project, answer) in [("app", "docker_unavailable"), ("elsewhere", "wrong_target")] {
+        let (status, j, _) = env
+            .exec_approved(json!({
+                "target": COMPOSE_TARGET,
+                "argv": ["ferrowarden-compose", project, "status"],
+            }))
+            .await;
+        assert_eq!(status, 200, "{j}");
+        assert_eq!(j["stdout"], format!("refused {answer}\n"), "{j}");
+        assert_eq!(j["exit_code"], 1, "{j}");
     }
 
     // Any other words are no rule's, the helper's own `--recheck` included.

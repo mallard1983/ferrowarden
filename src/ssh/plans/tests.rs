@@ -85,6 +85,13 @@ fn text(body: &str) -> Stream {
     }
 }
 
+fn maker() -> MadeWith {
+    MadeWith {
+        key_id: "key-1".into(),
+        key_name: "agent-a".into(),
+    }
+}
+
 fn at(secs: i64) -> DateTime<Utc> {
     DateTime::from_timestamp(1_700_000_000 + secs, 0).unwrap()
 }
@@ -101,12 +108,14 @@ fn a_finished_plan_run_is_recorded_under_host_port_and_path() {
         &t,
         &rule(Some("/plans/x")),
         &outcome(text("plan out"), Some(7)),
+        &maker(),
         at(0),
     );
     let got = store.latest("t.lab", 22, "/plans/x", live(&t)).unwrap();
     assert_eq!(got.sha384, [7; SHA384_LEN]);
     assert_eq!((got.target.as_str(), got.made_at), ("ro", at(0)));
     assert_eq!(got.target_version, t.version());
+    assert_eq!(got.made_with, maker());
     assert_eq!(
         got.output,
         PlanOutput::Text {
@@ -128,6 +137,7 @@ fn a_plan_made_on_one_target_is_found_for_another_of_the_same_host() {
         &ro,
         &rule(Some("/plans/x")),
         &outcome(text("p"), Some(1)),
+        &maker(),
         at(0),
     );
     // The lookup is by host, port and path; the target that made it is what must still be live.
@@ -139,8 +149,8 @@ fn a_later_run_replaces_the_record() {
     let store = PlanStore::default();
     let t = target("ro");
     let r = rule(Some("/plans/x"));
-    store.record(&t, &r, &outcome(text("one"), Some(1)), at(0));
-    store.record(&t, &r, &outcome(text("two"), Some(2)), at(5));
+    store.record(&t, &r, &outcome(text("one"), Some(1)), &maker(), at(0));
+    store.record(&t, &r, &outcome(text("two"), Some(2)), &maker(), at(5));
     assert_eq!(store.len(), 1);
     let got = store.latest("t.lab", 22, "/plans/x", live(&t)).unwrap();
     assert_eq!(got.sha384, [2; SHA384_LEN]);
@@ -155,12 +165,19 @@ fn nothing_is_recorded_without_a_hash_or_without_makes_bind_file() {
         &t,
         &rule(Some("/plans/x")),
         &outcome(text("p"), None),
+        &maker(),
         at(0),
     );
-    store.record(&t, &rule(None), &outcome(text("p"), Some(1)), at(0));
+    store.record(
+        &t,
+        &rule(None),
+        &outcome(text("p"), Some(1)),
+        &maker(),
+        at(0),
+    );
     let mut applies = rule(None);
     applies.bind_file = Some("/plans/x".into());
-    store.record(&t, &applies, &outcome(text("p"), Some(1)), at(0));
+    store.record(&t, &applies, &outcome(text("p"), Some(1)), &maker(), at(0));
     assert_eq!(store.len(), 0);
 }
 
@@ -169,8 +186,8 @@ fn a_failed_record_does_not_remove_the_earlier_one() {
     let store = PlanStore::default();
     let t = target("ro");
     let r = rule(Some("/plans/x"));
-    store.record(&t, &r, &outcome(text("one"), Some(1)), at(0));
-    store.record(&t, &r, &outcome(text("two"), None), at(1));
+    store.record(&t, &r, &outcome(text("one"), Some(1)), &maker(), at(0));
+    store.record(&t, &r, &outcome(text("two"), None), &maker(), at(1));
     let got = store.latest("t.lab", 22, "/plans/x", live(&t)).unwrap();
     assert_eq!(got.sha384, [1; SHA384_LEN]);
 }
@@ -184,10 +201,10 @@ fn binary_and_empty_output_keep_no_text() {
         body: "AAEC".into(),
         base64: true,
     };
-    store.record(&t, &r, &outcome(binary, Some(1)), at(0));
+    store.record(&t, &r, &outcome(binary, Some(1)), &maker(), at(0));
     let got = store.latest("t.lab", 22, "/plans/x", live(&t)).unwrap();
     assert_eq!(got.output, PlanOutput::Binary);
-    store.record(&t, &r, &outcome(text(""), Some(2)), at(1));
+    store.record(&t, &r, &outcome(text(""), Some(2)), &maker(), at(1));
     let got = store.latest("t.lab", 22, "/plans/x", live(&t)).unwrap();
     assert_eq!(got.output, PlanOutput::Empty);
 }
@@ -233,6 +250,7 @@ fn only_stdout_is_kept() {
         &t,
         &rule(Some("/plans/x")),
         &outcome(text("out"), Some(1)),
+        &maker(),
         at(0),
     );
     let got = store.latest("t.lab", 22, "/plans/x", live(&t)).unwrap();
@@ -254,7 +272,7 @@ fn the_oldest_record_is_evicted_past_the_cap() {
         let path = format!("/plans/{i}");
         let mut r = rule(Some(&path));
         r.makes_bind_file = Some(path);
-        store.record(&t, &r, &outcome(text("p"), Some(1)), at(i as i64));
+        store.record(&t, &r, &outcome(text("p"), Some(1)), &maker(), at(i as i64));
     }
     assert_eq!(store.len(), MAX_PLANS);
     assert!(store.latest("t.lab", 22, "/plans/0", live(&t)).is_none());
@@ -272,6 +290,7 @@ fn a_record_of_a_changed_target_is_ignored_and_dropped() {
         &old,
         &rule(Some("/plans/x")),
         &outcome(text("p"), Some(1)),
+        &maker(),
         at(0),
     );
     // The same name with another policy has another version.
@@ -291,6 +310,7 @@ fn a_record_of_a_deleted_target_is_ignored() {
         &t,
         &rule(Some("/plans/x")),
         &outcome(text("p"), Some(1)),
+        &maker(),
         at(0),
     );
     assert!(store.latest("t.lab", 22, "/plans/x", |_| None).is_none());
@@ -310,6 +330,7 @@ fn debug_shows_the_length_of_the_output_and_not_the_text() {
         &t,
         &rule(Some("/plans/x")),
         &outcome(text("the secret-looking plan"), Some(1)),
+        &maker(),
         at(0),
     );
     let got = store.latest("t.lab", 22, "/plans/x", live(&t)).unwrap();
@@ -324,4 +345,24 @@ fn output_the_run_already_cut_is_marked_cut() {
         panic!("not text");
     };
     assert!(cut);
+}
+
+#[test]
+fn the_record_names_the_key_whose_run_made_it_and_the_next_one_replaces_it() {
+    let store = PlanStore::default();
+    let t = target("ro");
+    let r = rule(Some("/plans/x"));
+    store.record(&t, &r, &outcome(text("one"), Some(1)), &maker(), at(0));
+    let other = MadeWith {
+        key_id: "key-2".into(),
+        key_name: "agent-b".into(),
+    };
+    // Another key's plan of the same file is recorded, not refused, and the
+    // record says whose it is.
+    store.record(&t, &r, &outcome(text("two"), Some(2)), &other, at(1));
+    let got = store.latest("t.lab", 22, "/plans/x", live(&t)).unwrap();
+    assert_eq!(got.sha384, [2; SHA384_LEN]);
+    assert_eq!(got.made_with, other);
+    // Debug output names the key, as events do.
+    assert!(format!("{got:?}").contains("agent-b"));
 }

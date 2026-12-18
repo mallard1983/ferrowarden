@@ -185,6 +185,8 @@ fn plan_row(p: &approvals::PlanShown) -> PlanRow {
         path: p.path.clone(),
         sha384: p.sha384.clone(),
         made_by: p.made_by.clone(),
+        key_name: p.made_with.key_name.clone(),
+        key_id: p.made_with.key_id.clone(),
         made_at: fmt_time(p.made_at),
         has_output,
         output,

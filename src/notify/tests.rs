@@ -3108,6 +3108,10 @@ fn an_ssh_prompt_for_a_plan_never_holds_the_plan_its_output_or_its_path() {
         path: "/srv/PLAN_PATH_MARKER/main.tfplan".into(),
         sha384: "ab".repeat(48),
         made_by: "docker1-ro".into(),
+        made_with: crate::ssh::plans::MadeWith {
+            key_id: "key-plan-1".into(),
+            key_name: "plan-maker".into(),
+        },
         made_at: chrono::Utc::now(),
         output: PlanOutput::Text {
             text: "PLAN_OUTPUT_MARKER_88 destroys the database".into(),

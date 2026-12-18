@@ -304,6 +304,7 @@ async fn a_write_is_held_then_sent_as_a_ticket_and_the_content_with_the_value_in
     // The ticket verifies under the install key and says what was approved.
     let t = w.ticket(0);
     assert_eq!(t.target, HOST, "the ticket names the host");
+    assert_eq!(t.port, w.server.port, "and the target's port");
     assert_eq!(t.path, path);
     assert_eq!(t.group, None);
     assert_eq!(t.size, content.len() as u64);
@@ -1257,17 +1258,10 @@ async fn the_credentials_binding_and_the_plan_are_read_in_one_go() {
         .unwrap();
     let placeholders = template_placeholders_of("{{vault:app_db}}");
     // Bound: the plan is made from the same read.
-    let fields = crate::api::ssh_exec::approval_fields_bound(
-        &w.state,
-        &target,
-        &placeholders,
-        None,
-        &[],
-        None,
-        true,
-    )
-    .await
-    .unwrap();
+    let fields =
+        crate::api::ssh_exec::approval_fields(&w.state, &target, &placeholders, None, &[], None)
+            .await
+            .unwrap();
     assert!(fields.stdin_plan.is_some());
     // The binding dropped (as a refresh of the map can): refused by the very
     // call that would make the plan, with no plan.
@@ -1278,31 +1272,13 @@ async fn the_credentials_binding_and_the_plan_are_read_in_one_go() {
             vec![CredentialEntry::login("d1", &["https://moved.lab"])],
         );
     }
-    let refused = crate::api::ssh_exec::approval_fields_bound(
-        &w.state,
-        &target,
-        &placeholders,
-        None,
-        &[],
-        None,
-        true,
-    )
-    .await;
+    let refused =
+        crate::api::ssh_exec::approval_fields(&w.state, &target, &placeholders, None, &[], None)
+            .await;
     assert!(matches!(
         refused,
         Err(crate::error::FerroError::CredentialHostNotAllowed { .. })
     ));
-    // A forward-style call asks nothing of the binding.
-    assert!(crate::api::ssh_exec::approval_fields(
-        &w.state,
-        &target,
-        &placeholders,
-        None,
-        &[],
-        None
-    )
-    .await
-    .is_ok());
 }
 
 fn template_placeholders_of(

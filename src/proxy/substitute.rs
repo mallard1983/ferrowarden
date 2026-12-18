@@ -373,9 +373,11 @@ fn entry_and_fetch<'a>(
 
 /// Check phase for the placeholders of an SSH run (stdin and the environment
 /// of a profile): each item is there, one only, without re-prompt, not an SSH
-/// key, and holds the value selected. There is no URL to bind a credential
-/// to: the key's policy decides which credentials a run may use, and the
-/// approval gate decides the rest. Pure, like [`check_credentials`].
+/// key, and holds the value selected. There is no URL to check here: the
+/// binding of an agent-supplied placeholder (stdin, a `write-file`'s content)
+/// to `ssh://<target>` is checked by the caller under the same read of the
+/// map, and a profile's items are the operator's choice. Pure, like
+/// [`check_credentials`].
 pub fn check_credentials_for_ssh(
     placeholders: &BTreeSet<Placeholder>,
     credentials: &CredentialMap,

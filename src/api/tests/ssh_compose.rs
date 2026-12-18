@@ -233,17 +233,44 @@ async fn a_change_is_held_then_sent_as_a_ticket_with_the_hosts_protected_paths()
 }
 
 #[tokio::test]
-async fn status_takes_no_ticket() {
+async fn status_has_a_ticket_of_its_own_that_names_no_approval() {
     let c = co(|_| says("ok\nservice web running healthy -\n")).await;
     let (status, j) = c.run("status").await;
     assert_eq!(status, StatusCode::OK, "{j}");
-    let seen = c.server.seen.requests.lock().unwrap();
-    let call = seen[0].compose.as_ref().unwrap();
+    {
+        let seen = c.server.seen.requests.lock().unwrap();
+        let call = seen[0].compose.as_ref().unwrap();
+        assert_eq!(
+            (call.action.as_str(), call.project.as_deref()),
+            ("status", Some("app"))
+        );
+    }
+    let (t, list) = c.ticket(0);
+    assert_eq!((t.target.as_str(), t.action), ("co", Action::Status));
+    assert_eq!(t.project.as_deref(), Some("app"));
+    assert_eq!(t.approval_id, None);
+    assert_eq!((t.host.as_str(), t.port), (HOST, c.server.port));
+    assert_eq!(list, json!({ "protected": ["/srv/a", "/srv/b"] }));
+    // The rule is held here, as any rule of a write key is, but the ticket
+    // names no approval: the helper needs none for a status.
+    // The helper does not take a status's list: it stands for no recheck.
+    assert_eq!(c.shown().await["state"], "pending");
+}
+
+#[tokio::test]
+async fn without_an_install_key_there_is_no_status() {
+    let c = co(|_| says("ok\n")).await;
+    c.state.set_install_key(None);
+    let (status, j) = c.run("status").await;
     assert_eq!(
-        (call.action.as_str(), call.project.as_deref()),
-        ("status", Some("app"))
+        (status, j["code"].as_str()),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("ssh_compose_unavailable")
+        ),
+        "{j}"
     );
-    assert!(call.ticket.is_empty() && call.list.is_empty());
+    assert_eq!(c.sent(), 0);
 }
 
 #[tokio::test]

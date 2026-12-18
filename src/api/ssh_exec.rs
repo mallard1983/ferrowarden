@@ -52,8 +52,11 @@
 //!     that decides whether the request is held for a person's approval. A
 //!     card item (stdin or the profile) needs approval on every use, as for
 //!     a forward: it has a cap of `0`, so the request is a one-shot. An
-//!     item the map does not hold is refused as a forward refuses it. The
-//!     decision is recorded in the event;
+//!     item the map does not hold is refused as a forward refuses it. Each
+//!     item of stdin must hold `ssh://<target name>` among its URIs (403, no
+//!     code, reason `credential_host_not_allowed`), as a `write-file`
+//!     template's must: the agent chose it, so it goes only where the
+//!     operator bound it. The decision is recorded in the event;
 //! 11. when the decision says so, the **approval gate**
 //!     ([`approvals::gate_ssh`], kind `ssh_exec`): the request is held, and
 //!     answered `approval_pending`, `approval_denied` or
@@ -840,7 +843,13 @@ async fn admit(
     let outcome = result?;
     // A run that made the plan file leaves the plan for the next request that
     // applies it. Nothing is recorded for a run that returned no hash.
-    state.plans.record(&target, matched, &outcome, Utc::now());
+    state.plans.record(
+        &target,
+        matched,
+        &outcome,
+        &crate::ssh::plans::MadeWith::of(agent),
+        Utc::now(),
+    );
     Ok(outcome)
 }
 
@@ -1012,6 +1021,16 @@ const TARGET_KEY_SUFFIX: &str = " (target key)";
 /// forward refuses it (unknown, ambiguous, re-prompt on, an SSH key used as a
 /// placeholder, or a value the item does not hold), and the refusal names what
 /// the agent knows: a placeholder it sent, else the target or the profile.
+///
+/// Every entry of each item of `stdin` (the placeholders the agent sent: an
+/// exec's stdin, a `write-file`'s content) must also hold `ssh://<target
+/// name>` among its URIs: a credential goes only to the target the operator
+/// bound it to, as a forward's goes only to its host. Without it a key that
+/// may use a token bound to some API could pipe it into a read command and
+/// read it back encoded. The items of a profile's `env`, the target's key and
+/// the git key are chosen by the operator and are not checked. The binding
+/// is read under the same guard as the rest, so what is checked and what the
+/// plan fetches are one snapshot of the map.
 pub(super) async fn approval_fields(
     state: &Arc<AppState>,
     target: &Target,
@@ -1019,23 +1038,6 @@ pub(super) async fn approval_fields(
     profile: Option<&str>,
     profile_items: &[Placeholder],
     git_key: Option<&str>,
-) -> FerroResult<Fields> {
-    approval_fields_bound(state, target, stdin, profile, profile_items, git_key, false).await
-}
-
-/// [`approval_fields`], and when `bound` is set every entry of each item of
-/// `stdin` must also hold `ssh://<target name>` among its URIs (a
-/// `write-file`: a credential goes only to the target the operator bound it
-/// to). The binding is read under the same guard as the rest, so what is
-/// checked and what the plan fetches are one snapshot of the map.
-pub(super) async fn approval_fields_bound(
-    state: &Arc<AppState>,
-    target: &Target,
-    stdin: &BTreeSet<Placeholder>,
-    profile: Option<&str>,
-    profile_items: &[Placeholder],
-    git_key: Option<&str>,
-    bound: bool,
 ) -> FerroResult<Fields> {
     // The map is cleared when the vault locks: nothing can be said then.
     if state.is_locked().await {
@@ -1056,21 +1058,19 @@ pub(super) async fn approval_fields_bound(
     );
     fields.keep_key(&credentials, &target.key);
     for p in stdin {
-        if bound {
-            if let Some(entries) = credentials.get(&p.item) {
-                if entries
-                    .iter()
-                    .any(|e| !super::ssh_write_file::bound_to(&e.uris, &target.name))
-                {
-                    return Err(FerroError::CredentialHostNotAllowed {
-                        name: p.label(),
-                        host: target.host.clone(),
-                        reason: format!(
-                            "the item is not bound to SSH target {}: its URIs must hold ssh://{}",
-                            target.name, target.name
-                        ),
-                    });
-                }
+        if let Some(entries) = credentials.get(&p.item) {
+            if entries
+                .iter()
+                .any(|e| !super::ssh_write_file::bound_to(&e.uris, &target.name))
+            {
+                return Err(FerroError::CredentialHostNotAllowed {
+                    name: p.label(),
+                    host: target.host.clone(),
+                    reason: format!(
+                        "the item is not bound to SSH target {}: its URIs must hold ssh://{}",
+                        target.name, target.name
+                    ),
+                });
             }
         }
         let item = item_field(&credentials, target, p, &p.label())?;

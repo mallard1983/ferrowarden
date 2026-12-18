@@ -356,8 +356,9 @@ impl HostLists {
     }
 }
 
-/// The call as the wrapper gets it, with its ticket. `project` and
-/// `approval_id` are there for every action but a recheck.
+/// The call as the wrapper gets it, with its ticket. `project` is there for
+/// every action but a recheck, `approval_id` for every action but a recheck
+/// and a status.
 pub fn signed_call(
     target: &Target,
     action: Action,
@@ -369,9 +370,11 @@ pub fn signed_call(
     let now = u64::try_from(Utc::now().timestamp()).unwrap_or(0);
     let ticket = ComposeTicket {
         target: target.name.clone(),
-        // What write-file puts in an install ticket's `target`, so a file it
-        // wrote is recorded under the same value the helper looks for.
+        // What write-file puts in an install ticket's `target` and `port`, so
+        // a file it wrote is recorded under the same values the helper looks
+        // for, and the helper finds them among the installer's `target` lines.
         host: target.host.clone(),
+        port: target.port,
         action,
         project: project.map(str::to_owned),
         list_sha384: list.sha384,

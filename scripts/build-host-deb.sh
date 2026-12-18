@@ -2,13 +2,17 @@
 # Build the ferrowarden-host .deb: the three host programs and the directories
 # they keep their state in (docs/ferrowarden-exec.md, docs/cicd.md).
 #
-#   scripts/build-host-deb.sh VERSION TARGET BINDIR OUTDIR
+#   [THIRD_PARTY_LICENSES=FILE] scripts/build-host-deb.sh VERSION TARGET BINDIR OUTDIR
 #
 #   VERSION  the Cargo.toml version, for example 0.5.0
 #   TARGET   x86_64-unknown-linux-musl or aarch64-unknown-linux-musl
 #   BINDIR   the directory holding ferrowarden-exec, ferrowarden-install and
 #            ferrowarden-compose (target/<target>/release)
 #   OUTDIR   where ferrowarden-host_VERSION_ARCH.deb is written
+#   THIRD_PARTY_LICENSES  the notices of the crates the programs are built
+#            from, written by cargo-about for this target (the release workflow
+#            does); THIRD-PARTY-LICENSES at the top of the repository when not
+#            set. The package is not built without it.
 #
 # Needs dpkg-deb, which the release runners have. It makes no user and writes
 # no sudoers entry, and it ships no file under /etc: those stay the operator's
@@ -45,6 +49,8 @@ for bin in ferrowarden-exec ferrowarden-install ferrowarden-compose; do
   [ -f "${bindir}/${bin}" ] || { echo "missing ${bindir}/${bin}" >&2; exit 1; }
 done
 command -v dpkg-deb >/dev/null || { echo "dpkg-deb is needed" >&2; exit 1; }
+notices="${THIRD_PARTY_LICENSES:-${root}/THIRD-PARTY-LICENSES}"
+[ -s "$notices" ] || { echo "missing or empty ${notices} (cargo about generate, see docs/verifying-releases.md)" >&2; exit 1; }
 
 if [ -z "${SOURCE_DATE_EPOCH:-}" ]; then
   SOURCE_DATE_EPOCH="$(git -C "$root" log -1 --format=%ct 2>/dev/null || true)"
@@ -92,6 +98,7 @@ install -d -m 0755 "${pkg}/usr/share/doc/ferrowarden-host"
   cat "${root}/LICENSE"
 } > "${pkg}/usr/share/doc/ferrowarden-host/copyright"
 chmod 0644 "${pkg}/usr/share/doc/ferrowarden-host/copyright"
+install -m 0644 "$notices" "${pkg}/usr/share/doc/ferrowarden-host/THIRD-PARTY-LICENSES"
 
 install -d -m 0755 "${pkg}/DEBIAN"
 install -m 0755 "${static}/postinst" "${pkg}/DEBIAN/postinst"

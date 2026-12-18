@@ -326,7 +326,7 @@ POST /v1/ssh/exec
       "truncated": false, "duration_ms": 412, "timed_out": false, "ended_cleanly": true }
 ```
 
-A `200` means the command ran: read `exit_code`. To log the host in to a registry, the secret goes on stdin as a placeholder, never in `argv`:
+A `200` means the command ran: read `exit_code`. To log the host in to a registry, the secret goes on stdin as a placeholder, never in `argv` (the operator must have bound `registry_token` to `docker1-rw`, or the answer is `403` with no `code`):
 
 ```
 POST /v1/ssh/exec

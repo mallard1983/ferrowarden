@@ -6,14 +6,18 @@
 //! can never stand in for each other: they differ in magic and in the context
 //! that goes in front of what is signed.
 //!
-//! The ticket names the target (by name) and its host (the value an install
-//! ticket's `target` holds, which is what the installer records a written
-//! file under), the action and the project, and binds the
-//! protected list that follows it on stdin by its SHA-384, its size and its
-//! revision. The helper keeps the newest list of each target, so a changed
+//! The ticket names the target (by name), its host and its SSH port (the
+//! values an install ticket's `target` and `port` hold, which is what the
+//! installer records a written file under, and which the helper finds among
+//! the installer's own `target` lines), the action and the project, and binds
+//! the protected list that follows it on stdin by its SHA-384, its size and
+//! its revision. The helper keeps the newest list of each target, so a changed
 //! list reaches a host with the next ticket, and `recheck` (which nobody
 //! approves, and which names no project) is how it reaches one that has no
-//! change to make.
+//! change to make. `status` (which nobody approves either, and which changes
+//! nothing) has a ticket too, so that a run of one target cannot read a
+//! project registered for another; the helper checks its list against the
+//! ticket but does not take it, and does not spend the ticket.
 //!
 //! This file depends on `std`, `thiserror` and `aws-lc-rs` only, and on
 //! nothing else in this crate (not even the install ticket), so the server
@@ -35,16 +39,17 @@
 //! | tag  | name        | value |
 //! |------|-------------|-------|
 //! | 0x01 | target      | the target's name, UTF-8, 1 to [`MAX_TARGET`] bytes, no control characters |
-//! | 0x02 | action      | one of the words of [`Action`]: `up`, `down`, `pull`, `start`, `stop`, `restart`, `recheck` |
+//! | 0x02 | action      | one of the words of [`Action`]: `up`, `down`, `pull`, `start`, `stop`, `restart`, `recheck`, `status` |
 //! | 0x03 | project     | the project's name ([`valid_project`]). Present for every action but `recheck`, and absent for `recheck` |
 //! | 0x04 | list_sha384 | 48 bytes: the SHA-384 of the protected list that follows the ticket |
 //! | 0x05 | list_size   | `u64`: the list's length, 1 to [`MAX_LIST`] |
 //! | 0x06 | list_rev    | `u64`: the list's revision, which only grows; a host keeps the highest it has seen |
-//! | 0x07 | ticket_id   | 16 random bytes; a ticket is good for one use, by this id |
+//! | 0x07 | ticket_id   | 16 random bytes; a ticket is good for one use, by this id (a `status` ticket is not spent: it changes nothing, so using it again within its life shows only what it already lets one see) |
 //! | 0x08 | not_before  | `u64`, unix seconds |
 //! | 0x09 | expires     | `u64`, unix seconds, after `not_before` by at most [`MAX_LIFETIME`] seconds |
-//! | 0x0a | approval_id | UTF-8, 1 to [`MAX_APPROVAL_ID`] bytes: the host's log can name the approval; nothing reads it. Present for every action but `recheck`, which nobody approves, and absent for `recheck` |
-//! | 0x0b | host        | the target's host, exactly as the install ticket carries it (`ssh_write_file` puts the same value in an install ticket's `target`): UTF-8, 1 to [`MAX_HOST`] bytes (the same limit as target validation and the install ticket), no control characters. A file the installer wrote on this host is recorded under it |
+//! | 0x0a | approval_id | UTF-8, 1 to [`MAX_APPROVAL_ID`] bytes: the host's log can name the approval; nothing reads it. Present for every action but `recheck` and `status`, which nobody approves, and absent for those two |
+//! | 0x0b | host        | the target's host, exactly as the install ticket carries it (`ssh_write_file` puts the same value in an install ticket's `target`): UTF-8, 1 to [`MAX_HOST`] bytes (the same limit as target validation and the install ticket), no control characters. A file the installer wrote on this host is recorded under it and `port` |
+//! | 0x0c | port        | `u16`, 1 to 65535: the target's SSH port, as the install ticket carries it. The helper requires `host` and `port` together to be one of the installer's `target` lines |
 //!
 //! The signature is ML-DSA-87 over [`SIGN_CONTEXT`] followed by everything
 //! before `sig_len` (the magic, the version, `body_len` and the body), and is
@@ -101,6 +106,7 @@ const TAG_NOT_BEFORE: u8 = 0x08;
 const TAG_EXPIRES: u8 = 0x09;
 const TAG_APPROVAL_ID: u8 = 0x0a;
 const TAG_HOST: u8 = 0x0b;
+const TAG_PORT: u8 = 0x0c;
 
 /// Why a ticket was not accepted. Each maps to the reason code
 /// `ferrowarden-compose` prints ([`TicketError::reason`]); none carries any
@@ -147,6 +153,9 @@ pub enum Action {
     /// remove what no longer passes. It changes nothing a person would want
     /// to approve, so it names no project and carries no approval.
     Recheck,
+    /// Say what the project's containers are doing. It changes nothing, so
+    /// it carries no approval, and the helper does not spend it.
+    Status,
 }
 
 impl Action {
@@ -160,6 +169,7 @@ impl Action {
             Self::Stop => "stop",
             Self::Restart => "restart",
             Self::Recheck => "recheck",
+            Self::Status => "status",
         }
     }
 
@@ -174,6 +184,7 @@ impl Action {
             "stop" => Self::Stop,
             "restart" => Self::Restart,
             "recheck" => Self::Recheck,
+            "status" => Self::Status,
             _ => return None,
         })
     }
@@ -185,8 +196,10 @@ pub struct ComposeTicket {
     pub target: String,
     /// The target's host, as an install ticket's `target` carries it. A
     /// protected input counts as written here only if the installer recorded
-    /// it under this exact value.
+    /// it under this exact value and [`Self::port`].
     pub host: String,
+    /// The target's SSH port, 1 to 65535.
+    pub port: u16,
     pub action: Action,
     /// `Some` for every action but `recheck`; `None` for `recheck`.
     pub project: Option<String>,
@@ -196,7 +209,7 @@ pub struct ComposeTicket {
     pub ticket_id: [u8; 16],
     pub not_before: u64,
     pub expires: u64,
-    /// `Some` for every action but `recheck`; `None` for `recheck`.
+    /// `Some` for every action but `recheck` and `status`; `None` for those.
     pub approval_id: Option<String>,
 }
 
@@ -247,6 +260,7 @@ impl ComposeTicket {
             put(&mut body, TAG_APPROVAL_ID, approval_id.as_bytes());
         }
         put(&mut body, TAG_HOST, self.host.as_bytes());
+        put(&mut body, TAG_PORT, &self.port.to_be_bytes());
         body
     }
 
@@ -374,6 +388,15 @@ fn u64_of(value: &[u8]) -> Result<u64, TicketError> {
     Ok(u64::from_be_bytes(b))
 }
 
+/// A port: two bytes, not 0.
+fn port_of(value: &[u8]) -> Result<u16, TicketError> {
+    let b: [u8; 2] = value.try_into().map_err(|_| TicketError::Malformed)?;
+    match u16::from_be_bytes(b) {
+        0 => Err(TicketError::Malformed),
+        port => Ok(port),
+    }
+}
+
 /// Parses the body's fields and checks every bound.
 fn parse_body(body: &[u8]) -> Result<ComposeTicket, TicketError> {
     let mut target = None;
@@ -387,6 +410,7 @@ fn parse_body(body: &[u8]) -> Result<ComposeTicket, TicketError> {
     let mut expires = None;
     let mut approval_id = None;
     let mut host = None;
+    let mut port = None;
 
     let mut cur = Cursor { data: body };
     while !cur.data.is_empty() {
@@ -409,6 +433,7 @@ fn parse_body(body: &[u8]) -> Result<ComposeTicket, TicketError> {
             TAG_EXPIRES => expires.replace(u64_of(value)?).is_some(),
             TAG_APPROVAL_ID => approval_id.replace(text(value)?).is_some(),
             TAG_HOST => host.replace(text(value)?).is_some(),
+            TAG_PORT => port.replace(port_of(value)?).is_some(),
             _ => return Err(TicketError::Malformed),
         };
         if seen {
@@ -432,17 +457,21 @@ fn parse_body(body: &[u8]) -> Result<ComposeTicket, TicketError> {
     {
         return Err(bad());
     }
-    // `recheck` is the one action that has no project and no approval; every
-    // other action has both. Nothing in between.
+    // `recheck` is the one action that has no project and no approval;
+    // `status` has a project and no approval; every other action has both.
+    // Nothing in between.
     match (action, project, approval_id) {
         (Action::Recheck, None, None) => {}
         (Action::Recheck, _, _) => return Err(bad()),
+        (Action::Status, Some(p), None) if valid_project(p) => {}
+        (Action::Status, _, _) => return Err(bad()),
         (_, Some(p), Some(a)) if valid_project(p) && plain_name(a, MAX_APPROVAL_ID) => {}
         _ => return Err(bad()),
     }
     Ok(ComposeTicket {
         target: target.to_owned(),
         host: host.to_owned(),
+        port: port.ok_or_else(bad)?,
         action,
         project: project.map(str::to_owned),
         list_sha384: list_sha384.ok_or_else(bad)?,
@@ -474,6 +503,7 @@ mod tests {
         ComposeTicket {
             target: "app-host".into(),
             host: "app.example.net".into(),
+            port: 2222,
             action: Action::Up,
             project: Some("app".into()),
             list_sha384,
@@ -490,6 +520,14 @@ mod tests {
         ComposeTicket {
             action: Action::Recheck,
             project: None,
+            approval_id: None,
+            ..ticket()
+        }
+    }
+
+    fn status() -> ComposeTicket {
+        ComposeTicket {
+            action: Action::Status,
             approval_id: None,
             ..ticket()
         }
@@ -572,6 +610,8 @@ mod tests {
         }
         let t = recheck();
         assert_eq!(verify(&t.encode_signed(&k), &k), Ok(t));
+        let t = status();
+        assert_eq!(verify(&t.encode_signed(&k), &k), Ok(t));
     }
 
     #[test]
@@ -584,11 +624,12 @@ mod tests {
             Action::Stop,
             Action::Restart,
             Action::Recheck,
+            Action::Status,
         ] {
             assert_eq!(Action::parse(a.as_str()), Some(a));
         }
         for bad in [
-            "", "UP", "Up", "up ", " up", "status", "logs", "exec", "upp", "u\0p",
+            "", "UP", "Up", "up ", " up", "Status", "logs", "exec", "upp", "u\0p",
         ] {
             assert_eq!(Action::parse(bad), None, "{bad:?}");
         }
@@ -652,11 +693,49 @@ mod tests {
     #[test]
     fn the_host_round_trips_and_is_signed() {
         let k = key();
-        for t in [ticket(), recheck()] {
+        for t in [ticket(), recheck(), status()] {
             assert_eq!(verify(&t.encode_signed(&k), &k).unwrap().host, t.host);
             let b = with_field(&t, TAG_HOST, b"other.example.net".to_vec(), &k);
             assert_ne!(verify(&b, &k).unwrap().host, t.host);
         }
+    }
+
+    #[test]
+    fn port_bounds_and_signed() {
+        let k = key();
+        for t in [ticket(), recheck(), status()] {
+            for ok in [1u16, 22, 65535] {
+                let b = with_field(&t, TAG_PORT, ok.to_be_bytes().to_vec(), &k);
+                assert_eq!(verify(&b, &k).unwrap().port, ok);
+            }
+            for bad in [vec![0, 0], Vec::new(), vec![22], vec![0, 0, 22]] {
+                let b = with_field(&t, TAG_PORT, bad, &k);
+                assert_eq!(verify(&b, &k), Err(TicketError::Malformed));
+            }
+            // The body's last field, and signed.
+            let mut b = t.encode_signed(&k);
+            let body_len = u32::from_be_bytes(b[6..10].try_into().unwrap()) as usize;
+            assert_eq!(b[8 + body_len..10 + body_len], 2222u16.to_be_bytes());
+            b[9 + body_len] ^= 1;
+            assert_eq!(verify(&b, &k), Err(TicketError::BadSignature));
+        }
+    }
+
+    #[test]
+    fn status_has_a_project_and_no_approval() {
+        let k = key();
+        let t = status();
+        assert_eq!(
+            verify(&without_field(&t, TAG_PROJECT, &k), &k),
+            Err(TicketError::Malformed)
+        );
+        let b = with_field(&t, TAG_APPROVAL_ID, b"approval-1".to_vec(), &k);
+        assert_eq!(verify(&b, &k), Err(TicketError::Malformed));
+        let b = with_field(&t, TAG_PROJECT, b"-bad".to_vec(), &k);
+        assert_eq!(verify(&b, &k), Err(TicketError::Malformed));
+        // And no change carries none.
+        let b = with_field(&t, TAG_ACTION, b"up".to_vec(), &k);
+        assert_eq!(verify(&b, &k), Err(TicketError::Malformed));
     }
 
     #[test]
@@ -666,7 +745,7 @@ mod tests {
         for bad in [
             Vec::new(),
             b"UP".to_vec(),
-            b"status".to_vec(),
+            b"logs".to_vec(),
             b"up\0".to_vec(),
             vec![0xff],
         ] {
@@ -807,10 +886,11 @@ mod tests {
     #[test]
     fn every_required_field_is_required() {
         let k = key();
-        for t in [ticket(), recheck()] {
+        for t in [ticket(), recheck(), status()] {
             for tag in [
                 TAG_TARGET,
                 TAG_HOST,
+                TAG_PORT,
                 TAG_ACTION,
                 TAG_LIST_SHA384,
                 TAG_LIST_SIZE,
@@ -829,7 +909,7 @@ mod tests {
     fn unknown_and_duplicate_tags_are_refused() {
         let k = key();
         let t = ticket();
-        for tag in [0x00, 0x0c, 0x7f, 0xff] {
+        for tag in [0x00, 0x0d, 0x7f, 0xff] {
             let mut f = fields(&t);
             f.push((tag, vec![1]));
             let b = sign_body(&body_of(&f), &k);
@@ -847,6 +927,7 @@ mod tests {
             TAG_EXPIRES,
             TAG_APPROVAL_ID,
             TAG_HOST,
+            TAG_PORT,
         ] {
             let mut f = fields(&t);
             let again = f.iter().find(|(t, _)| *t == tag).unwrap().clone();
