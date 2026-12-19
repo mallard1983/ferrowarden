@@ -22,14 +22,20 @@ NOTES_DIR = "docs/release-notes"
 # GitHub's limit on the text of a release, in characters.
 MAX_CHARS = 125_000
 
-# Code is matched first, so that a link written inside it is left as it is.
+# Code is matched first, so that a link written inside it is left as it is. An
+# image is matched before a link, so that an image inside a link is one.
 TOKEN = re.compile(
-    r"(?P<code>^```.*?^```|`[^`\n]+`)"
-    r"|(?P<open>(?P<bang>!?)\[[^\]]*\]\()(?P<link>[^)\s]+)"
-    r"|(?P<attr>\b(?:src|href)=\")(?P<url>[^\"]+)",
+    r"(?P<code>^[ \t]*(?P<fence>`{3,}|~{3,}).*?(?:^[ \t]*(?P=fence)[`~]*[ \t]*$|\Z)|`[^`\n]+`)"
+    r"|(?P<image>!\[[^\[\]]*\]\(\s*<?)(?P<image_url>[^)\s>]+)"
+    r"|(?P<link>\]\(\s*<?)(?P<link_url>[^)\s>]+)"
+    r"|(?P<ref>^ {0,3}\[(?!\^)[^\]\n]+\]:\s*<?)(?P<ref_url>[^\s>]+)"
+    r"|(?P<set>\bsrcset=(?P<q1>[\"']))(?P<set_urls>.*?)(?=(?P=q1))"
+    r"|(?P<attr>\b(?P<name>src|href)=(?P<q2>[\"']))(?P<attr_url>.*?)(?=(?P=q2))",
     re.DOTALL | re.MULTILINE,
 )
 ABSOLUTE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:|#|//")
+# A reference does not say whether an image or a link uses it: its file does.
+IMAGE_FILE = re.compile(r"\.(?:png|svg|gif|jpe?g|webp)$", re.IGNORECASE)
 
 
 def git(*args):
@@ -39,29 +45,47 @@ def git(*args):
     return result.stdout.decode("utf-8")
 
 
-def rewrite(text, tag, files):
-    """`text` with full URLs, and the relative targets that are not in `files`."""
+def rewrite(text, tag, files, dirs):
+    """`text` with full URLs, and the relative targets the tag does not hold."""
     missing = []
 
     def full(target, image):
         if ABSOLUTE.match(target):
             return target
-        path, hash_, anchor = target.partition("#")
+        path, rest = re.fullmatch(r"([^?#]*)(.*)", target, re.DOTALL).groups()
         path = posixpath.normpath(posixpath.join(NOTES_DIR, path))
-        if path not in files:
+        if path not in files and (image or path not in dirs):
             missing.append(target)
         if image:
-            return f"https://raw.githubusercontent.com/{REPO}/{tag}/{path}"
-        return f"https://github.com/{REPO}/blob/{tag}/{path}{hash_}{anchor}"
+            return f"https://raw.githubusercontent.com/{REPO}/{tag}/{path}{rest}"
+        kind = "tree" if path in dirs else "blob"
+        return f"https://github.com/{REPO}/{kind}/{tag}/{path}{rest}"
+
+    def candidate(m):
+        return m[1] + full(m[2], True) + m[3]
 
     def replace(m):
         if m["code"]:
             return m["code"]
+        if m["image"]:
+            return m["image"] + full(m["image_url"], True)
         if m["link"]:
-            return m["open"] + full(m["link"], bool(m["bang"]))
-        return m["attr"] + full(m["url"], m["attr"].startswith("src"))
+            return m["link"] + full(m["link_url"], False)
+        if m["ref"]:
+            url = m["ref_url"]
+            return m["ref"] + full(url, bool(IMAGE_FILE.search(re.split(r"[?#]", url)[0])))
+        if m["set"]:
+            # Candidates are "URL [descriptor]", separated by commas.
+            urls = re.sub(r"(\s*)([^\s,]+)([^,]*)", candidate, m["set_urls"])
+            return m["set"] + urls
+        return m["attr"] + full(m["attr_url"], m["name"] == "src")
 
     return TOKEN.sub(replace, text), missing
+
+
+def entries(ref, *options):
+    out = git("ls-tree", "-r", "-z", "--full-tree", "--name-only", *options, ref)
+    return set(filter(None, out.split("\0")))
 
 
 def main():
@@ -71,8 +95,8 @@ def main():
     if not re.fullmatch(r"v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?", tag):
         sys.exit(f"release-notes: {tag!r} is not a release tag (vX.Y.Z)")
     ref = f"refs/tags/{tag}"
-    files = set(git("ls-tree", "-r", "-z", "--full-tree", "--name-only", ref).split("\0"))
-    text, missing = rewrite(git("show", f"{ref}:{NOTES_DIR}/{tag}.md"), tag, files)
+    files, dirs = entries(ref), entries(ref, "-d") | {"."}
+    text, missing = rewrite(git("show", f"{ref}:{NOTES_DIR}/{tag}.md"), tag, files, dirs)
     if missing:
         sys.exit(f"release-notes: not in {tag}: {', '.join(missing)}")
     if len(text) > MAX_CHARS:

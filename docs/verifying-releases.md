@@ -139,7 +139,7 @@ To cut `vX.Y.Z`:
 4. Check the draft (the files, and one archive with the commands above), set its text from the release notes, read it on the draft's page, and publish it. The notes link to other files by relative path, which breaks on a release page, so do not paste them: [`scripts/release-notes.py`](../scripts/release-notes.py) writes a copy with full URLs at the tag, and stops if a link names a file the tag does not hold.
 
    ```sh
-   python3 scripts/release-notes.py vX.Y.Z notes.md
+   python3 scripts/release-notes.py vX.Y.Z notes.md &&
    gh release edit vX.Y.Z --notes-file notes.md
    ```
 
