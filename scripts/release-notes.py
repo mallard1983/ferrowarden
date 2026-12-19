@@ -16,6 +16,7 @@ import posixpath
 import re
 import subprocess
 import sys
+from urllib.parse import unquote
 
 REPO = "mallard1983/ferrowarden"
 NOTES_DIR = "docs/release-notes"
@@ -26,13 +27,16 @@ MAX_CHARS = 125_000
 # image is matched before a link, so that an image inside a link is one.
 TOKEN = re.compile(
     r"(?P<code>^[ \t]*(?P<fence>`{3,}|~{3,}).*?(?:^[ \t]*(?P=fence)[`~]*[ \t]*$|\Z)|`[^`\n]+`)"
-    r"|(?P<image>!\[[^\[\]]*\]\(\s*<?)(?P<image_url>[^)\s>]+)"
-    r"|(?P<link>\]\(\s*<?)(?P<link_url>[^)\s>]+)"
+    r"|(?P<image>!\[[^\[\]]*\]\(\s*<?)(?P<image_url>(?:[^()\s<>]|\([^()\s<>]*\))+)"
+    r"|(?P<link>\]\(\s*<?)(?P<link_url>(?:[^()\s<>]|\([^()\s<>]*\))+)"
     r"|(?P<ref>^ {0,3}\[(?!\^)[^\]\n]+\]:\s*<?)(?P<ref_url>[^\s>]+)"
     r"|(?P<set>\bsrcset=(?P<q1>[\"']))(?P<set_urls>.*?)(?=(?P=q1))"
     r"|(?P<attr>\b(?P<name>src|href)=(?P<q2>[\"']))(?P<attr_url>.*?)(?=(?P=q2))",
     re.DOTALL | re.MULTILINE,
 )
+# "URL [descriptor]", separated by commas. A URL ends at a space or at a comma
+# before one, so it may hold commas.
+CANDIDATE = re.compile(r"([\s,]*)([^\s,]\S*?)(,+(?=\s|$)|\s+[^,]*(?:,|$)|$)")
 ABSOLUTE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:|#|//")
 # A reference does not say whether an image or a link uses it: its file does.
 IMAGE_FILE = re.compile(r"\.(?:png|svg|gif|jpe?g|webp)$", re.IGNORECASE)
@@ -54,11 +58,12 @@ def rewrite(text, tag, files, dirs):
             return target
         path, rest = re.fullmatch(r"([^?#]*)(.*)", target, re.DOTALL).groups()
         path = posixpath.normpath(posixpath.join(NOTES_DIR, path))
-        if path not in files and (image or path not in dirs):
+        name = unquote(path)
+        if name not in files and (image or name not in dirs):
             missing.append(target)
         if image:
             return f"https://raw.githubusercontent.com/{REPO}/{tag}/{path}{rest}"
-        kind = "tree" if path in dirs else "blob"
+        kind = "tree" if name in dirs else "blob"
         return f"https://github.com/{REPO}/{kind}/{tag}/{path}{rest}"
 
     def candidate(m):
@@ -75,9 +80,7 @@ def rewrite(text, tag, files, dirs):
             url = m["ref_url"]
             return m["ref"] + full(url, bool(IMAGE_FILE.search(re.split(r"[?#]", url)[0])))
         if m["set"]:
-            # Candidates are "URL [descriptor]", separated by commas.
-            urls = re.sub(r"(\s*)([^\s,]+)([^,]*)", candidate, m["set_urls"])
-            return m["set"] + urls
+            return m["set"] + CANDIDATE.sub(candidate, m["set_urls"])
         return m["attr"] + full(m["attr_url"], m["name"] == "src")
 
     return TOKEN.sub(replace, text), missing
