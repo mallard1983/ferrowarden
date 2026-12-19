@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format is based on 
 
 ## [Unreleased]
 
+### Fixed
+
+- **The text of a GitHub release is made from the release notes by a script.** Pasting it left relative links and the banner broken on the release page. `scripts/release-notes.py` writes the notes of a tag with full URLs at that tag, and stops if, as GitHub renders them, a link is still relative or names a file the tag does not hold ([verifying-releases.md](docs/verifying-releases.md#for-maintainers-cutting-a-release)). The banner path in the 0.5.0 notes is corrected, and the documentation test now checks the links and images of every page in `docs/`, not only those of the index.
+
 ## [0.5.0] — 2026-12-18
 
 ### Added
