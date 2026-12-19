@@ -4,7 +4,7 @@
 
 ## Goal
 
-An agent can read what only root can read on a host, such as a root-only log or the firewall's rules, by the name root gave that read. It can't learn anything else from the host, and that includes the secrets of a vault running on it.
+An agent can read what only root can read on a host, such as a root-only log or the kernel's messages, by the name root gave that read. It can't learn anything else from the host, and that includes the secrets of a vault running on it.
 
 "Done" means three things: every attack in the tables below is a test that fails without its control, the open items at the end are tested too, and an independent review has found no way through.
 
@@ -13,16 +13,16 @@ An agent can read what only root can read on a host, such as a root-only log or 
 | Question | Decision |
 |---|---|
 | What may be read | Files, and kernel state through one named extra power at a time |
-| Approval | Follows the target's key, as for every other run: free on a read target, held where the key needs approval. Every call has a signed single-use ticket either way. (An earlier comment on #106 said "approved run".) |
+| Approval | Follows the target's key, with [the decision every other read rule gets](../ssh-security.md#the-approval-decision-and-the-hold), unchanged: held when the target's key item needs approval, or when the agent key's `approval` patterns match it. Otherwise free. Every call has a signed single-use ticket either way. (An earlier comment on #106 said "approved run".) |
 | Arguments | Root writes the whole command on the host. A part may be a choice from a list root also writes. The agent never supplies free text |
 | The host that runs Ferrowarden or the vault | Allowed. The two existing root helpers stay barred from it |
 
 ## How a call works
 
 1. Root defines a read on the host, in `/etc/ferrowarden-exec/reads/<name>.conf`.
-2. An operator allows it on a target with a rule, such as `ferrowarden-read nginx-log lines=*`.
-3. The agent calls `POST /v1/ssh/exec` with the argv `ferrowarden-read nginx-log lines=200 log=error.log`.
-4. Ferrowarden matches the rule, holds the call if the key needs approval, and signs a ticket for exactly this read and these choices.
+2. An operator allows it on a target with a rule of `kind = "read"`, such as `ferrowarden-read nginx-log * error.log`. A `*` is exactly one argument, as in every rule, so this one lets the agent choose the number of lines but not the log.
+3. The agent calls `POST /v1/ssh/exec` with the argv `ferrowarden-read nginx-log 200 error.log`.
+4. Ferrowarden matches the rule, makes the approval decision, and signs a ticket for exactly this read and these choices.
 5. `ferrowarden-exec` starts `sudo -n /usr/local/sbin/ferrowarden-read` and passes the request and the ticket on its stdin.
 6. `ferrowarden-read` checks the ticket, builds the view, and runs the command in it as root.
 7. The output goes back through the wrapper's limits, and through Ferrowarden's scrubbing and redaction, like any other run's.
@@ -46,7 +46,7 @@ allow  /var/log/nginx
 |---|---|
 | `target <name>` | One or more: the targets that may call it |
 | `run <argv>` | Exactly one: an absolute program path and its arguments, split on spaces. No shell reads it |
-| `choice <name> <value>...` | The only values `{name}` may take. The caller names a value for every choice |
+| `choice <name> <value>...` | The only values `{name}` may take. The caller gives one value for every choice, in the order of the `choice` lines |
 | `allow <path>` | Zero or more: a file or directory the command may read |
 | `power <name>` | Zero or one of the powers below |
 
@@ -59,11 +59,10 @@ Each adds one capability or one kind of kernel socket to the plain view, and not
 | Power | Adds | For |
 |---|---|---|
 | none | nothing | `tail`, `cat`, `journalctl --directory` |
-| `netfilter` | `CAP_NET_ADMIN`, the host's network, netfilter netlink | `nft list ruleset` |
 | `sockets` | the host's network, route and socket-diagnosis netlink | `ss -lnt`, `ip addr`, `ip route` |
 | `kernel-log` | `CAP_SYSLOG`, and the reading forms of `syslog(2)` only | `dmesg -S` |
 
-**`netfilter` can change the firewall, not only read it.** The kernel asks for the same capability for both, and a seccomp filter cannot see which one a netlink message is. Only the fixed command stands between them. The test below confirmed it: under `netfilter`, a program that tried to add a table succeeded. It did not reach a secret. The operator guide must say this where the power is described.
+**No power gives `CAP_NET_ADMIN`, so `nft list ruleset` does not work.** An earlier draft of this page had a `netfilter` power for it. The kernel asks for the same capability to list the rules and to change them, and a seccomp filter cannot tell the two netlink messages apart. The test below showed what that means: from inside the view, a program added a rule that copied localhost traffic to itself, and read the stand-in vault's secret from it. Only the fixed command would have stood in the way, and this design does not rest on that. See the open question at the end.
 
 **What stays impossible, by design:**
 - **`ss -p`** (the process behind a socket) needs to look into other processes, which would also open their environments.
@@ -78,18 +77,20 @@ Every layer is built before the command starts, and the call is refused if any o
 
 | Layer | What it stops |
 |---|---|
-| A new mount namespace whose root is empty but for the program directories and the `allow` paths. Each is bound alone, without mounts below it, read-only, `nosuid` and `nodev` | Files nobody listed, other names of a file, device files, mounts below an allowed directory |
+| A new mount namespace whose root is empty but for the program directories and the `allow` paths. Under an `allow` path each regular file is bound by itself, through the descriptor it was checked by. All read-only, `nosuid` and `nodev`, without mounts below | Files nobody listed, other names of a file, device files, mounts below an allowed directory, anything put there after the check |
 | A new PID namespace with its own `/proc`, showing processes only | Other processes' environments and memory, signals |
 | New IPC and UTS namespaces, and a new network namespace unless a power needs the host's | Daemons on localhost, shared memory |
 | Landlock: read beneath the same paths, no TCP, no abstract sockets outside, no signals outside | A second, independent boundary if the mounts are wrong |
 | seccomp: no sockets but the netlink protocols of the power; no keyrings, `io_uring`, `bpf`, `ptrace`, `mount`, new namespaces or file handles | UDP and TCP on localhost, root's keyring, IPsec and WireGuard keys held by the kernel |
 | Every capability dropped but `CAP_DAC_OVERRIDE` and the power's, with `no_new_privs` | Undoing any of the above |
-| A refusal if a file under an `allow` path has more than one link | A hard link to a secret inside an allowed directory |
+| A refusal if a file under an `allow` path has more than one link when its descriptor is checked | A hard link to a secret inside an allowed directory |
 | Every inherited descriptor closed, empty stdin, fixed environment, working directory `/` | A list of file names on stdin, options from the environment, configuration in the working directory |
 
 The seccomp filter of the experiment was a list of what is refused. The one that is built should be a list of what is allowed, so that a new system call is refused until someone has looked at it.
 
-**Hard links need one more condition.** The link count is read before the command runs, so a link made in between would be missed. The helper therefore also requires `fs.protected_hardlinks = 1`, and refuses an `allow` directory tree in which a run user can write to a directory.
+**What was checked is what the command sees.** Binding a whole directory would leave a gap: another user's process could put a hard link in it between the check and the read. `fs.protected_hardlinks` doesn't close that, since it lets a file's owner make links to it. So the helper opens each file without following links, checks that descriptor (a regular file, one link, not protected) and binds that very file. A name that appears later is not in the view. In the test, 5,000 files took 0.2 seconds; a tree above a fixed limit refuses the call.
+
+**A `write-file` at the same moment.** The protected list is taken when Ferrowarden sends the call, so it can miss a file `write-file` is installing just then. The helper therefore takes `/run/ferrowarden-exec/protected.lock` shared, as `ferrowarden-compose` does, and checks every file against the installer's own record as well as the list. It holds the lock until the command has ended.
 
 **Paths `allow` can never name:** `/`, the system directories the other helpers refuse, the state directories of container runtimes, Ferrowarden's own, and any path that is protected, holds a protected path or lies under one. As with a Compose ticket, the ticket is bound to the host's protected list, which follows it on stdin.
 
@@ -112,7 +113,7 @@ Ferrowarden doesn't know what the name stands for: root on the host says so. The
 
 On 2026-12-19, in a throwaway container (x86_64, kernel 6.18 on WSL2, Landlock ABI 7), with a root process standing in for the vault. "Leaks" in the first column means the attack worked with no view, which shows that the attack itself works.
 
-| Attack | No view | Plain | `netfilter` | `sockets` | `kernel-log` |
+| Attack | No view | Plain | `sockets` | `kernel-log` | `netfilter` (dropped) |
 |---|---|---|---|---|---|
 | The vault's file, by name, through a symlink, or through a mount below an allowed directory | leaks | – | – | – | – |
 | The vault's environment, by any PID | leaks | – | – | – | – |
@@ -125,15 +126,16 @@ On 2026-12-19, in a throwaway container (x86_64, kernel 6.18 on WSL2, Landlock A
 | A device file in an allowed directory, or making one | works | – | – | – | – |
 | Changing an allowed file, a sysctl or an address | works | – | – | – | – |
 | Clearing the kernel log | not run | – | – | – | – |
-| **Changing the firewall** | works | – | **works** | – | – |
+| Changing the firewall | works | – | – | – | **works** |
+| Copying localhost traffic through a firewall rule | leaks | not run | – | not run | **leaks** |
 
-| Wanted use | Plain | `netfilter` | `sockets` | `kernel-log` |
+| Wanted use | Plain | `sockets` | `kernel-log` | `netfilter` (dropped) |
 |---|---|---|---|---|
 | Read a root-only file another user owns | works | works | works | works |
-| `nft list ruleset` | – | works | – | – |
-| `ss -lnt`, `ip addr` | – | – | works | – |
-| `dmesg -S` | – | – | – | works |
-| `ss -lntp` with process names | – | – | no names | – |
+| `ss -lnt`, `ip addr` | – | works | – | – |
+| `dmesg -S` | – | – | works | – |
+| `nft list ruleset` | – | – | – | works |
+| `ss -lntp` with process names | – | no names | – | – |
 
 An earlier experiment (2026-12-16, in a comment on #106) covered file names on stdin, archives of a parent directory, bind aliases and hard links.
 
@@ -143,7 +145,7 @@ An earlier experiment (2026-12-16, in a comment on #106) covered file names on s
 - a raw block device (a character device stood in for it);
 - `journalctl` on real journal files;
 - a real WireGuard interface (only opening its netlink family was tried);
-- hard links or renames made while a call runs;
+- the whole view built from single files (only the binding itself was tried: a link made after the check did not show), and renames made while a call runs;
 - a nested container host, such as Docker in an LXC container on Proxmox.
 
 ## Slices
@@ -159,5 +161,5 @@ Each is a pull request of its own.
 
 ## Open for the owner
 
-1. **Is `netfilter` acceptable,** given that only the fixed command keeps it from changing the firewall? This proposal includes it, off unless root's definition asks for it. The alternative is to leave it out of v0.6.0.
+1. **Firewall rules.** `nft` cannot run safely in this design. The proposal leaves firewall reads out of v0.6.0. The alternative is for the helper to list the rules with its own code, which would send the kernel nothing but list requests. No other program would hold the capability. It is a piece of work of its own, because the helper would have to decode the rules itself.
 2. **The name.** #106 calls the helper `ferrowarden-sudo`. This page says `ferrowarden-read`, because it does one narrow thing and isn't a general `sudo`.
