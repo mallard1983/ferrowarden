@@ -92,7 +92,9 @@ The seccomp filter of the experiment was a list of what is refused. The one that
 
 **What was checked is what the command sees.** Binding a whole directory would leave a gap: another user's process could put a hard link in it between the check and the read. `fs.protected_hardlinks` doesn't close that, since it lets a file's owner make links to it. So the helper opens each file without following links, checks that descriptor (a regular file, one link, not protected) and binds that very file. A name that appears later is not in the view. In the test, 5,000 files took 0.2 seconds; a tree above a fixed limit refuses the call.
 
-**Protected is judged by the file, not only by its path.** An `allow` directory can itself be a bind mount of a protected one, such as a vault's volume under another name, and its files have one link and an innocent path. So the helper finds every name of a protected path from the mount table (filesystem and path inside it), with the code `ferrowarden-compose` has for bind mounts (`src/compose/mountinfo.rs`), and refuses an `allow` path that is another name of one. It also compares each file's device and inode with those of the protected files. A test binds the stand-in vault's data directory to an allowed path and expects a refusal.
+**The program directories show nothing a plain user can't read.** The command needs its program file, the library directories and a few data directories such as time zones, and it runs as root, so without a limit it could read a root-only file lying among them. The view holds the program file itself and those directories, not all of `/usr`. The helper walks them and covers every file that "other" can't read with an empty one. What is left, the run user could read without any helper. It refuses the call if a protected or `never` path lies in them, or if anyone but root can write to one of their directories. A test puts a root-only file beside a library and expects the command to run and the file to be empty.
+
+**Protected is judged by the file, not only by its path.** An `allow` directory can itself be a bind mount of a protected one, such as a vault's volume under another name, and its files have one link and an innocent path. So the helper finds every name of a protected path from the mount table (filesystem and path inside it), with the code `ferrowarden-compose` has for bind mounts (`src/compose/mountinfo.rs`), and refuses an `allow` path that is another name of one. It also compares each file's device and inode with those of the protected files. Both checks cover the protected list, the installer's record, and the `never` and `service` paths below alike. A test binds the stand-in vault's data directory to an allowed path and expects a refusal, once with only the list covering it and once with only a `service` line.
 
 **A `write-file` at the same moment.** The protected list is taken when Ferrowarden sends the call, so it can miss a file `write-file` is installing just then. The helper therefore takes `/run/ferrowarden-exec/protected.lock` shared, as `ferrowarden-compose` does, and checks every file against the installer's own record as well as the list. It holds the lock until the command has ended.
 
@@ -103,7 +105,7 @@ The seccomp filter of the experiment was a list of what is refused. The one that
 A gap in the view there would expose the vault itself, so this host has its own checks on top:
 
 - `allow` may not name, contain or lie under a volume or a bind-mount source of a protected container. The helper asks the runtime before every call. If it can't list the containers, it refuses.
-- A vault or a Ferrowarden installed straight on the host, outside a container, has no container to ask about, and the helper can't find its data directory by itself. Root names it: a `never <path>` line in `/etc/ferrowarden-exec/reads.conf`, for the whole host, refuses every `allow` that names, contains or lies under it. If the helper finds a process of one of the known programs (`ferrowarden`, `vaultwarden`, `vault`, `bao`) running outside a container and that file has no `never` line, it refuses every call. A renamed program escapes that search, so the guide must tell the operator to write the line.
+- A vault or a Ferrowarden installed straight on the host, outside a container, has no container to ask about, and the helper can't find its data directory by itself. Root names it in `/etc/ferrowarden-exec/reads.conf`, for the whole host: `service <program> <data directory>` for each such program, and `never <path>` for anything else no read may touch. An `allow` that names, contains or lies under one of these is refused, whatever name it uses for it. If the helper finds a process of a known program (`ferrowarden`, `vaultwarden`, `vault`, `bao`) outside a container and there is no `service` line for that program, it refuses every call, so a line for one service does not stand for another. It can't tell whether the directory in the line is the right one, and a renamed program escapes the search: the guide must say both.
 - The attack tests run against a stand-in vault process with a secret in its environment, its memory and its data directory, and that is a release condition.
 
 **A log is shown as it is.** If Ferrowarden, the vault or a proxy in front of them writes something sensitive to a log, allowing that log shows it to the agent. Redaction rules apply to the output, but they match only what someone thought of. The guide should advise against allowing those services' logs, and the whole system journal, on this host.
@@ -149,6 +151,7 @@ An earlier experiment (2026-12-16, in a comment on #106) covered file names on s
 **Not tried yet, and needed for "done":**
 - aarch64, where system call numbers differ;
 - a host that isn't WSL2: Debian with AppArmor, and one with SELinux;
+- the walk of the program directories and the empty files over root-only ones, and how long it takes;
 - a raw block device (a character device stood in for it);
 - `journalctl` on real journal files;
 - a real WireGuard interface (only opening its netlink family was tried);
@@ -162,7 +165,7 @@ Each is a pull request of its own.
 1. **The helper and the plain view:** the definition, the ticket, the view and the attack suite, in a throwaway container in CI. No way to call it yet.
 2. **The call:** the wrapper's request, the rule, the event and the approval path in Ferrowarden.
 3. **The powers,** one at a time, each with its attack tests.
-4. **The vault's host:** the container checks, the `never` lines and the stand-in vault in the suite. Until this is in, the helper refuses a host that runs Ferrowarden or a vault, in a container or outside one.
+4. **The vault's host:** the container checks, the `service` and `never` lines and the stand-in vault in the suite. Until this is in, the helper refuses a host that runs Ferrowarden or a vault, in a container or outside one.
 5. **Packaging and documents:** the `.deb`, the archive, the guide and the security model.
 6. **The independent review,** before the release.
 
