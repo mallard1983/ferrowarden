@@ -109,7 +109,7 @@ def problems(before, after, tag, files, dirs):
     for url, image in after.urls:
         if not image and url.startswith(("#", "mailto:")):
             continue
-        if not re.match(r"https?://[^\s,]+$", url):
+        if not re.match(r"https?://\S+$", url):
             found.append(f"not a full URL: {url}")
             continue
         for base in bases:
