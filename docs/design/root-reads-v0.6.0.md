@@ -4,7 +4,7 @@
 
 ## Goal
 
-An agent can read what only root can read on a host, such as a root-only log or the kernel's messages, by the name root gave that read. It can't learn anything else from the host, and that includes the secrets of a vault running on it.
+An agent can read what only root can read on a host, such as a root-only log or the kernel's messages, by the name root gave that read. It can't learn anything else from the host, and that includes the secrets of a vault running on it. What it is allowed to read is shown as it is: a secret that a program wrote into an allowed log, or into the kernel's messages, is in that output.
 
 "Done" means three things: every attack in the tables below is a test that fails without its control, the open items at the end are tested too, and an independent review has found no way through.
 
@@ -64,6 +64,8 @@ Each adds one capability or one kind of kernel socket to the plain view, and not
 
 **No power gives `CAP_NET_ADMIN`, so `nft list ruleset` does not work.** An earlier draft of this page had a `netfilter` power for it. The kernel asks for the same capability to list the rules and to change them, and a seccomp filter cannot tell the two netlink messages apart. The test below showed what that means: from inside the view, a program added a rule that copied localhost traffic to itself, and read the stand-in vault's secret from it. Only the fixed command would have stood in the way, and this design does not rest on that. See the open question at the end.
 
+**`kernel-log` shows every kernel message.** Nothing in the view filters them, and redaction removes only what someone wrote a pattern for. The operator looks at what the host's kernel log holds before turning this power on, and leaves it off where drivers or firewall logging put sensitive data there.
+
 **What stays impossible, by design:**
 - **`ss -p`** (the process behind a socket) needs to look into other processes, which would also open their environments.
 - **`systemctl`, `qm`, `pct`, `apt` and anything else that asks a root daemon.** The daemon does the work outside the view.
@@ -90,6 +92,8 @@ The seccomp filter of the experiment was a list of what is refused. The one that
 
 **What was checked is what the command sees.** Binding a whole directory would leave a gap: another user's process could put a hard link in it between the check and the read. `fs.protected_hardlinks` doesn't close that, since it lets a file's owner make links to it. So the helper opens each file without following links, checks that descriptor (a regular file, one link, not protected) and binds that very file. A name that appears later is not in the view. In the test, 5,000 files took 0.2 seconds; a tree above a fixed limit refuses the call.
 
+**Protected is judged by the file, not only by its path.** An `allow` directory can itself be a bind mount of a protected one, such as a vault's volume under another name, and its files have one link and an innocent path. So the helper finds every name of a protected path from the mount table (filesystem and path inside it), with the code `ferrowarden-compose` has for bind mounts (`src/compose/mountinfo.rs`), and refuses an `allow` path that is another name of one. It also compares each file's device and inode with those of the protected files. A test binds the stand-in vault's data directory to an allowed path and expects a refusal.
+
 **A `write-file` at the same moment.** The protected list is taken when Ferrowarden sends the call, so it can miss a file `write-file` is installing just then. The helper therefore takes `/run/ferrowarden-exec/protected.lock` shared, as `ferrowarden-compose` does, and checks every file against the installer's own record as well as the list. It holds the lock until the command has ended.
 
 **Paths `allow` can never name:** `/`, the system directories the other helpers refuse, the state directories of container runtimes, Ferrowarden's own, and any path that is protected, holds a protected path or lies under one. As with a Compose ticket, the ticket is bound to the host's protected list, which follows it on stdin.
@@ -109,6 +113,8 @@ A gap in the view there would expose the vault itself, so this host has its own 
 It is a third kind beside the install and Compose tickets, with its own magic and signing context, so none can stand in for another. It is signed with the same ML-DSA-87 key, and so the host still holds one public key. It carries the target, its host and port, the read's name, the choices, the protected list's hash, size and revision, a random ID, a validity window and, when a person approved the call, the approval ID. Each ID is accepted once.
 
 Ferrowarden doesn't know what the name stands for: root on the host says so. The helper's answer therefore includes the SHA-384 of the definition it ran, and the event records it. A definition that changed shows up as a different hash.
+
+**Another process of the same run user** can't take the ticket or the output. This rests on what the wrapper does today for the other two helpers: it is [not dumpable](../ferrowarden-exec.md#one-run), so no process of the user can open its memory or descriptors; runs of one user never overlap; leftover processes are killed before each run; and `sudo` and the helper run as root. A ticket is also good once, for one read with one set of choices. The suite tests it with a process of the same user that tries to read the wrapper's descriptors during a call.
 
 ## What was tried
 
