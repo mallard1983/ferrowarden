@@ -136,7 +136,7 @@ To cut `vX.Y.Z`:
 1. Update the version in `Cargo.toml` (and `Cargo.lock`), turn the changelog's `Unreleased` section into `X.Y.Z`, write `docs/release-notes/vX.Y.Z.md`, and merge.
 2. On the merge commit: `git tag -s vX.Y.Z -m "Ferrowarden X.Y.Z"`, check it against the keys on GitHub exactly as a user would ([step 1](#1-the-tag-is-signed-by-the-maintainer): the allowed-signers file from the API, then `git -c gpg.ssh.allowedSignersFile=... verify-tag vX.Y.Z`), and `git push origin vX.Y.Z`. (A plain `git verify-tag` needs `gpg.ssh.allowedSignersFile` set in your git config.)
 3. The release workflow verifies the tag's signature, builds, writes `SHA256SUMS` and the SBOM, attests the archives and uploads everything to a **draft** release.
-4. Check the draft (the files, and one archive with the commands above), set its text from the release notes, read it on the draft's page, and publish it. The notes link to other files by relative path, which breaks on a release page, so do not paste them: [`scripts/release-notes.py`](../scripts/release-notes.py) writes a copy with full URLs at the tag, and stops if a link names a file the tag does not hold.
+4. Check the draft (the files, and one archive with the commands above), set its text from the release notes, read it on the draft's page, and publish it. The notes link to other files by relative path, which breaks on a release page, so do not paste them: [`scripts/release-notes.py`](../scripts/release-notes.py) writes a copy with full URLs at the tag, has GitHub render it (so it needs `gh`, signed in), and stops if a link in the rendered page is still relative or names a file the tag does not hold.
 
    ```sh
    python3 scripts/release-notes.py vX.Y.Z notes.md &&

@@ -51,11 +51,13 @@ fn markdown_files(dir: &Path, out: &mut Vec<PathBuf>) {
 /// `#anchor` or `?query`, as they are written. Links inside fenced code blocks are skipped.
 fn local_links(markdown: &str) -> Vec<String> {
     let link =
-        Regex::new(r"\]\(\s*<?((?:[^()\s<>]|\([^()\s<>]*\))+)>?(?:\s+[^)]*)?\)").expect("regex");
+        Regex::new(r"\]\(\s*<?((?:[^()\s<>]|\((?:[^()\s<>]|\([^()\s<>]*\))*\))+)>?(?:\s+[^)]*)?\)")
+            .expect("regex");
     let image = Regex::new(r#"\b(src|srcset)\s*=\s*(?:"([^"]*)"|'([^']*)')"#).expect("regex");
     // "URL [descriptor]", separated by commas. A URL ends at a space or at a
     // comma before one, so it may hold commas.
     let candidate = Regex::new(r"([^\s,]\S*?)(?:,+(?:\s|$)|\s+[^,]*(?:,|$)|$)").expect("regex");
+    let elsewhere = Regex::new(r"^(?:[A-Za-z][A-Za-z0-9+.-]*:|#|//)").expect("regex");
     let mut out = Vec::new();
     let mut fenced = false;
     for line in markdown.replace("\r\n", "\n").lines() {
@@ -85,12 +87,13 @@ fn local_links(markdown: &str) -> Vec<String> {
             }
         }
         for target in targets {
-            if target.starts_with('#') || target.contains("://") || target.starts_with("mailto:") {
+            if elsewhere.is_match(target) {
                 continue;
             }
             let target = target.split(['#', '?']).next().unwrap_or("");
             if !target.is_empty() {
-                out.push(target.to_string());
+                let name = urlencoding::decode(target).unwrap_or(target.into());
+                out.push(name.into_owned());
             }
         }
     }
@@ -174,7 +177,7 @@ fn the_top_level_files_link_to_things_that_exist_and_readme_links_the_index() {
 
 #[test]
 fn the_link_finder_reads_links_and_skips_the_rest() {
-    let text = "[a](x.md) [b](https://e.com/y) [c](#top) [d](dir/z.md#sec) [e](../w.md \"title\")\n```\n[f](skipped.md)\n```\n![i](img/p.png)\n<img src=\"../b.png\" alt=\"\"> <img src=\"https://e.com/c.png\">\n<img srcset=\"d.png 1x, e,e.png 2x, g.png\" src='f.png'> [j](k(l).md)\n";
+    let text = "[a](x.md) [b](https://e.com/y) [c](#top) [d](dir/z.md#sec) [e](../w.md \"title\")\n```\n[f](skipped.md)\n```\n![i](img/p.png)\n<img src=\"../b.png\" alt=\"\"> <img src=\"https://e.com/c.png\">\n<img srcset=\"d.png 1x, e,e.png 2x, g.png\" src='f.png'> [j](k(l).md) [m](n(o(p)).md) [q](r%20s.md#t)\n<img src=\"//e.com/u.png\"> <img src=\"data:image/png;base64,AA\">\n";
     assert_eq!(
         local_links(text),
         [
@@ -184,6 +187,8 @@ fn the_link_finder_reads_links_and_skips_the_rest() {
             "img/p.png",
             "../b.png",
             "k(l).md",
+            "n(o(p)).md",
+            "r s.md",
             "d.png",
             "e,e.png",
             "g.png",
