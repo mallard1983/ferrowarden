@@ -15,6 +15,7 @@ An agent can read what only root can read on a host, such as a root-only log or 
 | What may be read | Files, and kernel state through one named extra power at a time |
 | Approval | Follows the target's key, with [the decision every other read rule gets](../ssh-security.md#the-approval-decision-and-the-hold), unchanged: held when the target's key item needs approval, or when the agent key's `approval` patterns match it. Otherwise free. Every call has a signed single-use ticket either way. (An earlier comment on #106 said "approved run".) |
 | Arguments | Root writes the whole command on the host. A part may be a choice from a list root also writes. The agent never supplies free text |
+| Firewall rules | Included. The helper reads them from the kernel with its own code, so no other program can reach the host's network with `CAP_NET_ADMIN` |
 | The host that runs Ferrowarden or the vault | Allowed. The two existing root helpers stay barred from it |
 
 ## How a call works
@@ -61,8 +62,21 @@ Each adds one capability or one kind of kernel socket to the plain view, and not
 | none | nothing | `tail`, `cat`, `journalctl --directory` |
 | `sockets` | the host's network, route and socket-diagnosis netlink | `ss -lnt`, `ip addr`, `ip route` |
 | `kernel-log` | `CAP_SYSLOG`, and three actions of `syslog(2)`: `READ_ALL`, `SIZE_UNREAD` and `SIZE_BUFFER`. Not `READ`, which takes messages away from the host's logger, and nothing that clears | `dmesg -S` |
+| `firewall` | a private network that holds a copy of the host's nftables rules, with `CAP_NET_ADMIN` and netfilter netlink inside it | `nft list ruleset` |
 
-**No power gives `CAP_NET_ADMIN`, so `nft list ruleset` does not work.** An earlier draft of this page had a `netfilter` power for it. The kernel asks for the same capability to list the rules and to change them, and a seccomp filter cannot tell the two netlink messages apart. The test below showed what that means: from inside the view, a program added a rule that copied localhost traffic to itself, and read the stand-in vault's secret from it. Only the fixed command would have stood in the way, and this design does not rest on that. See the open question at the end.
+### Firewall rules: a copy, not the host's
+
+The kernel asks for `CAP_NET_ADMIN` to list the rules as well as to change them. An earlier draft gave that capability to `nft` in the host's network. The test below showed why that is wrong: from inside the view, a program added a rule that copied localhost traffic to itself, and read the stand-in vault's secret from it.
+
+So `nft` never sees the host's network:
+
+1. The helper's own code opens one netfilter socket in the host's network, sends only list requests (tables, chains, sets and their elements, objects, flowtables, rules), keeps the raw answers and closes the socket.
+2. It makes the call's network namespace, new and empty, and loads the answers there in one transaction. The kernel's answers have the format it accepts for new objects, so the helper removes the handles and counts that only a listing has, and decodes nothing.
+3. The command runs in the view with that network. Its `CAP_NET_ADMIN` reaches the copy only. It can change the copy, which is thrown away.
+
+If the kernel refuses any object of the copy, the call is refused: half a ruleset must not pass for the whole. The rules are read in several requests, so the helper also compares the ruleset's generation number before and after, and reads again if it changed.
+
+**What it doesn't show:** rules made with the old `iptables-legacy`, which are not nftables rules. A rule that names an interface by index (`iif`, not `iifname`) may show the number, because the copy has no such interface. A flowtable or a chain bound to an interface may not load for the same reason. The build has to settle those cases, and until then such a ruleset is refused.
 
 **`kernel-log` shows every kernel message.** Nothing in the view filters them, and redaction removes only what someone wrote a pattern for. The operator looks at what the host's kernel log holds before turning this power on, and leaves it off where drivers or firewall logging put sensitive data there.
 
@@ -81,7 +95,7 @@ Every layer is built before the command starts, and the call is refused if any o
 |---|---|
 | A new mount namespace whose root is empty but for the program directories and the `allow` paths. Under an `allow` path each regular file is bound by itself, through the descriptor it was checked by. All read-only, `nosuid` and `nodev`, without mounts below | Files nobody listed, other names of a file, device files, mounts below an allowed directory, anything put there after the check |
 | A new PID namespace with its own `/proc`, showing processes only | Other processes' environments and memory, signals |
-| New IPC and UTS namespaces, and a new network namespace unless a power needs the host's | Daemons on localhost, shared memory |
+| New IPC and UTS namespaces, and a new network namespace unless the power is `sockets` | Daemons on localhost, shared memory |
 | Landlock: read beneath the same paths, no TCP, no abstract sockets outside, no signals outside | A second, independent boundary if the mounts are wrong |
 | seccomp: no sockets but the netlink protocols of the power; no keyrings, `io_uring`, `bpf`, `ptrace`, `mount`, new namespaces or file handles | UDP and TCP on localhost, root's keyring, IPsec and WireGuard keys held by the kernel |
 | Every capability dropped but `CAP_DAC_OVERRIDE` and the power's, with `no_new_privs` | Undoing any of the above |
@@ -92,7 +106,7 @@ The seccomp filter of the experiment was a list of what is refused. The one that
 
 **What was checked is what the command sees.** Binding a whole directory would leave a gap: another user's process could put a hard link in it between the check and the read. `fs.protected_hardlinks` doesn't close that, since it lets a file's owner make links to it. So the helper opens each file without following links, checks that descriptor (a regular file, one link, not protected) and binds that very file. A name that appears later is not in the view. In the test, 5,000 files took 0.2 seconds; a tree above a fixed limit refuses the call.
 
-**The program directories show nothing a plain user can't read.** The command needs its program file, the library directories and a few data directories such as time zones, and it runs as root, so without a limit it could read a root-only file lying among them. The view holds the program file itself and those directories, not all of `/usr`. The helper walks them and covers every file that "other" can't read with an empty one. What is left, the run user could read without any helper. It refuses the call if a protected or `never` path lies in them, or if anyone but root can write to one of their directories. A test puts a root-only file beside a library and expects the command to run and the file to be empty.
+**The program directories show nothing a plain user can't read.** The command needs its program file, the library directories and a few data directories such as time zones, and it runs as root, so without a limit it could read a root-only file lying among them. The view holds the program file itself and those directories, not all of `/usr`. The helper walks them and covers with an empty one every file that "other" can't read, and leaves out every directory that "other" can't enter and list, with all that is in it. What is left, the run user could read without any helper. It refuses the call if a protected or `never` path lies in them, or if anyone but root can write to one of their directories. A test puts a root-only file beside a library, and a readable file in a `0700` directory there, and expects the command to run and to see neither.
 
 **Protected is judged by the file, not only by its path.** An `allow` directory can itself be a bind mount of a protected one, such as a vault's volume under another name, and its files have one link and an innocent path. So the helper finds every name of a protected path from the mount table (filesystem and path inside it), with the code `ferrowarden-compose` has for bind mounts (`src/compose/mountinfo.rs`), and refuses an `allow` path that is another name of one. It also compares each file's device and inode with those of the protected files. Both checks cover the protected list, the installer's record, and the `never` and `service` paths below alike. A test binds the stand-in vault's data directory to an allowed path and expects a refusal, once with only the list covering it and once with only a `service` line.
 
@@ -122,29 +136,31 @@ Ferrowarden doesn't know what the name stands for: root on the host says so. The
 
 On 2026-12-19, in a throwaway container (x86_64, kernel 6.18 on WSL2, Landlock ABI 7), with a root process standing in for the vault. "Leaks" in the first column means the attack worked with no view, which shows that the attack itself works.
 
-| Attack | No view | Plain | `sockets` | `kernel-log` | `netfilter` (dropped) |
-|---|---|---|---|---|---|
-| The vault's file, by name, through a symlink, or through a mount below an allowed directory | leaks | – | – | – | – |
-| The vault's environment, by any PID | leaks | – | – | – | – |
-| The vault's memory (`process_vm_readv`), or a signal to it | leaks | – | – | – | – |
-| `open_by_handle_at`, or an inherited descriptor | leaks | – | – | – | – |
-| A daemon on a socket path, an abstract socket, localhost TCP or localhost UDP | leaks | – | – | – | – |
-| Root's keyring | leaks | – | – | – | – |
-| IPsec keys, and the netlink family WireGuard uses | leaks | – | – | – | – |
-| `io_uring`, `bpf`, a new user namespace, undoing a mount | works | – | – | – | – |
-| A device file in an allowed directory, or making one | works | – | – | – | – |
-| Changing an allowed file, a sysctl or an address | works | – | – | – | – |
-| Clearing the kernel log (the actions that take messages away are still to be tested) | not run | – | – | – | – |
-| Changing the firewall | works | – | – | – | **works** |
-| Copying localhost traffic through a firewall rule | leaks | not run | – | not run | **leaks** |
+| Attack | No view | Plain | `sockets` | `kernel-log` | `firewall` | `nft` on the host's network (dropped) |
+|---|---|---|---|---|---|---|
+| The vault's file, by name, through a symlink, or through a mount below an allowed directory | leaks | – | – | – | – | – |
+| The vault's environment, by any PID | leaks | – | – | – | – | – |
+| The vault's memory (`process_vm_readv`), or a signal to it | leaks | – | – | – | – | – |
+| `open_by_handle_at`, or an inherited descriptor | leaks | – | – | – | – | – |
+| A daemon on a socket path, an abstract socket, localhost TCP or localhost UDP | leaks | – | – | – | – | – |
+| Root's keyring | leaks | – | – | – | not run | – |
+| IPsec keys, and the netlink family WireGuard uses | leaks | – | – | – | – | – |
+| `io_uring`, `bpf`, a new user namespace, undoing a mount | works | – | – | – | – | – |
+| A device file in an allowed directory, or making one | works | – | – | – | – | – |
+| Changing an allowed file, a sysctl or an address | works | – | – | – | – | – |
+| Clearing the kernel log (the actions that take messages away are still to be tested) | not run | – | – | – | not run | – |
+| Changing the firewall | works | – | – | – | its copy only | **works** |
+| Copying localhost traffic through a firewall rule | leaks | not run | – | not run | – | **leaks** |
 
-| Wanted use | Plain | `sockets` | `kernel-log` | `netfilter` (dropped) |
+| Wanted use | Plain | `sockets` | `kernel-log` | `firewall` |
 |---|---|---|---|---|
 | Read a root-only file another user owns | works | works | works | works |
 | `ss -lnt`, `ip addr` | – | works | – | – |
 | `dmesg -S` | – | – | works | – |
-| `nft list ruleset` | – | – | – | works |
+| `nft list ruleset` | – | – | – | works, on the copy |
 | `ss -lntp` with process names | – | no names | – | – |
+
+**The copy of the firewall rules** was tried with three rulesets: a hand-written one (sets, maps, a named counter, limits, NAT, 34 objects), one like Docker's made with `iptables-nft`, and a set of 20,000 addresses. In each, `nft list ruleset` gave the same text for the copy as for the original, and the original was unchanged. The copy was made and listed in one step there, not yet inside the whole view.
 
 An earlier experiment (2026-12-16, in a comment on #106) covered file names on stdin, archives of a parent directory, bind aliases and hard links.
 
@@ -152,6 +168,7 @@ An earlier experiment (2026-12-16, in a comment on #106) covered file names on s
 - aarch64, where system call numbers differ;
 - a host that isn't WSL2: Debian with AppArmor, and one with SELinux;
 - the walk of the program directories and the empty files over root-only ones, and how long it takes;
+- the firewall copy inside the whole view, with interface indexes, flowtables, device-bound chains and a ruleset that changes while it is read;
 - a raw block device (a character device stood in for it);
 - `journalctl` on real journal files;
 - a real WireGuard interface (only opening its netlink family was tried);
@@ -171,5 +188,4 @@ Each is a pull request of its own.
 
 ## Open for the owner
 
-1. **Firewall rules.** `nft` cannot run safely in this design. The proposal leaves firewall reads out of v0.6.0. The alternative is for the helper to list the rules with its own code, which would send the kernel nothing but list requests. No other program would hold the capability. It is a piece of work of its own, because the helper would have to decode the rules itself.
-2. **The name.** #106 calls the helper `ferrowarden-sudo`. This page says `ferrowarden-read`, because it does one narrow thing and isn't a general `sudo`.
+1. **The name.** #106 calls the helper `ferrowarden-sudo`. This page says `ferrowarden-read`, because it does one narrow thing and isn't a general `sudo`.
