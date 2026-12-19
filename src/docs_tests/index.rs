@@ -4,9 +4,9 @@
 //!
 //! A page is linked when a link of the index names it, or names a directory
 //! that holds it (a link such as `release-notes/` covers every release note, so
-//! a new release does not need an edit). Links in `README.md` and
-//! `SECURITY.md` must resolve too; so must the link from `README.md` to the
-//! index.
+//! a new release does not need an edit). The links and images of every page of
+//! `docs/`, of `README.md` and of `SECURITY.md` must resolve too; so must the
+//! link from `README.md` to the index.
 
 use regex::Regex;
 use std::path::{Component, Path, PathBuf};
@@ -46,11 +46,12 @@ fn markdown_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// The targets of the inline links of a Markdown text that point into the
-/// repository (no scheme, not a bare anchor), without their `#anchor` or
-/// `?query`, as they are written. Links inside fenced code blocks are skipped.
+/// The targets of the inline links and the HTML images of a Markdown text that
+/// point into the repository (no scheme, not a bare anchor), without their
+/// `#anchor` or `?query`, as they are written. Links inside fenced code blocks are skipped.
 fn local_links(markdown: &str) -> Vec<String> {
     let link = Regex::new(r"\]\(\s*<?([^)\s>]+)>?(?:\s+[^)]*)?\)").expect("regex");
+    let image = Regex::new(r#"\b(?:src|srcset)="([^"\s]+)""#).expect("regex");
     let mut out = Vec::new();
     let mut fenced = false;
     for line in markdown.replace("\r\n", "\n").lines() {
@@ -61,7 +62,7 @@ fn local_links(markdown: &str) -> Vec<String> {
         if fenced {
             continue;
         }
-        for c in link.captures_iter(line) {
+        for c in link.captures_iter(line).chain(image.captures_iter(line)) {
             let target = &c[1];
             if target.starts_with('#') || target.contains("://") || target.starts_with("mailto:") {
                 continue;
@@ -108,13 +109,20 @@ fn every_page_of_docs_is_linked_from_the_index_and_every_link_resolves() {
         if page == normalize(&index_path) {
             continue;
         }
+        let shown = page.strip_prefix(root()).unwrap_or(&page);
+        let text = std::fs::read_to_string(&page).expect("a page of docs/ is readable");
+        errors.extend(broken_links(
+            shown,
+            page.parent().expect("a directory"),
+            &text,
+        ));
         let linked = targets
             .iter()
             .any(|t| page == *t || (t.is_dir() && page.starts_with(t)));
         if !linked {
-            let shown = page.strip_prefix(root()).unwrap_or(&page).display();
             errors.push(format!(
-                "{shown} is not linked from docs/README.md: add a line for it, saying what question it answers"
+                "{} is not linked from docs/README.md: add a line for it, saying what question it answers",
+                shown.display()
             ));
         }
     }
@@ -145,9 +153,9 @@ fn the_top_level_files_link_to_things_that_exist_and_readme_links_the_index() {
 
 #[test]
 fn the_link_finder_reads_links_and_skips_the_rest() {
-    let text = "[a](x.md) [b](https://e.com/y) [c](#top) [d](dir/z.md#sec) [e](../w.md \"title\")\n```\n[f](skipped.md)\n```\n![i](img/p.png)\n";
+    let text = "[a](x.md) [b](https://e.com/y) [c](#top) [d](dir/z.md#sec) [e](../w.md \"title\")\n```\n[f](skipped.md)\n```\n![i](img/p.png)\n<img src=\"../b.png\" alt=\"\"> <img src=\"https://e.com/c.png\">\n";
     assert_eq!(
         local_links(text),
-        ["x.md", "dir/z.md", "../w.md", "img/p.png"]
+        ["x.md", "dir/z.md", "../w.md", "img/p.png", "../b.png"]
     );
 }

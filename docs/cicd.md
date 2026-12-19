@@ -184,7 +184,7 @@ For the maintainer, in order. The signing and publishing steps are in [verifying
 4. **The version.** Set it in `Cargo.toml` and let `Cargo.lock` follow.
 5. **The documentation matches the code.** `cargo test --bin ferrowarden docs_tests` passes. That test fails when a page is missing from the documentation index, when a link is broken, when a write to the filesystem has no row in [data-inventory.md](data-inventory.md) (or a row has no write), and when the versions table of [cryptography.md](cryptography.md#versions) differs from `Cargo.lock`. **The data inventory matches the code** only as far as that test can see: read the new rows, and the files and settings added since the last release (reads are not tested). Check that [security.md](security.md) and [cryptography.md](cryptography.md) say what the code now does for anything that changed in cryptography, tokens or files.
 6. **A signed tag** on the merge commit, made by the maintainer: `git tag -s vX.Y.Z -m "Ferrowarden X.Y.Z"`, checked as a user would check it, then pushed.
-7. **Verify the draft release** the workflow makes: the files, one archive, the checksums, the provenance and the SBOM, with the commands in [verifying-releases.md](verifying-releases.md). Then paste the release notes and publish it.
+7. **Verify the draft release** the workflow makes: the files, one archive, the checksums, the provenance and the SBOM, with the commands in [verifying-releases.md](verifying-releases.md). Then set its text with `scripts/release-notes.py` and `gh release edit` (the commands are on the same page; do not paste the notes) and publish it.
 8. **After publishing**, set `UPGRADE_FROM_TAG` in `scripts/ci-deploy-check.sh` to the new tag.
 
 ## The test stack in CI
