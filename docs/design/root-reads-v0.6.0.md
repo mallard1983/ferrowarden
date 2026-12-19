@@ -60,7 +60,7 @@ Each adds one capability or one kind of kernel socket to the plain view, and not
 |---|---|---|
 | none | nothing | `tail`, `cat`, `journalctl --directory` |
 | `sockets` | the host's network, route and socket-diagnosis netlink | `ss -lnt`, `ip addr`, `ip route` |
-| `kernel-log` | `CAP_SYSLOG`, and the reading forms of `syslog(2)` only | `dmesg -S` |
+| `kernel-log` | `CAP_SYSLOG`, and three actions of `syslog(2)`: `READ_ALL`, `SIZE_UNREAD` and `SIZE_BUFFER`. Not `READ`, which takes messages away from the host's logger, and nothing that clears | `dmesg -S` |
 
 **No power gives `CAP_NET_ADMIN`, so `nft list ruleset` does not work.** An earlier draft of this page had a `netfilter` power for it. The kernel asks for the same capability to list the rules and to change them, and a seccomp filter cannot tell the two netlink messages apart. The test below showed what that means: from inside the view, a program added a rule that copied localhost traffic to itself, and read the stand-in vault's secret from it. Only the fixed command would have stood in the way, and this design does not rest on that. See the open question at the end.
 
@@ -99,6 +99,7 @@ The seccomp filter of the experiment was a list of what is refused. The one that
 A gap in the view there would expose the vault itself, so this host has its own checks on top:
 
 - `allow` may not name, contain or lie under a volume or a bind-mount source of a protected container. The helper asks the runtime before every call. If it can't list the containers, it refuses.
+- A vault or a Ferrowarden installed straight on the host, outside a container, has no container to ask about, and the helper can't find its data directory by itself. Root names it: a `never <path>` line in `/etc/ferrowarden-exec/reads.conf`, for the whole host, refuses every `allow` that names, contains or lies under it. If the helper finds a process of one of the known programs (`ferrowarden`, `vaultwarden`, `vault`, `bao`) running outside a container and that file has no `never` line, it refuses every call. A renamed program escapes that search, so the guide must tell the operator to write the line.
 - The attack tests run against a stand-in vault process with a secret in its environment, its memory and its data directory, and that is a release condition.
 
 **A log is shown as it is.** If Ferrowarden, the vault or a proxy in front of them writes something sensitive to a log, allowing that log shows it to the agent. Redaction rules apply to the output, but they match only what someone thought of. The guide should advise against allowing those services' logs, and the whole system journal, on this host.
@@ -125,7 +126,7 @@ On 2026-12-19, in a throwaway container (x86_64, kernel 6.18 on WSL2, Landlock A
 | `io_uring`, `bpf`, a new user namespace, undoing a mount | works | – | – | – | – |
 | A device file in an allowed directory, or making one | works | – | – | – | – |
 | Changing an allowed file, a sysctl or an address | works | – | – | – | – |
-| Clearing the kernel log | not run | – | – | – | – |
+| Clearing the kernel log (the actions that take messages away are still to be tested) | not run | – | – | – | – |
 | Changing the firewall | works | – | – | – | **works** |
 | Copying localhost traffic through a firewall rule | leaks | not run | – | not run | **leaks** |
 
@@ -155,7 +156,7 @@ Each is a pull request of its own.
 1. **The helper and the plain view:** the definition, the ticket, the view and the attack suite, in a throwaway container in CI. No way to call it yet.
 2. **The call:** the wrapper's request, the rule, the event and the approval path in Ferrowarden.
 3. **The powers,** one at a time, each with its attack tests.
-4. **The vault's host:** the container checks and the stand-in vault in the suite. Until this is in, the helper refuses a host that runs a protected container.
+4. **The vault's host:** the container checks, the `never` lines and the stand-in vault in the suite. Until this is in, the helper refuses a host that runs Ferrowarden or a vault, in a container or outside one.
 5. **Packaging and documents:** the `.deb`, the archive, the guide and the security model.
 6. **The independent review,** before the release.
 
