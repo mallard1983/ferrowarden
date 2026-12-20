@@ -210,7 +210,7 @@ The helper's first line decides, and nothing is passed on before it:
 - `refused <reason>`, then nothing more and exit code 1: no command ran. The refusal is `read_refused`, and its message is the reason and nothing else.
 - Anything else (no `sudo`, no helper, another text, a longer line, no line in time) is `read_unavailable` with a fixed message, and none of what was said is passed on.
 
-A read leaves nothing half done. So when its time is up, its output is over the limit, or Ferrowarden has closed the channel, the wrapper ends the call at once: SIGTERM to `sudo`, which passes it on, then a wait for `sudo` to exit as for an installer. A Compose call, which changes something, is left to finish instead.
+A read leaves nothing half done. So when its time is up, its output is over the limit, or Ferrowarden has closed the channel, the wrapper ends the call at once: SIGTERM to `sudo`, which passes it on, then a wait for `sudo` to exit as for an installer. A Compose call changes something, so it is not ended when Ferrowarden has closed the channel: it may finish, until its time is up.
 
 What `sudo` itself writes to stderr before the helper starts can't be told from what the command writes there, so once the command runs it is part of the run's stderr. When no command ran, it is dropped.
 
