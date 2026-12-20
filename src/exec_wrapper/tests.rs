@@ -3441,6 +3441,21 @@ mod ssh_session {
 
     #[test]
     #[ignore = "needs sshd: scripts/wrapper-ssh-test.sh"]
+    fn a_run_cannot_change_its_wrapper_or_sshd_over_ssh() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let t = target();
+        // The same script as the test stack's host has.
+        let script = include_str!("../../docker/ssh-target/fw-limits");
+        let reply = ssh_run(&t, &sh(script, 20_000));
+        ended_ok(&reply);
+        assert_eq!(
+            reply.stdout_text(),
+            "wrapper=refused\nsshd=refused\nown=changed\n"
+        );
+    }
+
+    #[test]
+    #[ignore = "needs sshd: scripts/wrapper-ssh-test.sh"]
     fn a_leftover_is_swept_before_and_after_a_run_over_ssh() {
         let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let t = target();
@@ -4986,6 +5001,93 @@ mod bind_and_git {
             assert!(!run_dir(&h).exists());
             // Nothing of the key is in what came back.
             assert!(reply.stderr.is_empty());
+        }
+    }
+
+    /// The filters on the process `pid`, as its `status` counts them.
+    fn filters(pid: &str) -> u32 {
+        let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix("Seccomp_filters:"))
+            .and_then(|n| n.trim().parse().ok())
+            .expect("the number of filters")
+    }
+
+    #[test]
+    fn every_process_of_a_run_has_the_filter() {
+        // The machine running the tests may be a container with one already.
+        let one_more = format!("{}\n", filters("self") + 1);
+        let count = "/proc/self/status | while read -r name n; do \
+            [ \"$name\" != Seccomp_filters: ] || echo \"$n\"; done";
+        for kind in kinds() {
+            let h = host();
+            let mut req = h.sh(&format!("cat {count}"));
+            req.prepare = vec![prepare(&[SH, "-c", &format!("cat {count}")], false)];
+            let reply = run(&h, &as_kind(req, kind));
+            ended_ok(&reply);
+            assert_eq!(reply.stdout_text(), one_more.repeat(2), "{kind:?}");
+        }
+        if !have_tools() {
+            return;
+        }
+        // The agent is looked at from here: it is not a process of the run.
+        let h = host();
+        let (key, _) = new_key(&h);
+        let mut req = h.sh("sleep 1");
+        req.git_key = Some(key);
+        let state = h.cfg.state_dir.as_os_str().as_bytes().to_vec();
+        let (seen, reply) = std::thread::scope(|scope| {
+            let running = scope.spawn(|| run(&h, &req));
+            let mut seen = None;
+            while seen.is_none() && !running.is_finished() {
+                for e in fs::read_dir("/proc").unwrap().flatten() {
+                    let cmd = fs::read(e.path().join("cmdline")).unwrap_or_default();
+                    // Both words: a child before its `exec` has the command
+                    // line of the tests.
+                    if cmd.starts_with(b"/usr/bin/ssh-agent\0")
+                        && cmd.windows(state.len()).any(|w| w == state)
+                    {
+                        seen = Some(filters(&e.file_name().to_string_lossy()));
+                    }
+                }
+            }
+            (seen, running.join().unwrap())
+        });
+        ended_ok(&reply);
+        assert_eq!(seen.map(|n| format!("{n}\n")), Some(one_more));
+    }
+
+    /// What a run may do to another process of its user, with the programs an
+    /// administrator has for it (util-linux).
+    #[test]
+    fn a_run_cannot_change_the_limits_or_the_scheduling_of_a_process_outside_it() {
+        for kind in kinds() {
+            let h = host();
+            let mut outside = std::process::Command::new("sleep")
+                .arg("60")
+                .spawn()
+                .unwrap();
+            let pid = outside.id();
+            let script = format!(
+                "t() {{ if \"$@\" >/dev/null 2>&1; then echo \"$1=changed\"; else echo \"$1=refused\"; fi; }}
+                 t prlimit --pid {pid} --core=0:0
+                 t chrt --batch --pid 0 {pid}
+                 t taskset -p -c 0 {pid}
+                 t ionice -c 3 -p {pid}
+                 t renice -n 5 -p {pid}
+                 prlimit --pid {pid} --nofile >/dev/null && echo read
+                 ulimit -S -c 0 && nice -n 5 true && prlimit --core=0:0 true && echo own"
+            );
+            let reply = run(&h, &as_kind(h.request(&["/bin/bash", "-c", &script]), kind));
+            outside.kill().unwrap();
+            outside.wait().unwrap();
+            ended_ok(&reply);
+            assert_eq!(
+                reply.stdout_text(),
+                "prlimit=refused\nchrt=refused\ntaskset=refused\nionice=refused\nrenice=refused\nread\nown\n",
+                "{kind:?}"
+            );
         }
     }
 

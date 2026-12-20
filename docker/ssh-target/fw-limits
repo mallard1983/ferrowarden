@@ -1,0 +1,32 @@
+#!/bin/sh
+# fw-limits: whose limits and scheduling a run may change. Tries its wrapper
+# (the parent), the sshd process that serves the login (the wrapper's parent)
+# and itself, and prints for each whether a change was made. Each change is one
+# that does no harm if it is made: no core files, the batch class, a lower
+# I/O level, one step down in priority.
+set -u
+change() {
+    if [ -z "$2" ]; then
+        echo "$1=unknown"
+        return
+    fi
+    for try in "prlimit --core=0:0 --pid $2" "chrt --batch --pid 0 $2" \
+        "ionice -c 2 -n 5 -p $2" "renice -n 1 -p $2"; do
+        # shellcheck disable=SC2086 # The words of a command of ours.
+        if $try >/dev/null 2>&1; then
+            echo "$1=changed"
+            return
+        fi
+    done
+    echo "$1=refused"
+}
+wrapper=$PPID
+# The parent's pid is the second field after the command name in parentheses.
+sshd=$(sed 's/^.*) //' "/proc/$wrapper/stat" | cut -d' ' -f2)
+change wrapper "$wrapper"
+change sshd "$sshd"
+if prlimit --core=0:0 true && nice -n 1 true; then
+    echo "own=changed"
+else
+    echo "own=refused"
+fi

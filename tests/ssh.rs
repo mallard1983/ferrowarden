@@ -836,6 +836,40 @@ async fn no_run_can_signal_its_wrapper_or_sshd() {
     assert_eq!(j["stdout"], expected, "the write run: {j}");
 }
 
+/// A run's program cannot change the limits or the scheduling of its wrapper or
+/// of the `sshd` process that serves the login, on the read target or the write
+/// target (lowering the wrapper's `RLIMIT_CPU` would have the kernel kill it),
+/// and it can still change its own. `fw-limits` asks for changes that would do
+/// no harm if they were made.
+#[tokio::test]
+async fn no_run_can_change_the_limits_or_scheduling_of_its_wrapper_or_sshd() {
+    let Some(env) = Env::load().await else { return };
+    let read = format!("e2e-lim-ro-{}", unique());
+    let write = format!("e2e-lim-rw-{}", unique());
+    env.target(
+        &read,
+        false,
+        json!([{ "allow": "fw-limits", "kind": "read", "reads": [WORK] }]),
+        json!({}),
+    )
+    .await;
+    env.target(&write, true, json!([{ "allow": "fw-limits" }]), json!({}))
+        .await;
+    let expected = "wrapper=refused\nsshd=refused\nown=changed\n";
+
+    let (status, j, _) = env
+        .exec(&json!({ "target": read, "argv": ["fw-limits"] }))
+        .await;
+    assert_eq!(status, 200, "{j}");
+    assert_eq!(j["stdout"], expected, "the read run: {j}");
+
+    let (status, j, _) = env
+        .exec_approved(json!({ "target": write, "argv": ["fw-limits"] }))
+        .await;
+    assert_eq!(status, 200, "{j}");
+    assert_eq!(j["stdout"], expected, "the write run: {j}");
+}
+
 /// The protected path of a target is a path that its run user cannot open:
 /// the setup of the host (root, mode 0600) lets runs through and the file's
 /// content stays out of the output, while a protected path the user can open

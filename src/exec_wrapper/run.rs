@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 use super::confine::Ruleset;
+use super::seccomp;
 use super::state::{RUN_HOME, RUN_TERRAFORM, RUN_TMP};
 use super::sweep;
 use super::sys::{self, Account, Deadline};
@@ -34,7 +35,7 @@ const HARD_WAIT: Duration = Duration::from_secs(5);
 const STAGE_SETUP: u8 = 0;
 const STAGE_CHDIR: u8 = 1;
 const STAGE_EXEC: u8 = 2;
-/// Applying the Landlock ruleset failed.
+/// Applying the Landlock ruleset or the seccomp filter failed.
 const STAGE_CONFINE: u8 = 3;
 
 /// A started program: its process id (also its process group) and the parent
@@ -340,6 +341,7 @@ pub fn spawn(
     // The ruleset's descriptor stays open for the child to apply it (it is
     // close-on-exec, so the program never has it).
     let keep = cmd.confine.raw_fd();
+    let filter = seccomp::filter();
     let close_list: Vec<RawFd> = open_fds_above_2()
         .into_iter()
         .filter(|fd| *fd != keep)
@@ -367,7 +369,10 @@ pub fn spawn(
                     stall,
                 },
                 &close_list,
-                cmd.confine,
+                &Confinement {
+                    ruleset: cmd.confine,
+                    filter: &filter,
+                },
                 cwd.as_ptr(),
                 program.as_ptr(),
                 argv_ptrs.as_ptr(),
@@ -556,6 +561,12 @@ struct ChildFds {
     stall: bool,
 }
 
+/// What the child confines itself with before it starts the program.
+struct Confinement<'a> {
+    ruleset: &'a Ruleset,
+    filter: &'a [libc::sock_filter],
+}
+
 /// What the child does between `fork` and `execve`. Only async-signal-safe
 /// libc calls: no allocation, no locks, no panics.
 ///
@@ -565,7 +576,7 @@ struct ChildFds {
 unsafe fn child_exec(
     fds: &ChildFds,
     close_list: &[RawFd],
-    confine: &Ruleset,
+    confine: &Confinement<'_>,
     cwd: *const libc::c_char,
     program: *const libc::c_char,
     argv: *const *const libc::c_char,
@@ -606,10 +617,10 @@ unsafe fn child_exec(
     if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1 as libc::c_ulong, 0, 0, 0) != 0 {
         fail(fds.report_fd, STAGE_SETUP);
     }
-    // The confinement comes after no_new_privs, which Landlock needs, and
-    // before the program is looked for or started, so that everything from
-    // here on is inside it.
-    if !confine.apply_in_child() {
+    // The confinement comes after no_new_privs, which Landlock and the filter
+    // need, and before the program is looked for or started, so that
+    // everything from here on is inside it.
+    if !confine.ruleset.apply_in_child() || !seccomp::apply_in_child(confine.filter) {
         fail(fds.report_fd, STAGE_CONFINE);
     }
     if libc::chdir(cwd) != 0 {

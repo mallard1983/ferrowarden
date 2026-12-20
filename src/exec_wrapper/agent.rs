@@ -9,7 +9,9 @@
 //! sweep finds nothing of it.
 //!
 //! Neither program is confined by Landlock: they are not the run's program,
-//! and the agent writes only its socket. Both are started the way the run's
+//! and the agent writes only its socket. Both have the filter of the run's
+//! processes ([`super::seccomp`]): the agent does what the main command asks of
+//! it, which can be to load a provider library. Both are started the way the run's
 //! programs are: a cleared environment (`PATH` and `HOME` only), a session of
 //! their own (no controlling terminal to ask a passphrase on), no new
 //! privileges, no descriptor but 0 to 2, and stdout and stderr to
@@ -25,6 +27,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use super::run::{fixed_path, open_fds_above_2};
+use super::seccomp;
 use super::state::{fresh_private_dir, RUN_HOME};
 use super::{sys, Config};
 
@@ -142,15 +145,18 @@ fn command(cfg: &Config, program: &Path, run_dir: &Path, args: &[&OsStr]) -> Com
         .env("HOME", run_dir.join(RUN_HOME))
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    // Read before the fork: the child may not allocate.
+    // Read and made before the fork: the child may not allocate.
     let inherited = open_fds_above_2();
+    let filter = seccomp::filter();
     // SAFETY: the closure runs in the forked child before `exec`, and makes
     // only async-signal-safe calls (`setsid`, `prctl`, `fcntl`) on values
     // prepared above: no allocation, no locks.
     unsafe {
         cmd.pre_exec(move || {
             libc::setsid();
-            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1 as libc::c_ulong, 0, 0, 0) != 0 {
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1 as libc::c_ulong, 0, 0, 0) != 0
+                || !seccomp::apply_in_child(&filter)
+            {
                 return Err(std::io::Error::last_os_error());
             }
             // What the wrapper inherited (sshd's descriptors, say) must not
