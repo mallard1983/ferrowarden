@@ -5058,9 +5058,14 @@ mod bind_and_git {
             return;
         }
         // The agent is looked at from here: it is not a process of the run.
+        // It lives as long as the command, which waits until it was seen.
         let h = host();
         let (key, _) = new_key(&h);
-        let mut req = h.sh("sleep 1");
+        let seen_it = h._tmp.path().join("seen");
+        let mut req = h.sh(&format!(
+            "i=0; while [ ! -e '{}' ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done",
+            seen_it.display()
+        ));
         req.git_key = Some(key);
         let state = h.cfg.state_dir.as_os_str().as_bytes().to_vec();
         let (seen, reply) = std::thread::scope(|scope| {
@@ -5078,6 +5083,7 @@ mod bind_and_git {
                     }
                 }
             }
+            fs::write(&seen_it, "").unwrap();
             (seen, running.join().unwrap())
         });
         ended_ok(&reply);
