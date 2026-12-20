@@ -430,7 +430,7 @@ Not in a release yet. A host's operator can define reads by name, such as a log 
 
 `stdout`, `stderr` and `exit_code` are those of the command root wrote. You can't add an argument, a path or an option.
 
-- `409` `ssh_read_refused`: nothing ran. The message has the reason. `choice_not_offered` means root doesn't offer that value: ask the user which ones there are, and do not guess. `list_not_adopted` and `lock_busy` are worth one more try. Anything else is for the operator.
+- `409` `ssh_read_refused`: nothing ran. The message has the reason. `choice_not_offered` means root doesn't offer that value: ask the user which ones there are, and do not guess. `list_not_adopted`, `lock_busy` and `ticket_expired` are worth one more try. Anything else is for the operator.
 - `503` `ssh_read_unavailable`: Ferrowarden cannot sign the request. Nothing was sent. Tell the operator.
 
 ### Write a file
