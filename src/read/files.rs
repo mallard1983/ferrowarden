@@ -17,7 +17,7 @@
 //! made later is not in the view.
 
 use std::collections::{BTreeSet, HashSet};
-use std::ffi::OsStr;
+use std::ffi::{CString, OsStr};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -33,6 +33,8 @@ pub(crate) const MAX_FILES: usize = 20_000;
 /// The most entries of directories one call looks at.
 const MAX_ENTRIES: usize = 2_000_000;
 const MAX_DEPTH: usize = 64;
+/// The most files of a library directory that are open at once.
+const OPEN_AT_ONCE: usize = 128;
 /// All files must have been looked at within this.
 pub(crate) const WALK_TIME: Duration = Duration::from_secs(30);
 
@@ -413,46 +415,46 @@ impl<S: Show> Walk<'_, S> {
             return Ok(());
         }
         let wanted = self.list(dir)?;
-        // All of one directory at once: changing the ids takes a few calls.
-        let opened: Vec<(String, Result<OwnedFd, i32>)> = self.as_user(|| {
-            let open = |name: String| {
-                // What is no library is only opened if it is a directory.
-                let kind = if is_library(&name) {
-                    libc::O_NONBLOCK
-                } else {
-                    libc::O_DIRECTORY
-                };
-                let fd = sys::openat2(
-                    dir.as_raw_fd(),
-                    OsStr::new(&name),
-                    libc::O_RDONLY | libc::O_NOFOLLOW | kind,
-                    sys::RESOLVE_BENEATH | sys::RESOLVE_NO_SYMLINKS | sys::RESOLVE_NO_XDEV,
-                );
-                // Hundreds of thousands of files are no library: they are
-                // not kept.
-                (is_library(&name) || fd.is_ok()).then_some((name, fd))
-            };
-            wanted.into_iter().filter_map(open).collect()
-        })?;
-        for (name, fd) in opened {
-            let full = join(path, &name);
-            let fd = match fd {
-                Ok(fd) => fd,
-                Err(libc::ELOOP) => {
-                    if let Some(target) = link_target(dir, &name) {
-                        self.show.link(&full, &target)?;
+        let mut below = Vec::new();
+        // Many at once, as changing the ids takes a few calls, but never so
+        // many that the descriptors run out.
+        for some in wanted.chunks(OPEN_AT_ONCE) {
+            let opened: Vec<(&String, Result<OwnedFd, i32>)> = self.as_user(|| {
+                some.iter()
+                    .filter_map(|name| Some((name, open_library(dir, name)?)))
+                    .collect()
+            })?;
+            for (name, fd) in opened {
+                let full = join(path, name);
+                let fd = match fd {
+                    Ok(fd) => fd,
+                    Err(libc::ELOOP) => {
+                        if let Some(target) = link_target(dir, name) {
+                            self.show.link(&full, &target)?;
+                        }
+                        continue;
                     }
-                    continue;
+                    // That says nothing about the file: going on would leave
+                    // out what a program needs.
+                    Err(e @ (libc::EMFILE | libc::ENFILE | libc::ENOMEM)) => {
+                        return Err(unreadable(e))
+                    }
+                    // What the run user cannot open is not in the view.
+                    Err(_) => continue,
+                };
+                let st = fstat(fd.as_raw_fd()).map_err(unreadable)?;
+                if kind(&st) == libc::S_IFDIR {
+                    below.push(name);
+                } else if self.may_show(&fd, &join_all(names, name), &st) {
+                    self.show.file(&full, &fd, true)?;
                 }
-                // What the run user cannot open is not in the view.
-                Err(_) => continue,
-            };
-            let st = fstat(fd.as_raw_fd()).map_err(unreadable)?;
-            let names = join_all(names, &name);
-            if kind(&st) == libc::S_IFDIR {
+            }
+        }
+        // Opened again one by one, so only the directories above stay open.
+        for name in below {
+            if let Some(Ok(fd)) = self.as_user(|| open_library(dir, name))? {
+                let (full, names) = (join(path, name), join_all(names, name));
                 self.library_dir(&full, &fd, &names, depth + 1)?;
-            } else if self.may_show(&fd, &names, &st) {
-                self.show.file(&full, &fd, true)?;
             }
         }
         Ok(())
@@ -463,40 +465,79 @@ impl<S: Show> Walk<'_, S> {
         kind(st) == libc::S_IFREG && self.ours(fd, st) && !self.guard.protected(names, st)
     }
 
-    /// Shows one file of the system that programs read, if it is there.
-    fn data_file(&mut self, path: &str) -> Result<(), Refusal> {
+    /// Shows one file of the system that programs read, if it is there. Says
+    /// whether it did.
+    fn data_file(&mut self, path: &str) -> Result<bool, Refusal> {
         if !self.parent_ours(path) {
-            return Ok(());
+            return Ok(false);
         }
         let Some(fd) = self.open_as_user(path, 0)? else {
-            return Ok(());
+            return Ok(false);
         };
         let st = fstat(fd.as_raw_fd()).map_err(unreadable)?;
-        if self.may_show(&fd, &self.guard.names(path)?, &st) {
+        let show = self.may_show(&fd, &self.guard.names(path)?, &st);
+        if show {
             self.show.file(path, &fd, false)?;
+        }
+        Ok(show)
+    }
+
+    /// The time zone: `/etc/localtime`, and the zone's file it leads to, which
+    /// may be through a zone's older name.
+    fn local_time(&mut self) -> Result<(), Refusal> {
+        let Some(zone) = self.as_user(|| std::fs::canonicalize(LOCAL_TIME).ok())? else {
+            return Ok(());
+        };
+        let Some(path) = zone.to_str().filter(|z| crate::ticket::valid_path(z)) else {
+            return Ok(());
+        };
+        if path == LOCAL_TIME {
+            self.data_file(path)?;
+        } else if at_or_under(path, ZONES) && self.data_file(path)? {
+            self.show.link(LOCAL_TIME, &zone)?;
         }
         Ok(())
     }
+}
 
-    /// The time zone: `/etc/localtime`, and the zone's file it leads to.
-    fn local_time(&mut self) -> Result<(), Refusal> {
-        let Ok(target) = std::fs::read_link(LOCAL_TIME) else {
-            return self.data_file(LOCAL_TIME);
-        };
-        // It is written as an absolute path, or as one from `/etc`.
-        let zone = match target.strip_prefix("..") {
-            Ok(rest) => Path::new("/").join(rest),
-            Err(_) => target.clone(),
-        };
-        let Some(zone) = zone
-            .to_str()
-            .filter(|z| at_or_under(z, ZONES) && crate::ticket::valid_path(z))
-        else {
-            return Ok(());
-        };
-        self.data_file(zone)?;
-        self.show.link(LOCAL_TIME, &target)
+/// Opens `name` in a library directory, when it is a library or a directory.
+/// `ELOOP` is a link to one of them. `None` is anything else; hundreds of
+/// thousands of files are.
+fn open_library(dir: &OwnedFd, name: &str) -> Option<Result<OwnedFd, i32>> {
+    let library = is_library(name);
+    let kind_flag = if library {
+        libc::O_NONBLOCK
+    } else {
+        libc::O_DIRECTORY
+    };
+    let fd = sys::openat2(
+        dir.as_raw_fd(),
+        OsStr::new(name),
+        libc::O_RDONLY | libc::O_NOFOLLOW | kind_flag,
+        sys::RESOLVE_BENEATH | sys::RESOLVE_NO_SYMLINKS | sys::RESOLVE_NO_XDEV,
+    );
+    match fd {
+        _ if library => Some(fd),
+        // A link, when a directory was asked for.
+        Err(libc::ENOTDIR | libc::ELOOP) => links_to_dir(dir, name).then_some(Err(libc::ELOOP)),
+        Ok(_) | Err(libc::EMFILE | libc::ENFILE | libc::ENOMEM) => Some(fd),
+        Err(_) => None,
     }
+}
+
+/// Whether `name` in `dir` is a link that leads to a directory.
+fn links_to_dir(dir: &OwnedFd, name: &str) -> bool {
+    let Ok(name) = CString::new(name) else {
+        return false;
+    };
+    let kind_of = |flags: libc::c_int| {
+        // SAFETY: `stat` is plain data, for which zeroes are valid.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `name` is NUL-terminated and `st` is valid for the call.
+        let rc = unsafe { libc::fstatat(dir.as_raw_fd(), name.as_ptr(), &mut st, flags) };
+        (rc == 0).then(|| kind(&st))
+    };
+    kind_of(libc::AT_SYMLINK_NOFOLLOW) == Some(libc::S_IFLNK) && kind_of(0) == Some(libc::S_IFDIR)
 }
 
 fn link_target(dir: &OwnedFd, name: &str) -> Option<PathBuf> {

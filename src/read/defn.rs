@@ -177,6 +177,11 @@ impl Definition {
                     if rest.iter().map(|w| w.len()).sum::<usize>() > MAX_RUN {
                         return Err(());
                     }
+                    // A NUL could not be passed on, and no other control
+                    // character is there on purpose.
+                    if rest.iter().any(|w| w.chars().any(char::is_control)) {
+                        return Err(());
+                    }
                     run = Some(rest.to_vec());
                 }
                 ["choice", name, values @ ..] => {
@@ -315,6 +320,15 @@ allow /var/log/nginx/error.log
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| (*x).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_control_character_in_run_is_an_error() {
+        for bad in ["a\0b", "\u{1b}[m", "a\u{7f}"] {
+            let text = format!("target t\nrun /usr/bin/tail {bad}\n");
+            assert_eq!(Definition::parse(&text), Err(()));
+        }
+        assert!(Definition::parse("target t\nrun /usr/bin/tail a\tb\n").is_ok());
     }
 
     #[test]

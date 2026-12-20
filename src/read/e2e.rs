@@ -63,6 +63,7 @@ struct Answer {
     first: String,
     out: String,
     err: String,
+    /// Below 0 when a signal ended the helper itself.
     status: i32,
 }
 
@@ -83,6 +84,8 @@ struct Call {
     off: Vec<Layer>,
     uid: Option<u32>,
     time: Duration,
+    /// Where stdout goes, instead of to the test.
+    out: Option<i32>,
 }
 
 struct Lab {
@@ -113,7 +116,7 @@ impl Lab {
         // container's own may not.
         sh(&format!(
             "awk '$5 ~ \"^/srv\" {{print $5}}' /proc/self/mountinfo | sort -r | xargs -r -n1 umount -l; \
-             mount -t tmpfs none /srv; \
+             mount -t tmpfs -o mode=0755 none /srv; \
              rm -rf /etc/ferrowarden-exec /var/lib/ferrowarden-* /run/ferrowarden-exec /usr/local/lib/fwtest*; \
              mkdir -p /etc/ferrowarden-exec/reads /run/ferrowarden-exec; \
              mkdir -p -m 0700 /var/lib/ferrowarden-read /var/lib/ferrowarden-install; \
@@ -193,6 +196,7 @@ impl Lab {
             off: Vec::new(),
             uid: Some(self.uid),
             time: Duration::from_secs(20),
+            out: None,
         }
     }
 
@@ -237,7 +241,7 @@ impl Lab {
             uid: call.uid,
             arguments: 0,
             input: stdin.as_raw_fd(),
-            out: out.as_raw_fd(),
+            out: call.out.unwrap_or(out.as_raw_fd()),
             err: err.as_raw_fd(),
         };
         let left_open = CString::new(KEY).unwrap();
@@ -247,6 +251,13 @@ impl Lab {
         if pid == 0 {
             // SAFETY: a plain call with a NUL-terminated string.
             unsafe { libc::open(left_open.as_ptr(), libc::O_RDONLY) };
+            // What a login session has, whatever the container's limit is.
+            let files = libc::rlimit {
+                rlim_cur: 1024,
+                rlim_max: 1024,
+            };
+            // SAFETY: `files` is valid for the call.
+            unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &files) };
             let status = match run(&cfg, &caller) {
                 Ok(status) => status,
                 Err(refusal) => {
@@ -272,7 +283,11 @@ impl Lab {
             first: first.to_owned(),
             out: rest.to_owned(),
             err: text(&mut err),
-            status: libc::WEXITSTATUS(status),
+            status: if libc::WIFEXITED(status) {
+                libc::WEXITSTATUS(status)
+            } else {
+                -libc::WTERMSIG(status)
+            },
         }
     }
 
@@ -623,8 +638,15 @@ fn e2e_a_file_made_later_is_not_shown() {
             let _ = std::fs::remove_file(&late);
             let (secret, to) = (lab.secret.clone(), late.clone());
             let writer = std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(900));
-                put(&to, secret.as_bytes(), 0o600);
+                // Once the command runs, its view is as it will be.
+                let until = Instant::now() + Duration::from_secs(20);
+                while sh("pgrep -f '^/usr/local/bin/attack late' || true").is_empty() {
+                    assert!(Instant::now() < until, "the command did not start");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                let new = format!("{to}.new");
+                put(&new, secret.as_bytes(), 0o600);
+                std::fs::rename(&new, &to).unwrap();
             });
             let a = lab.without(off);
             writer.join().unwrap();
@@ -695,6 +717,58 @@ fn e2e_programs_start_through_links_and_only_if_safe() {
     // is one.
     lab.define("target host-a\nrun /usr/local/bin/attack-with-library library\n");
     assert_eq!(lab.without(&[]).out, "from the library\n");
+
+    // An `allow` line that holds the program or its library as well.
+    sh("mkdir -p /srv/tool && cp /usr/local/bin/attack-with-library /srv/tool/ && echo x > /srv/tool/data");
+    for (program, allow) in [
+        ("/srv/tool/attack-with-library", "/srv/tool"),
+        ("/usr/local/bin/attack-with-library", "/usr/local/lib"),
+    ] {
+        lab.define(&format!(
+            "target host-a\nrun {program} library\nallow {allow}\n"
+        ));
+        assert_eq!(lab.without(&[]).out, "from the library\n", "{allow}");
+    }
+    // It does not let a protected file through.
+    let mut call = lab.call();
+    call.list = protecting(&["/srv/tool/data"]);
+    lab.define("target host-a\nrun /srv/tool/attack-with-library library\nallow /srv/tool\n");
+    assert_eq!(lab.make(&call).refused(), Some(reason::FILE_PROTECTED));
+
+    // More libraries in one directory than a process may have open.
+    sh(
+        "mkdir -p /usr/local/lib/fwtest-many/real && cd /usr/local/lib/fwtest-many \
+        && seq -f 'lib%g.so' 1500 | xargs touch && chmod -R go+rX . \
+        && echo last > real/liblast.so && ln -s real compat && ln -s /srv/tool outside",
+    );
+    lab.define(&format!(
+        "target host-a\nrun {ATTACK} list /usr/local/lib/fwtest-many\n"
+    ));
+    let shown = lab.without(&[]).out;
+    let shown = shown.lines().filter(|l| l.starts_with("[lib")).count();
+    assert_eq!(shown, 1500);
+    // By the directory's other name, which is a link. A link out of the view
+    // leads nowhere.
+    lab.define(&format!(
+        "target host-a\nrun {ATTACK} cat /usr/local/lib/fwtest-many/compat/liblast.so\n"
+    ));
+    assert_eq!(lab.without(&[]).out, "last\n");
+    lab.define(&format!(
+        "target host-a\nrun {ATTACK} cat /usr/local/lib/fwtest-many/outside/data\n"
+    ));
+    assert_eq!(lab.without(&[]).out, "");
+
+    // The time zone, by a zone's older name.
+    let zone = |link: &str| {
+        sh(&format!("ln -sfn {link} /etc/localtime"));
+        lab.define(&format!("target host-a\nrun {ATTACK} cat /etc/localtime\n"));
+        lab.without(&[]).out
+    };
+    put("/usr/share/zoneinfo/Fwtest/New", b"a zone\n", 0o644);
+    sh("ln -sfn New /usr/share/zoneinfo/Fwtest/Old");
+    assert_eq!(zone("/usr/share/zoneinfo/Fwtest/New"), "a zone\n");
+    assert_eq!(zone("../usr/share/zoneinfo/Fwtest/Old"), "a zone\n");
+    assert_eq!(zone("/srv/tool/data"), "");
 
     let bad = "/usr/local/bin/fwtest-program";
     let program = |make: &str| {
@@ -789,6 +863,48 @@ fn e2e_a_ticket_is_for_one_call() {
 
 #[test]
 #[ignore = "needs the host of scripts/read-helper-test.sh"]
+fn e2e_a_link_in_the_view_leads_nowhere() {
+    use super::files::Show as _;
+    use super::view::{enter_namespaces, View};
+
+    let _lab = Lab::new();
+    sh("mkdir -m 0700 /srv/outside /var/lib/ferrowarden-read/view");
+    // SAFETY: the child has one thread, and never returns from here.
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0);
+    if pid == 0 {
+        let tried = || -> Result<[bool; 3], super::Refusal> {
+            let layers = super::Layers::default();
+            enter_namespaces(&layers)?;
+            let mut view = View::new(Path::new("/var/lib/ferrowarden-read/view"), &layers)?;
+            let file = std::fs::File::open(LOG)
+                .map_err(|_| super::Refusal("test"))?
+                .into();
+            view.link("/a", Path::new("/srv/outside"))?;
+            view.link("/up", Path::new("../../../../srv/outside"))?;
+            Ok([
+                view.file("/a/x", &file, false).is_err(),
+                view.dir("/a/y").is_err(),
+                view.file("/up/z/x", &file, false).is_err(),
+            ])
+        };
+        let status = i32::from(!matches!(tried(), Ok([true, true, true])));
+        // SAFETY: ends the child.
+        unsafe { libc::_exit(status) };
+    }
+    let mut status = 0;
+    // SAFETY: `status` is valid for the call.
+    assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+    assert_eq!(status, 0);
+    assert_eq!(
+        sh("ls -A /srv/outside"),
+        "",
+        "something was made on the host"
+    );
+}
+
+#[test]
+#[ignore = "needs the host of scripts/read-helper-test.sh"]
 fn e2e_who_may_call_and_where() {
     let lab = Lab::new();
     lab.define_attack(&format!("cat {LOG}"));
@@ -840,8 +956,11 @@ fn e2e_who_may_call_and_where() {
         sh(&mend);
         assert!(lab.without(&[]).ran());
     }
-    lab.define("target host-a\nrun tail\n");
-    assert_eq!(lab.without(&[]).refused(), Some(reason::DEFINITION_INVALID));
+    let long = format!("target host-a\nrun {ATTACK}\n{}", "\n".repeat(64 * 1024));
+    for bad in ["target host-a\nrun tail\n", &long] {
+        lab.define(bad);
+        assert_eq!(lab.without(&[]).refused(), Some(reason::DEFINITION_INVALID));
+    }
     lab.define(&format!(
         "target host-a\nrun {ATTACK} cat {LOG}\npower sockets\n"
     ));
@@ -867,6 +986,20 @@ fn e2e_how_a_command_ends() {
     let a = lab.make(&call);
     assert!(started.elapsed() < Duration::from_secs(10));
     assert_eq!((a.out.as_str(), a.status), ("sleeping\n", 137));
+
+    // A reader that stops reading does not hold the call.
+    lab.define("target host-a\nrun /usr/bin/yes\n");
+    let mut ends = [0; 2];
+    // SAFETY: `ends` has room for the two descriptors.
+    assert_eq!(unsafe { libc::pipe(ends.as_mut_ptr()) }, 0);
+    let mut call = lab.call();
+    call.time = Duration::from_millis(700);
+    call.out = Some(ends[1]);
+    let started = Instant::now();
+    assert_eq!(lab.make(&call).status, 137);
+    assert!(started.elapsed() < Duration::from_secs(10));
+    // SAFETY: both are this test's own.
+    unsafe { (libc::close(ends[0]), libc::close(ends[1])) };
 
     // A process left behind ends with the command, and does not hold the
     // call.
@@ -898,7 +1031,7 @@ fn e2e_a_command_ends_with_its_helper() {
             "flock -n -x /run/ferrowarden-exec/protected.lock true && echo free || echo held";
         assert_eq!(sh(lock), "held");
         sh(&format!("kill -9 $(ps -o ppid= -p {command})"));
-        running.join().unwrap();
+        assert_eq!(running.join().unwrap().status, -libc::SIGKILL);
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(sh(find), "", "the command goes on");
         assert_eq!(sh(lock), "free");

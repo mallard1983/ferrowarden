@@ -27,6 +27,8 @@ pub(crate) enum WalkError {
     /// A component is a symlink or not a directory, or something on the way
     /// is not owned by the trusted user or can be changed by someone else.
     Unsafe,
+    /// The file is longer than its reader takes.
+    TooLong,
     /// Anything else (including an ACL that could not be read).
     Io,
 }
@@ -280,7 +282,7 @@ impl Fs {
     pub(crate) fn open_private_dir(&self, dir: &Path, create: bool) -> Result<OwnedFd, DirError> {
         let walk = |e: WalkError| match e {
             WalkError::Missing => DirError::Missing,
-            WalkError::Unsafe => DirError::Unsafe,
+            WalkError::Unsafe | WalkError::TooLong => DirError::Unsafe,
             WalkError::Io => DirError::Io,
         };
         let fd = match self.open_dir(dir) {
@@ -344,7 +346,7 @@ impl Fs {
             .read_to_end(&mut out)
             .map_err(|_| WalkError::Io)?;
         if out.len() > max {
-            return Err(WalkError::Unsafe);
+            return Err(WalkError::TooLong);
         }
         Ok(out)
     }
@@ -501,7 +503,7 @@ impl Fs {
             .open_dir(path.parent().ok_or(reason::PARENT_UNSAFE)?)
             .map_err(|e| match e {
                 WalkError::Missing => reason::NO_PARENT,
-                WalkError::Unsafe | WalkError::Io => reason::PARENT_UNSAFE,
+                WalkError::Unsafe | WalkError::TooLong | WalkError::Io => reason::PARENT_UNSAFE,
             })?;
         let pfd = parent.as_raw_fd();
 
@@ -954,7 +956,7 @@ mod tests {
         assert_eq!(fs.read_file(Path::new("/etc/f"), 10).unwrap(), b"hello");
         assert_eq!(
             fs.read_file(Path::new("/etc/f"), 4).unwrap_err(),
-            WalkError::Unsafe
+            WalkError::TooLong
         );
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o664)).unwrap();
         assert_eq!(

@@ -247,7 +247,9 @@ impl Mounts {
     }
 
     /// Every name on this host of `path` itself, without what is mounted under
-    /// it. `None` when it cannot be answered.
+    /// it. `None` when it cannot be answered. A name that another mount covers
+    /// now is one of them, on purpose: whoever protected the file by that name
+    /// did not mean to give it up by mounting something over it.
     // For `ferrowarden-read`, which shares this file.
     #[allow(dead_code)]
     pub(crate) fn aliases(&self, path: &str) -> Option<Vec<String>> {

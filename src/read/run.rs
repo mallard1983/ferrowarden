@@ -214,11 +214,14 @@ pub(crate) fn run(cfg: &Config, caller: &Caller) -> Result<i32, Refusal> {
         files: 0,
         entries: 0,
     };
+    // The first to show a file says whether it may run. So the program and
+    // the libraries come before an `allow` line that holds them too; every
+    // file under one is still checked by its rules.
+    walk.program(definition.program())?;
+    walk.libraries()?;
     for path in &definition.allows {
         walk.allowed(path)?;
     }
-    walk.program(definition.program())?;
-    walk.libraries()?;
 
     let started = format!("ok {}\n", fsx::hex(&sha384));
     view::run(
@@ -264,6 +267,7 @@ fn definition(cfg: &Config, fs: &fsx::Fs, name: &str) -> Result<(Definition, [u8
     let bytes = match fs.read_file(&path, defn::MAX_DEFN) {
         Ok(bytes) => bytes,
         Err(fsx::WalkError::Missing) => return refuse(reason::NOT_DEFINED),
+        Err(fsx::WalkError::TooLong) => return refuse(reason::DEFINITION_INVALID),
         Err(e) => return Err(not_prepared(e)),
     };
     let invalid = Refusal(reason::DEFINITION_INVALID);
@@ -273,7 +277,9 @@ fn definition(cfg: &Config, fs: &fsx::Fs, name: &str) -> Result<(Definition, [u8
 }
 
 /// Takes the locks, spends the ticket and takes its list. Returns the shared
-/// protected-file lock, and the lists of every target of this host.
+/// protected-file lock, and the lists of every target of this host. Those
+/// are the lists this call goes by: one that a later call brings does not
+/// change a read that is under way, as if that had ended before.
 fn settle(
     cfg: &Config,
     fs: &fsx::Fs,

@@ -2,7 +2,7 @@
 //! change to the run user's ids. Every one fails closed: an error is the
 //! caller's refusal.
 
-use std::ffi::{CStr, OsStr};
+use std::ffi::OsStr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
 use crate::install::accounts::RunIds;
@@ -81,9 +81,11 @@ pub(crate) fn openat2(dir: RawFd, name: &OsStr, flags: i32, resolve: u64) -> Res
     })
 }
 
-/// Mounts the very file `file` is open on at `target`, with `attrs`. Nothing
-/// is looked up by the file's name, so what was checked is what is mounted.
-pub(crate) fn bind(file: &OwnedFd, target: &CStr, attrs: u64) -> Result<(), i32> {
+/// Mounts the very file `file` is open on at `name` in `dir`, with `attrs`.
+/// Nothing is looked up by the file's own name, so what was checked is what is
+/// mounted. A link at `name` is not followed.
+pub(crate) fn bind(file: &OwnedFd, dir: &OwnedFd, name: &OsStr, attrs: u64) -> Result<(), i32> {
+    let name = cstring(name)?;
     let flags = OPEN_TREE_CLONE | libc::O_CLOEXEC | libc::AT_EMPTY_PATH;
     // SAFETY: the path is an empty NUL-terminated string.
     let tree = owned(unsafe {
@@ -118,8 +120,8 @@ pub(crate) fn bind(file: &OwnedFd, target: &CStr, attrs: u64) -> Result<(), i32>
             SYS_MOVE_MOUNT,
             tree.as_raw_fd() as libc::c_long,
             c"".as_ptr(),
-            libc::AT_FDCWD as libc::c_long,
-            target.as_ptr(),
+            dir.as_raw_fd() as libc::c_long,
+            name.as_ptr(),
             MOVE_MOUNT_F_EMPTY_PATH,
         )
     })?;

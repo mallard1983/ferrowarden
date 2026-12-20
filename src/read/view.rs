@@ -16,7 +16,6 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::{symlink, DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -91,6 +90,8 @@ pub(crate) fn enter_namespaces(layers: &Layers) -> Result<(), Refusal> {
 /// The root of the view, being filled.
 pub(crate) struct View<'a> {
     base: PathBuf,
+    /// The same, open.
+    root: OwnedFd,
     /// What is in it, for Landlock: the second boundary has its own list.
     shown: BTreeMap<String, Access>,
     layers: &'a Layers,
@@ -108,8 +109,11 @@ impl<'a> View<'a> {
             Some(c"mode=0755,size=16m,nr_inodes=1000000"),
         )
         .map_err(failed)?;
+        let flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW;
+        let root = fsx::openat(libc::AT_FDCWD, base.as_os_str(), flags, 0).map_err(failed)?;
         let mut view = Self {
             base: base.to_owned(),
+            root,
             shown: BTreeMap::new(),
             layers,
         };
@@ -118,36 +122,56 @@ impl<'a> View<'a> {
         Ok(view)
     }
 
-    fn at(&self, path: &str) -> PathBuf {
-        self.base.join(path.trim_start_matches('/'))
+    /// The directory `path` of the view, made with those above it if it is not
+    /// there. It is looked up from the view's root without leaving it and
+    /// without following a link: one that was made in the view, and leads to
+    /// a place of the host, takes nothing there.
+    fn make_dir(&self, path: &Path) -> Result<OwnedFd, i32> {
+        let flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW;
+        let resolve = sys::RESOLVE_BENEATH | sys::RESOLVE_NO_SYMLINKS;
+        let open =
+            |dir: &OwnedFd, name: &OsStr| sys::openat2(dir.as_raw_fd(), name, flags, resolve);
+        let path = path.strip_prefix("/").map_err(|_| libc::EINVAL)?;
+        let mut at = open(&self.root, OsStr::new("."))?;
+        if path.as_os_str().is_empty() {
+            return Ok(at);
+        }
+        match open(&self.root, path.as_os_str()) {
+            Err(libc::ENOENT) => {}
+            found => return found,
+        }
+        for name in path {
+            let c = CString::new(name.as_bytes()).map_err(|_| libc::EINVAL)?;
+            // SAFETY: `c` is a NUL-terminated string that outlives the call.
+            match rc(unsafe { libc::mkdirat(at.as_raw_fd(), c.as_ptr(), 0o755) }) {
+                Ok(()) | Err(libc::EEXIST) => {}
+                Err(e) => return Err(e),
+            }
+            at = open(&at, name)?;
+        }
+        Ok(at)
     }
 
-    /// The directory, and those above it.
-    fn make_dirs(&self, path: &Path) -> Result<(), Refusal> {
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o755)
-            .create(path)
-            .map_err(failed)
+    /// The directory `path` goes in, and its name there.
+    fn place<'p>(&self, path: &'p str) -> Result<(OwnedFd, &'p OsStr), Refusal> {
+        let path = Path::new(path);
+        let (parent, name) = path
+            .parent()
+            .zip(path.file_name())
+            .ok_or(Refusal(reason::VIEW_FAILED))?;
+        Ok((self.make_dir(parent).map_err(failed)?, name))
     }
 
     /// An empty file to mount `fd` on. `false` when the path is there already.
     fn bind(&self, path: &str, fd: &OwnedFd, attrs: u64) -> Result<bool, Refusal> {
-        let at = self.at(path);
-        self.make_dirs(at.parent().ok_or(Refusal(reason::VIEW_FAILED))?)?;
+        let (dir, name) = self.place(path)?;
         // data-inventory: read-helper-view
-        match File::options()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&at)
-        {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+        match make_mount_point(&dir, name) {
+            Ok(()) => {}
+            Err(libc::EEXIST) => return Ok(false),
             Err(e) => return Err(failed(e)),
         }
-        let at = CString::new(at.as_os_str().as_bytes()).map_err(failed)?;
-        sys::bind(fd, &at, attrs).map_err(failed)?;
+        sys::bind(fd, &dir, name, attrs).map_err(failed)?;
         Ok(true)
     }
 
@@ -205,22 +229,29 @@ impl Show for View<'_> {
     }
 
     fn link(&mut self, path: &str, target: &Path) -> Result<(), Refusal> {
-        let at = self.at(path);
-        self.make_dirs(at.parent().ok_or(Refusal(reason::VIEW_FAILED))?)?;
-        match symlink(target, &at) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        let (dir, name) = self.place(path)?;
+        let name = CString::new(name.as_bytes()).map_err(failed)?;
+        let target = CString::new(target.as_os_str().as_bytes()).map_err(failed)?;
+        // SAFETY: both strings are NUL-terminated and outlive the call.
+        match rc(unsafe { libc::symlinkat(target.as_ptr(), dir.as_raw_fd(), name.as_ptr()) }) {
+            Ok(()) | Err(libc::EEXIST) => Ok(()),
             Err(e) => Err(failed(e)),
         }
     }
 
     fn dir(&mut self, path: &str) -> Result<(), Refusal> {
-        self.make_dirs(&self.at(path))?;
+        self.make_dir(Path::new(path)).map_err(failed)?;
         if !self.shown.keys().any(|d| at_or_under(path, d)) {
             self.shown.insert(path.to_owned(), Access::Tree);
         }
         Ok(())
     }
+}
+
+/// Makes the empty file `name` in `dir`. `EEXIST` when there is anything.
+fn make_mount_point(dir: &OwnedFd, name: &OsStr) -> Result<(), i32> {
+    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW;
+    fsx::openat(dir.as_raw_fd(), name, flags, 0o600).map(drop)
 }
 
 fn pipe() -> Result<(OwnedFd, OwnedFd), Refusal> {
@@ -244,9 +275,9 @@ fn exit_code(status: libc::c_int) -> i32 {
 const NO_VIEW: u8 = 1;
 const NO_COMMAND: u8 = 2;
 
-/// Runs `argv` in the view, for at most `limit`. `started` is written to `out` once the command
-/// runs, before any of its output. `Ok` is the command's exit status;
-/// an `Err` means that it did not start.
+/// Runs `argv` in the view, for at most `limit`. `started` is written to
+/// `out` once the command runs, before any of its output. `Ok` is the
+/// command's exit status; an `Err` means that it did not start.
 pub(crate) fn run(
     view: View<'_>,
     argv: &[String],
@@ -334,10 +365,34 @@ fn end(pid: libc::pid_t, until: Instant) -> Result<libc::c_int, Refusal> {
     }
 }
 
-fn write_all(fd: RawFd, mut data: &[u8]) -> Result<(), ()> {
+/// The milliseconds until `until`, for `poll`, rounded up. `None` when it is
+/// past.
+fn wait_ms(until: Instant) -> Option<libc::c_int> {
+    let left = until.checked_duration_since(Instant::now())?;
+    Some(left.as_millis().min(60_000) as libc::c_int + 1)
+}
+
+/// Writes all of `data`, or fails at `until`: a reader that has stopped
+/// reading does not hold the helper, and the locks it has, any longer.
+fn write_all(fd: RawFd, mut data: &[u8], until: Instant) -> Result<(), ()> {
     while !data.is_empty() {
-        // SAFETY: `data` is valid for its length.
-        let n = unsafe { libc::write(fd, data.as_ptr().cast(), data.len()) };
+        let mut polled = libc::pollfd {
+            fd,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        // SAFETY: `polled` is one valid entry.
+        let n = unsafe { libc::poll(&mut polled, 1, wait_ms(until).ok_or(())?) };
+        if n < 0 && errno() != libc::EINTR {
+            return Err(());
+        }
+        if n <= 0 {
+            continue;
+        }
+        // A pipe that can be written to takes this much without blocking.
+        let part = &data[..data.len().min(libc::PIPE_BUF)];
+        // SAFETY: `part` is valid for its length.
+        let n = unsafe { libc::write(fd, part.as_ptr().cast(), part.len()) };
         match n {
             0.. => data = &data[n as usize..],
             _ if errno() == libc::EINTR => {}
@@ -348,16 +403,14 @@ fn write_all(fd: RawFd, mut data: &[u8]) -> Result<(), ()> {
 }
 
 /// Copies the two outputs until both are closed, `until`, or a write fails.
-/// (A write may wait for its reader past `until`: the alarm of the program
-/// ends that.)
 fn hand_on(started: &[u8], pairs: [(OwnedFd, RawFd); 2], until: Instant) {
     let mut open: Vec<(OwnedFd, RawFd)> = pairs.into_iter().collect();
-    if write_all(open[0].1, started).is_err() {
+    if write_all(open[0].1, started, until).is_err() {
         return;
     }
     let mut buf = vec![0u8; 64 * 1024];
     while !open.is_empty() {
-        let Some(left) = until.checked_duration_since(Instant::now()) else {
+        let Some(ms) = wait_ms(until) else {
             return;
         };
         let mut polled: Vec<libc::pollfd> = open
@@ -368,7 +421,6 @@ fn hand_on(started: &[u8], pairs: [(OwnedFd, RawFd); 2], until: Instant) {
                 revents: 0,
             })
             .collect();
-        let ms = left.as_millis().min(60_000) as libc::c_int + 1;
         // SAFETY: `polled` is valid for its length.
         let n = unsafe { libc::poll(polled.as_mut_ptr(), polled.len() as libc::nfds_t, ms) };
         if n < 0 && errno() != libc::EINTR {
@@ -386,7 +438,7 @@ fn hand_on(started: &[u8], pairs: [(OwnedFd, RawFd); 2], until: Instant) {
             let n = unsafe { libc::read(from.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
             match n {
                 1.. => {
-                    if write_all(*to, &buf[..n as usize]).is_err() {
+                    if write_all(*to, &buf[..n as usize], until).is_err() {
                         return;
                     }
                 }
@@ -467,8 +519,12 @@ fn new_root(view: &View<'_>) -> Result<(), i32> {
     let base = CString::new(view.base.as_os_str().as_bytes()).map_err(|_| libc::EINVAL)?;
     let quiet = libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
     if view.layers.on(Layer::Root) {
-        let proc_at =
-            CString::new(view.at("/proc").as_os_str().as_bytes()).map_err(|_| libc::EINVAL)?;
+        // `pivot_root` moves the root of every process that shares these
+        // mounts, and the helper is one: the command gets its own copy.
+        // SAFETY: a plain call with integers.
+        rc(unsafe { libc::unshare(libc::CLONE_NEWNS) })?;
+        let proc_at = CString::new(view.base.join("proc").as_os_str().as_bytes())
+            .map_err(|_| libc::EINVAL)?;
         // Only the processes: nothing of the kernel's that `/proc` also shows.
         mount(
             Some(c"proc"),
