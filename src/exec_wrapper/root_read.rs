@@ -14,6 +14,10 @@
 //! * `ok <sha384>`: the command runs. Its stdout and stderr are relayed as
 //!   they come, up to the same ceiling as any run's, and its exit status is
 //!   the helper's.
+//!   When a signal ended the helper itself, the output was cut short (its own
+//!   time limit, or it was killed), and the run counts as one whose time was
+//!   up: what came of a secret at the cut must be withheld. The command cannot
+//!   cause or hide that: how it ended is always in an exit status.
 //! * `refused <reason>`, the end of the output and exit status 1: no command
 //!   ran, and the reason is passed on.
 //! * Anything else is no answer, and nothing of it is passed on.
@@ -204,7 +208,7 @@ pub fn run(
             Outcome::Ran {
                 definition,
                 exit: ended.unwrap_or(ExitStatus::Signal(libc::SIGKILL as u8)),
-                timed_out,
+                timed_out: timed_out || matches!(exit, Some(ExitStatus::Signal(_))),
                 ended: ended.is_some(),
             }
         }

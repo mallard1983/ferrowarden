@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use super::files::{Show, LIB_DIRS};
-use super::{reason, refuse, seccomp, sys, Layer, Layers, Refusal};
+use super::{reason, refuse, seccomp, sys, Ended, Layer, Layers, Refusal};
 use crate::install::fsx::{self, errno, fstat};
 use crate::landlock::{Access, Domain};
 use crate::mountinfo::at_or_under;
@@ -276,8 +276,8 @@ const NO_VIEW: u8 = 1;
 const NO_COMMAND: u8 = 2;
 
 /// Runs `argv` in the view, for at most `limit`. `started` is written to
-/// `out` once the command runs, before any of its output. `Ok` is the
-/// command's exit status; an `Err` means that it did not start.
+/// `out` once the command runs, before any of its output. An `Err`
+/// means that it did not start.
 pub(crate) fn run(
     view: View<'_>,
     argv: &[String],
@@ -285,7 +285,7 @@ pub(crate) fn run(
     started: &[u8],
     out: RawFd,
     err: RawFd,
-) -> Result<i32, Refusal> {
+) -> Result<Ended, Refusal> {
     let argv: Vec<CString> = argv
         .iter()
         .map(|a| CString::new(a.as_str()))
@@ -337,14 +337,11 @@ pub(crate) fn run(
         Ok(Output::Whole) => until,
         _ => Instant::now(),
     };
-    let status = end(pid, until)?;
+    let status = end(pid, until);
     drop(helper_write);
-    // Output that did not arrive is never a success, whatever the command
-    // made of it.
-    Ok(match result? {
-        Output::Whole => exit_code(status),
-        Output::Late => 128 + libc::SIGKILL,
-        Output::Lost => 128 + libc::SIGPIPE,
+    Ok(match (result?, status) {
+        (Output::Whole, Some(status)) => Ended::Status(exit_code(status)),
+        _ => Ended::CutShort,
     })
 }
 
@@ -357,26 +354,26 @@ enum Output {
     Lost,
 }
 
-/// Waits for the command until `until`, then ends it.
-fn end(pid: libc::pid_t, until: Instant) -> Result<libc::c_int, Refusal> {
+/// Waits for the command until `until`, and ends it then. `None`: it did not
+/// end by itself.
+fn end(pid: libc::pid_t, until: Instant) -> Option<libc::c_int> {
     let mut status = 0;
     loop {
         // SAFETY: `status` is valid for the call.
         match unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } {
             0 if Instant::now() < until => std::thread::sleep(Duration::from_millis(5)),
             0 => {
-                // SAFETY: a plain call; the child has not been waited for, so
-                // the number is still its own.
-                unsafe { libc::kill(pid, libc::SIGKILL) };
-                // SAFETY: as above.
-                if unsafe { libc::waitpid(pid, &mut status, 0) } == pid {
-                    return Ok(status);
+                // SAFETY: plain calls; the child has not been waited for, so
+                // the number is still its own, and `status` is valid.
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                    libc::waitpid(pid, &mut status, 0);
                 }
-                return refuse(reason::INTERNAL);
+                return None;
             }
-            n if n == pid => return Ok(status),
+            n if n == pid => return Some(status),
             _ if errno() == libc::EINTR => {}
-            _ => return refuse(reason::INTERNAL),
+            _ => return None,
         }
     }
 }

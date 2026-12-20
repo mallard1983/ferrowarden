@@ -28,6 +28,30 @@ pub(crate) fn refuse<T>(code: &'static str) -> Result<T, Refusal> {
     Err(Refusal(code))
 }
 
+/// How a command that started ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ended {
+    /// By itself, with this exit status, and all its output is handed on.
+    Status(i32),
+    /// Its time was up, or its output could not be handed on: what there is
+    /// of the output may stop anywhere, in the middle of a secret too.
+    CutShort,
+}
+
+/// Ends the helper the way that says [`Ended::CutShort`]: by a signal. An
+/// exit status cannot say it, because the command picks its own. `sudo` ends
+/// itself with the signal that ended its program, so the wrapper sees it.
+pub(crate) fn end_cut_short() -> ! {
+    // SAFETY: plain calls with constant arguments. `arm_deadline` has made
+    // sure that the signal ends the process; the second call is for a caller
+    // that has not.
+    unsafe {
+        libc::signal(libc::SIGALRM, libc::SIG_DFL);
+        libc::raise(libc::SIGALRM);
+    }
+    std::process::abort()
+}
+
 /// The reasons of a refusal. Those of a ticket are beside the ticket, and
 /// `lock_busy` is the installer's.
 pub(crate) mod reason {

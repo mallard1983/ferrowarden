@@ -206,7 +206,7 @@ A request with the field `root_read` (a signed ticket and the list of protected 
 
 The helper's first line decides, and nothing is passed on before it:
 
-- `ok <SHA-384 of the definition>`: the command runs. Its stdout and stderr are passed on as they come, under the same output limit as any run's, and the end frame has its exit code or signal and that hash (`definition_sha384`).
+- `ok <SHA-384 of the definition>`: the command runs. Its stdout and stderr are passed on as they come, under the same output limit as any run's, and the end frame has its exit code and that hash (`definition_sha384`). The helper ends a command after 60 seconds, whatever `timeout_ms` is. It then ends itself by a signal, which `sudo` passes on, and the end frame says `timed_out`. Ferrowarden treats that output as it does any run's that was cut short: the part in which a secret could have been cut in two is withheld.
 - `refused <reason>`, then nothing more and exit code 1: no command ran. The refusal is `read_refused`, and its message is the reason and nothing else.
 - Anything else (no `sudo`, no helper, another text, a longer line, no line in time) is `read_unavailable` with a fixed message, and none of what was said is passed on.
 

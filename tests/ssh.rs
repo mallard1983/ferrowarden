@@ -1529,23 +1529,27 @@ async fn a_process_of_the_run_user_cannot_look_into_a_root_read() {
     });
     let look = async {
         let names = "for p in /proc/[0-9]*; do cat $p/comm 2>/dev/null; done";
-        let mut seen = String::new();
         for _ in 0..60 {
             let (_, out) = on_host(&["bash", "-c", names]);
-            seen = String::from_utf8_lossy(&out).into_owned();
-            if seen.lines().any(|l| l == "sleep") {
+            if String::from_utf8_lossy(&out).lines().any(|l| l == "sleep") {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         // Every process whose descriptors or environment this user can read,
-        // beside one of its own to show that it would see them.
-        let open = as_read_user(
+        // beside one of its own to show that it would see them. After them,
+        // the names of all that still run: the processes of the call must be
+        // among those, or there was nothing to look at.
+        let looked = as_read_user(
             "sleep 5 & own=$!; for p in /proc/[0-9]*; do \
              if ls $p/fd/0 >/dev/null 2>&1 || head -c 1 $p/environ >/dev/null 2>&1; then \
-             [ ${p#/proc/} = $own ] && echo own || cat $p/comm; fi; done; kill $own",
+             [ ${p#/proc/} = $own ] && echo own || cat $p/comm 2>/dev/null; fi; done; \
+             kill $own; wait $own 2>/dev/null; echo == running; \
+             for p in /proc/[0-9]*; do cat $p/comm 2>/dev/null; done; echo == end",
         );
-        (seen, open)
+        let (open, rest) = looked.split_once("== running\n").unwrap_or_default();
+        assert!(rest.ends_with("== end\n"), "the look was cut off: {looked}");
+        (rest.to_owned(), open.to_owned())
     };
     let ((status, j, _), (seen, open)) = tokio::join!(env.exec(&call), look);
     for process in ["ferrowarden-exe", "sudo", "ferrowarden-rea", "sleep"] {
@@ -1563,8 +1567,16 @@ async fn a_process_of_the_run_user_cannot_look_into_a_root_read() {
     // Its time was up: the call says so, and nothing of it is left.
     assert_eq!(status, 200, "{j}");
     assert_eq!(j["timed_out"], true, "{j}");
-    let (_, left) = on_host(&["bash", "-c", "cat /proc/[0-9]*/comm"]);
+    let (ok, left) = on_host(&[
+        "bash",
+        "-c",
+        "for p in /proc/[0-9]*; do cat $p/comm 2>/dev/null; done; echo == end",
+    ]);
     let left = String::from_utf8_lossy(&left).into_owned();
+    assert!(
+        ok && left.contains("sshd") && left.ends_with("== end\n"),
+        "{left}"
+    );
     assert!(!left.contains("ferrowarden-rea"), "{left}");
 }
 

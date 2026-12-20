@@ -65,7 +65,7 @@ mod read;
 fn main() -> std::process::ExitCode {
     use std::io::Write as _;
 
-    use read::{reason, run, sys, Refusal};
+    use read::{end_cut_short, reason, run, sys, Ended, Refusal};
 
     let refused = |refusal: Refusal| {
         let mut out = std::io::stdout().lock();
@@ -107,11 +107,12 @@ fn main() -> std::process::ExitCode {
         err: 2,
     };
     let cfg = run::Config::fixed();
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run::run(&cfg, &caller)))
-        .unwrap_or(Err(internal));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run::run(&cfg, &caller)));
     match result {
-        Ok(status) => std::process::ExitCode::from(status as u8),
-        Err(refusal) => refused(refusal),
+        Ok(Ok(Ended::Status(status))) => std::process::ExitCode::from(status as u8),
+        Ok(Err(refusal)) => refused(refusal),
+        // After a panic nobody knows how far the output got.
+        Ok(Ok(Ended::CutShort)) | Err(_) => end_cut_short(),
     }
 }
 

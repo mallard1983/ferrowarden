@@ -6328,6 +6328,25 @@ mod root_read {
         }
     }
 
+    /// The helper has a time limit of its own, shorter than most calls'. It
+    /// ends by a signal then, and `sudo` by the same one.
+    #[test]
+    fn output_the_helper_cut_short_is_that_of_a_run_out_of_time() {
+        for (last, cut) in [("kill -ALRM $$", true), ("exit 142", false)] {
+            let mut h =
+                host_with_helper(&format!(r#"cat >/dev/null; echo "$ok"; echo part; {last}"#));
+            let dir = h._tmp.path().to_path_buf();
+            h.cfg.sudo = script(&dir, "sudo", "#!/bin/sh\nshift\nexec \"$@\"\n");
+            let reply = run(&h, &read(&h));
+            assert_eq!(reply.stdout_text(), "part\n");
+            let (exit, timed_out, clean) = reply.end();
+            assert_eq!((timed_out, clean), (cut, true), "{last}");
+            if !cut {
+                assert_eq!(exit, ExitStatus::Code(142));
+            }
+        }
+    }
+
     #[test]
     fn output_past_the_ceiling_ends_the_helper() {
         let mut h = host_with_helper(r#"cat >/dev/null; echo $$ > "$d/pid"; echo "$ok"; exec yes"#);
