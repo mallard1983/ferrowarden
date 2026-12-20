@@ -15,6 +15,7 @@ use std::ffi::CString;
 use std::io::{Read as _, Seek as _, Write as _};
 use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::process::CommandExt as _;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -1713,6 +1714,19 @@ fn e2e_firewall_rules_that_name_a_device() {
     }
 }
 
+/// A process group that ends with the test, also with one that fails.
+struct Changes(std::process::Child);
+
+impl Drop for Changes {
+    fn drop(&mut self) {
+        let group = -self.0.id().cast_signed();
+        // SAFETY: a plain call with integers. The group's first process was
+        // not waited for yet, so the number is still its own.
+        unsafe { libc::kill(group, libc::SIGKILL) };
+        let _ = self.0.wait();
+    }
+}
+
 /// Every set and every rule has the same number. They are listed one after
 /// another, so a list put together from two states of the host has both.
 #[test]
@@ -1731,13 +1745,17 @@ fn e2e_firewall_rules_that_change_while_they_are_read() {
         );
         put(&format!("/tmp/state{n}"), text.as_bytes(), 0o600);
     }
-    let mut changes = Command::new("sh")
+    // Before the first read, which would see no rules.
+    sh("nft -f /tmp/state1");
+    let changes = Command::new("sh")
         .args([
             "-c",
             "while :; do nft -f /tmp/state1; nft -f /tmp/state2; sleep 0.01; done",
         ])
+        .process_group(0)
         .spawn()
         .unwrap();
+    let changes = Changes(changes);
     let (mut shown, mut refused, mut mixed) = (0, 0, 0);
     let until = Instant::now() + Duration::from_secs(20);
     while Instant::now() < until && shown < 60 {
@@ -1753,11 +1771,13 @@ fn e2e_firewall_rules_that_change_while_they_are_read() {
             _ => mixed += 1,
         }
     }
-    let _ = changes.kill();
-    let _ = changes.wait();
+    drop(changes);
     println!("while the rules changed: {shown} shown, {refused} refused");
     assert_eq!(mixed, 0);
     assert!(shown > 0);
+    // No answer is waited for when the time is over.
+    let late = super::firewall::Rules::of_this_network(Instant::now());
+    assert!(matches!(late, Err(why) if why.0 == reason::FIREWALL_CHANGING));
 }
 
 #[test]

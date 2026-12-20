@@ -254,22 +254,19 @@ pub(crate) struct Rules([Vec<Object>; 7]);
 impl Rules {
     /// Those of the network this process is in.
     pub(crate) fn of_this_network(until: Instant) -> Result<Self, Refusal> {
-        let socket = Socket::new()?;
+        let socket = Socket::new(until)?;
         loop {
             let before = socket.generation()?;
-            let rules = Self::read(&socket, until)?;
+            let rules = Self::read(&socket)?;
             if let (Some(rules), true) = (rules, socket.generation()? == before) {
                 return Ok(rules);
-            }
-            if Instant::now() >= until {
-                return refuse(reason::FIREWALL_CHANGING);
             }
             std::thread::sleep(Duration::from_millis(20));
         }
     }
 
     /// `None` when they changed while one kind was listed.
-    fn read(socket: &Socket, until: Instant) -> Result<Option<Self>, Refusal> {
+    fn read(socket: &Socket) -> Result<Option<Self>, Refusal> {
         let mut rules: [Vec<Object>; 7] = Default::default();
         let mut bytes = 0;
         for (at, kind) in KINDS.iter().enumerate() {
@@ -286,9 +283,6 @@ impl Rules {
                 }
             }
             for (family, which) in asked {
-                if Instant::now() >= until {
-                    return refuse(reason::FIREWALL_CHANGING);
-                }
                 let Some(listed) = socket.list(kind.new + 1, family, &which, &mut bytes)? else {
                     return Ok(None);
                 };
@@ -312,7 +306,7 @@ impl Rules {
     /// Makes these rules in the network this process is in, which has none,
     /// and makes sure that they are all there.
     pub(crate) fn put_into_this_network(&self, until: Instant) -> Result<(), Refusal> {
-        let socket = Socket::new()?;
+        let socket = Socket::new(until)?;
         socket.make(&self.batch()?)?;
         drop(socket);
         if self.same_as(&Self::of_this_network(until)?)? {
@@ -547,10 +541,14 @@ fn messages(mut bytes: &[u8]) -> Result<Vec<Message<'_>>, Refusal> {
 type Listed = Vec<(u8, Vec<u8>)>;
 
 /// A netfilter socket in the network this process was in when it was made.
-struct Socket(OwnedFd);
+struct Socket {
+    fd: OwnedFd,
+    /// No answer is waited for after this.
+    until: Instant,
+}
 
 impl Socket {
-    fn new() -> Result<Self, Refusal> {
+    fn new(until: Instant) -> Result<Self, Refusal> {
         let kind = libc::SOCK_RAW | libc::SOCK_CLOEXEC;
         // SAFETY: a plain call with integers.
         let fd = unsafe { libc::socket(libc::AF_NETLINK, kind, libc::NETLINK_NETFILTER) };
@@ -558,18 +556,13 @@ impl Socket {
             return Err(NOT_COPIED);
         }
         // SAFETY: the call succeeded, so `fd` is a new descriptor.
-        let socket = Self(unsafe { OwnedFd::from_raw_fd(fd) });
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        let socket = Self { fd, until };
         // Room for an answer while the one before it is being read, and for
         // the one message that has the whole copy.
         let room = libc::c_int::try_from(MAX_BYTES).map_err(|_| NOT_COPIED)?;
         socket.set(libc::SO_RCVBUFFORCE, &room)?;
         socket.set(libc::SO_SNDBUFFORCE, &room)?;
-        // The kernel answers at once; this is for the day it does not.
-        let wait = libc::timeval {
-            tv_sec: 5,
-            tv_usec: 0,
-        };
-        socket.set(libc::SO_RCVTIMEO, &wait)?;
         Ok(socket)
     }
 
@@ -578,7 +571,7 @@ impl Socket {
         // reads it.
         let rc = unsafe {
             libc::setsockopt(
-                self.0.as_raw_fd(),
+                self.fd.as_raw_fd(),
                 libc::SOL_SOCKET,
                 option,
                 std::ptr::from_ref(value).cast(),
@@ -596,7 +589,8 @@ impl Socket {
     fn send(&self, bytes: &[u8]) -> Result<(), Refusal> {
         // SAFETY: `bytes` is valid for its length. A socket that is not
         // connected sends to the kernel.
-        let sent = unsafe { libc::send(self.0.as_raw_fd(), bytes.as_ptr().cast(), bytes.len(), 0) };
+        let sent =
+            unsafe { libc::send(self.fd.as_raw_fd(), bytes.as_ptr().cast(), bytes.len(), 0) };
         if usize::try_from(sent) == Ok(bytes.len()) {
             Ok(())
         } else {
@@ -605,17 +599,31 @@ impl Socket {
     }
 
     /// What has come, or `None` when there is nothing and `flags` say not to
-    /// wait. An answer that did not fit is an error.
+    /// wait. An answer that did not fit is an error, and one that has not
+    /// come in time is a refusal.
     fn receive<'a>(
         &self,
         buffer: &'a mut [u8],
         flags: libc::c_int,
     ) -> Result<Option<&'a [u8]>, Refusal> {
+        let waits = flags & libc::MSG_DONTWAIT == 0;
+        if waits {
+            let left = self.until.saturating_duration_since(Instant::now());
+            // A wait of 0 would be one without an end.
+            if left < Duration::from_millis(1) {
+                return refuse(reason::FIREWALL_CHANGING);
+            }
+            let wait = libc::timeval {
+                tv_sec: libc::time_t::try_from(left.as_secs()).map_err(|_| NOT_COPIED)?,
+                tv_usec: left.subsec_micros().into(),
+            };
+            self.set(libc::SO_RCVTIMEO, &wait)?;
+        }
         // SAFETY: `buffer` is valid for writes of its length. With MSG_TRUNC
         // the answer is the length the message had.
         let n = unsafe {
             libc::recv(
-                self.0.as_raw_fd(),
+                self.fd.as_raw_fd(),
                 buffer.as_mut_ptr().cast(),
                 buffer.len(),
                 flags | libc::MSG_TRUNC,
@@ -623,8 +631,9 @@ impl Socket {
         };
         match usize::try_from(n) {
             Ok(n) => buffer.get(..n).map(Some).ok_or(NOT_COPIED),
-            Err(_) if flags & libc::MSG_DONTWAIT != 0 && errno() == libc::EAGAIN => Ok(None),
-            Err(_) => Err(NOT_COPIED),
+            Err(_) if errno() != libc::EAGAIN => Err(NOT_COPIED),
+            Err(_) if waits => refuse(reason::FIREWALL_CHANGING),
+            Err(_) => Ok(None),
         }
     }
 
@@ -645,7 +654,8 @@ impl Socket {
         number.map(u32::from_be_bytes).ok_or(NOT_COPIED)
     }
 
-    /// Everything the list request `get` gives. `None` when it changed meanwhile. `bytes` counts all of them.
+    /// Everything the list request `get` gives. `None` when it changed
+    /// meanwhile. `bytes` counts all of them.
     fn list(
         &self,
         get: u16,
