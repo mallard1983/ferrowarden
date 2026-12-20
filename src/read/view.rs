@@ -326,19 +326,35 @@ pub(crate) fn run(
     let mut fault = Vec::new();
     let read = File::from(fault_read).read_to_end(&mut fault);
     let result = match (read, fault.as_slice()) {
-        (Ok(_), []) => {
-            hand_on(started, [(out_read, out), (err_read, err)], until);
-            Ok(())
-        }
+        (Ok(_), []) => Ok(hand_on(started, [(out_read, out), (err_read, err)], until)),
         (Ok(_), [NO_COMMAND]) => refuse(reason::COMMAND_NOT_STARTED),
         _ => refuse(reason::VIEW_FAILED),
     };
-    // Both outputs are closed, or it is time, or nobody reads them any more.
-    // The command is the first process of its namespace, so every other one
-    // ends with it.
+    // Both outputs are closed, or it is time, or nobody takes them any more:
+    // then there is nothing to wait for. The command is the first process of
+    // its namespace, so every other one ends with it.
+    let until = match result {
+        Ok(Output::Whole) => until,
+        _ => Instant::now(),
+    };
     let status = end(pid, until)?;
     drop(helper_write);
-    result.map(|()| exit_code(status))
+    // Output that did not arrive is never a success, whatever the command
+    // made of it.
+    Ok(match result? {
+        Output::Whole => exit_code(status),
+        Output::Late => 128 + libc::SIGKILL,
+        Output::Lost => 128 + libc::SIGPIPE,
+    })
+}
+
+/// What became of the command's output.
+enum Output {
+    Whole,
+    /// It was time before all of it was handed on.
+    Late,
+    /// It could not be written.
+    Lost,
 }
 
 /// Waits for the command until `until`, then ends it.
@@ -372,9 +388,9 @@ fn wait_ms(until: Instant) -> Option<libc::c_int> {
     Some(left.as_millis().min(60_000) as libc::c_int + 1)
 }
 
-/// Writes all of `data`, or fails at `until`: a reader that has stopped
+/// Writes all of `data`, or stops at `until`: a reader that has stopped
 /// reading does not hold the helper, and the locks it has, any longer.
-fn write_all(fd: RawFd, mut data: &[u8], until: Instant) -> Result<(), ()> {
+fn write_all(fd: RawFd, mut data: &[u8], until: Instant) -> Result<(), Output> {
     while !data.is_empty() {
         let mut polled = libc::pollfd {
             fd,
@@ -382,9 +398,9 @@ fn write_all(fd: RawFd, mut data: &[u8], until: Instant) -> Result<(), ()> {
             revents: 0,
         };
         // SAFETY: `polled` is one valid entry.
-        let n = unsafe { libc::poll(&mut polled, 1, wait_ms(until).ok_or(())?) };
+        let n = unsafe { libc::poll(&mut polled, 1, wait_ms(until).ok_or(Output::Late)?) };
         if n < 0 && errno() != libc::EINTR {
-            return Err(());
+            return Err(Output::Lost);
         }
         if n <= 0 {
             continue;
@@ -396,22 +412,22 @@ fn write_all(fd: RawFd, mut data: &[u8], until: Instant) -> Result<(), ()> {
         match n {
             0.. => data = &data[n as usize..],
             _ if errno() == libc::EINTR => {}
-            _ => return Err(()),
+            _ => return Err(Output::Lost),
         }
     }
     Ok(())
 }
 
 /// Copies the two outputs until both are closed, `until`, or a write fails.
-fn hand_on(started: &[u8], pairs: [(OwnedFd, RawFd); 2], until: Instant) {
+fn hand_on(started: &[u8], pairs: [(OwnedFd, RawFd); 2], until: Instant) -> Output {
     let mut open: Vec<(OwnedFd, RawFd)> = pairs.into_iter().collect();
-    if write_all(open[0].1, started, until).is_err() {
-        return;
+    if let Err(why) = write_all(open[0].1, started, until) {
+        return why;
     }
     let mut buf = vec![0u8; 64 * 1024];
     while !open.is_empty() {
         let Some(ms) = wait_ms(until) else {
-            return;
+            return Output::Late;
         };
         let mut polled: Vec<libc::pollfd> = open
             .iter()
@@ -424,7 +440,7 @@ fn hand_on(started: &[u8], pairs: [(OwnedFd, RawFd); 2], until: Instant) {
         // SAFETY: `polled` is valid for its length.
         let n = unsafe { libc::poll(polled.as_mut_ptr(), polled.len() as libc::nfds_t, ms) };
         if n < 0 && errno() != libc::EINTR {
-            return;
+            return Output::Lost;
         }
         if n <= 0 {
             continue;
@@ -438,16 +454,17 @@ fn hand_on(started: &[u8], pairs: [(OwnedFd, RawFd); 2], until: Instant) {
             let n = unsafe { libc::read(from.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
             match n {
                 1.. => {
-                    if write_all(*to, &buf[..n as usize], until).is_err() {
-                        return;
+                    if let Err(why) = write_all(*to, &buf[..n as usize], until) {
+                        return why;
                     }
                 }
                 0 => drop(open.remove(i)),
                 _ if errno() == libc::EINTR => {}
-                _ => return,
+                _ => return Output::Lost,
             }
         }
     }
+    Output::Whole
 }
 
 struct ChildFds {
@@ -678,8 +695,10 @@ fn capabilities(layers: &Layers) -> Result<(), i32> {
     }
 }
 
-/// Ends the command when the helper ends, whatever ends it, so none goes on
-/// after the lock is released.
+/// Ends the command when the helper ends, whatever ends it. When a signal
+/// ends the helper the lock may be free for a moment before the command is
+/// gone. That shows it nothing: the installer puts a new file in the old one's
+/// place, and the view has only the files that were checked.
 fn die_with_helper(helper: &OwnedFd) -> Result<(), i32> {
     // SAFETY: a plain call with integers.
     rc(unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) })?;

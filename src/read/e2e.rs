@@ -33,7 +33,8 @@ const KEY: &str = "/srv/keeper/key";
 const RUN_USER: &str = "fwread";
 
 fn sh(command: &str) -> String {
-    let out = Command::new("sh").args(["-c", command]).output().unwrap();
+    // `-e`: a step that fails is not followed by the next one.
+    let out = Command::new("sh").args(["-ec", command]).output().unwrap();
     assert!(out.status.success(), "a command of the test failed");
     String::from_utf8(out.stdout).unwrap().trim().to_owned()
 }
@@ -524,6 +525,23 @@ fn e2e_a_protected_file_is_not_shown_under_any_name() {
     let pattern = protecting(&["/srv/keeper/*"]);
     lab.refused_by(reason::FILE_PROTECTED, &[Layer::Aliases], &pattern);
 
+    // The other way round: the allowed directory holds what is mounted at the
+    // protected place, a directory or a single file. None of the names of the
+    // allowed directory itself says so.
+    sh(
+        "mkdir -p /srv/wide/in /srv/seen && cp /srv/keeper/key /srv/wide/in/ \
+        && mount --bind /srv/wide/in /srv/seen",
+    );
+    lab.define(&format!(
+        "target host-a\nrun {ATTACK} cat /srv/wide/in/key\nallow /srv/wide\n"
+    ));
+    let seen = protecting(&["/srv/seen/*"]);
+    lab.refused_by(reason::FILE_PROTECTED, &[Layer::Aliases], &seen);
+    sh("umount /srv/seen && touch /srv/seen/key \
+        && mount --bind /srv/wide/in/key /srv/seen/key");
+    lab.refused_by(reason::FILE_PROTECTED, &[Layer::Aliases], &seen);
+    sh("umount /srv/seen/key");
+
     // Under its own name, and from above.
     for allow in ["/srv/keeper", KEY, "/srv"] {
         lab.define(&format!(
@@ -559,6 +577,14 @@ fn e2e_a_protected_file_is_not_shown_under_any_name() {
         "target host-a\nrun {ATTACK} list /srv/alias\nallow /srv/alias\n"
     ));
     assert_eq!(lab.without(&[]).refused(), Some(reason::FILE_PROTECTED));
+
+    // A name no file can have stops nothing.
+    let mut call = lab.call();
+    call.list = protecting(&[&format!("/srv/{}", "x".repeat(300))]);
+    assert!(!matches!(
+        lab.make(&call).refused(),
+        Some(reason::HOST_UNREADABLE)
+    ));
 
     // The other target's list counts too.
     sh("umount /srv/alias");
@@ -998,8 +1024,25 @@ fn e2e_how_a_command_ends() {
     let started = Instant::now();
     assert_eq!(lab.make(&call).status, 137);
     assert!(started.elapsed() < Duration::from_secs(10));
+    // Nor does one that is gone, and neither is taken for a success: a
+    // command that ended well while its output did not arrive.
+    lab.define_attack("list /dev");
+    call = lab.call();
+    call.out = Some(ends[1]);
+    call.time = Duration::from_millis(700);
+    assert_eq!(lab.make(&call).status, 137);
     // SAFETY: both are this test's own.
-    unsafe { (libc::close(ends[0]), libc::close(ends[1])) };
+    unsafe { libc::close(ends[0]) };
+    for program in ["/usr/bin/yes", "/usr/bin/true"] {
+        lab.define(&format!("target host-a\nrun {program}\n"));
+        call = lab.call();
+        call.out = Some(ends[1]);
+        let started = Instant::now();
+        assert_eq!(lab.make(&call).status, 141, "{program}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+    // SAFETY: as above.
+    unsafe { libc::close(ends[1]) };
 
     // A process left behind ends with the command, and does not hold the
     // call.

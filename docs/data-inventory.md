@@ -85,6 +85,12 @@ Every file and directory the Ferrowarden binary writes, creates, renames, remove
 
 The temporary files of a write and the helpers' own writes are in [Write helpers](#write-helpers) and below. `ferrowarden healthcheck` and `ferrowarden-mcp` (the agent-side bridge) write no files; `ferrowarden-mcp` logs to stderr. (Every `ferrowarden approver` and `ui-account` command, `list` included, opens the store and so creates its lock file.)
 
+Each root helper on an SSH target also keeps three small things in its own state directory (`/var/lib/ferrowarden-install`, `-compose` or `-read`; 0700, its files 0600, root), written by shared code that takes the directory as an argument, so they have no id of their own. None holds a secret:
+
+- **`spent/<32 hex>`**, the id of a ticket that was used, with its expiry. Made when the ticket is used, removed by a later call an hour or more after the expiry. If it is lost, a ticket that is still within its 15 minutes could be used again.
+- **`clock`**, the latest time the helper has seen, so a clock that is set back doesn't make an old ticket good again. It is replaced by a rename, from a temporary file beside it. If it is lost, only the system's clock counts until the next call.
+- **`lock`**, empty (the installer uses the host's shared lock instead).
+
 ## Lifecycle: when each file is made, changed and removed, and what loss or a copy means
 
 | Inventory id | Created | Changed | Removed | If it is lost | If it is copied |

@@ -222,6 +222,7 @@ pub(crate) fn run(cfg: &Config, caller: &Caller) -> Result<i32, Refusal> {
     for path in &definition.allows {
         walk.allowed(path)?;
     }
+    walk.in_time()?;
 
     let started = format!("ok {}\n", fsx::hex(&sha384));
     view::run(

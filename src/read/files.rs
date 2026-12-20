@@ -33,6 +33,8 @@ pub(crate) const MAX_FILES: usize = 20_000;
 /// The most entries of directories one call looks at.
 const MAX_ENTRIES: usize = 2_000_000;
 const MAX_DEPTH: usize = 64;
+/// The longest name of a file, in bytes.
+const MAX_NAME: usize = 255;
 /// The most files of a library directory that are open at once.
 const OPEN_AT_ONCE: usize = 128;
 /// All files must have been looked at within this.
@@ -126,10 +128,6 @@ fn join(dir: &str, name: &str) -> String {
     format!("{}/{name}", dir.trim_end_matches('/'))
 }
 
-fn join_all(dirs: &[String], name: &str) -> Vec<String> {
-    dirs.iter().map(|d| join(d, name)).collect()
-}
-
 /// What no read may show, under any name.
 pub(crate) struct Guard<'a> {
     lists: &'a [ProtectedList],
@@ -166,6 +164,11 @@ impl<'a> Guard<'a> {
                         e.raw_os_error(),
                         Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP)
                     ) => {}
+                // Nor can there be a file whose name is longer than names can
+                // be. One such line must not stop every read of the host.
+                Err(e)
+                    if e.raw_os_error() == Some(libc::ENAMETOOLONG)
+                        && path.split('/').any(|name| name.len() > MAX_NAME) => {}
                 Err(e) => return Err(unreadable(e)),
             }
         }
@@ -194,11 +197,14 @@ impl<'a> Guard<'a> {
             || NEVER.iter().any(|n| at_or_under(path, n))
     }
 
-    /// Whether the file or directory with these names, whose `fstat` is `st`,
-    /// is protected.
-    fn protected(&self, names: &[String], st: &libc::stat) -> bool {
-        names.iter().any(|n| self.name_protected(n))
-            || (self.layers.on(Layer::Inodes) && self.inodes.contains(&(st.st_dev, st.st_ino)))
+    /// Whether the file or directory `path`, whose `fstat` is `st`, is
+    /// protected. Asked for every entry by itself: a directory in the middle
+    /// of an allowed one, or a single file, can be mounted in another place
+    /// and have a name there that its parent's names do not tell.
+    fn protected(&self, path: &str, st: &libc::stat) -> Result<bool, Refusal> {
+        let inode = (st.st_dev, st.st_ino);
+        Ok(self.names(path)?.iter().any(|n| self.name_protected(n))
+            || (self.layers.on(Layer::Inodes) && self.inodes.contains(&inode)))
     }
 }
 
@@ -221,7 +227,16 @@ impl<S: Show> Walk<'_, S> {
 
     fn tick(&mut self) -> Result<(), Refusal> {
         self.entries += 1;
-        if self.entries > MAX_ENTRIES || Instant::now() >= self.deadline {
+        if self.entries > MAX_ENTRIES {
+            return refuse(reason::TREE_TOO_BIG);
+        }
+        self.in_time()
+    }
+
+    /// Whether the walk is still within its time. Also asked after its last
+    /// step, so no command starts after a walk that took too long.
+    pub(crate) fn in_time(&self) -> Result<(), Refusal> {
+        if Instant::now() >= self.deadline {
             return refuse(reason::TREE_TOO_BIG);
         }
         Ok(())
@@ -255,7 +270,7 @@ impl<S: Show> Walk<'_, S> {
         if kind(&st) != libc::S_IFREG || !self.fs.only_trusted_writes(&fd, &st).map_err(|_| bad)? {
             return Err(bad);
         }
-        if self.guard.protected(&self.guard.names(path)?, &st) {
+        if self.guard.protected(path, &st)? {
             return refuse(reason::FILE_PROTECTED);
         }
         self.show.file(path, &fd, true)
@@ -274,13 +289,14 @@ impl<S: Show> Walk<'_, S> {
             sys::RESOLVE_NO_SYMLINKS,
         )
         .map_err(|_| Refusal(reason::ALLOW_UNUSABLE))?;
-        let names = self.guard.names(path)?;
         let st = fstat(fd.as_raw_fd()).map_err(unreadable)?;
-        if self.guard.protected(&names, &st) {
+        if self.guard.protected(path, &st)? {
             return refuse(reason::FILE_PROTECTED);
         }
         match kind(&st) {
-            libc::S_IFDIR => self.allowed_dir(path, &fd, &names, 0),
+            libc::S_IFDIR => self.allowed_dir(path, &fd, 0),
+            // Removed since it was opened: the command would miss it.
+            libc::S_IFREG if st.st_nlink == 0 => refuse(reason::ALLOW_UNUSABLE),
             libc::S_IFREG => self.allowed_file(path, &fd, &st),
             _ => refuse(reason::ALLOW_UNUSABLE),
         }
@@ -302,13 +318,7 @@ impl<S: Show> Walk<'_, S> {
         self.show.file(path, fd, false)
     }
 
-    fn allowed_dir(
-        &mut self,
-        path: &str,
-        dir: &OwnedFd,
-        names: &[String],
-        depth: usize,
-    ) -> Result<(), Refusal> {
+    fn allowed_dir(&mut self, path: &str, dir: &OwnedFd, depth: usize) -> Result<(), Refusal> {
         if depth > MAX_DEPTH {
             return refuse(reason::TREE_TOO_BIG);
         }
@@ -332,13 +342,12 @@ impl<S: Show> Walk<'_, S> {
                 libc::S_IFREG => false,
                 _ => continue,
             };
-            let names = join_all(names, &name);
-            if self.guard.protected(&names, &st) {
+            let path = join(path, &name);
+            if self.guard.protected(&path, &st)? {
                 return refuse(reason::FILE_PROTECTED);
             }
-            let path = join(path, &name);
             if is_dir {
-                self.allowed_dir(&path, &fd, &names, depth + 1)?;
+                self.allowed_dir(&path, &fd, depth + 1)?;
             } else {
                 self.allowed_file(&path, &fd, &st)?;
             }
@@ -395,23 +404,16 @@ impl<S: Show> Walk<'_, S> {
                 let target = std::fs::read_link(top).map_err(unreadable)?;
                 self.show.link(top, &target)?;
             } else if let Some(dir) = self.open_as_user(top, libc::O_DIRECTORY)? {
-                let names = self.guard.names(top)?;
-                self.library_dir(top, &dir, &names, 0)?;
+                self.library_dir(top, &dir, 0)?;
             }
         }
         self.data_file(LOADER_CACHE)?;
         self.local_time()
     }
 
-    fn library_dir(
-        &mut self,
-        path: &str,
-        dir: &OwnedFd,
-        names: &[String],
-        depth: usize,
-    ) -> Result<(), Refusal> {
+    fn library_dir(&mut self, path: &str, dir: &OwnedFd, depth: usize) -> Result<(), Refusal> {
         let st = fstat(dir.as_raw_fd()).map_err(unreadable)?;
-        if depth > MAX_DEPTH || !self.ours(dir, &st) || self.guard.protected(names, &st) {
+        if depth > MAX_DEPTH || !self.ours(dir, &st) || self.guard.protected(path, &st)? {
             return Ok(());
         }
         let wanted = self.list(dir)?;
@@ -419,6 +421,7 @@ impl<S: Show> Walk<'_, S> {
         // Many at once, as changing the ids takes a few calls, but never so
         // many that the descriptors run out.
         for some in wanted.chunks(OPEN_AT_ONCE) {
+            self.in_time()?;
             let opened: Vec<(&String, Result<OwnedFd, i32>)> = self.as_user(|| {
                 some.iter()
                     .filter_map(|name| Some((name, open_library(dir, name)?)))
@@ -445,7 +448,7 @@ impl<S: Show> Walk<'_, S> {
                 let st = fstat(fd.as_raw_fd()).map_err(unreadable)?;
                 if kind(&st) == libc::S_IFDIR {
                     below.push(name);
-                } else if self.may_show(&fd, &join_all(names, name), &st) {
+                } else if self.may_show(&fd, &full, &st)? {
                     self.show.file(&full, &fd, true)?;
                 }
             }
@@ -453,16 +456,15 @@ impl<S: Show> Walk<'_, S> {
         // Opened again one by one, so only the directories above stay open.
         for name in below {
             if let Some(Ok(fd)) = self.as_user(|| open_library(dir, name))? {
-                let (full, names) = (join(path, name), join_all(names, name));
-                self.library_dir(&full, &fd, &names, depth + 1)?;
+                self.library_dir(&join(path, name), &fd, depth + 1)?;
             }
         }
         Ok(())
     }
 
     /// Whether a file programs need may be shown.
-    fn may_show(&self, fd: &OwnedFd, names: &[String], st: &libc::stat) -> bool {
-        kind(st) == libc::S_IFREG && self.ours(fd, st) && !self.guard.protected(names, st)
+    fn may_show(&self, fd: &OwnedFd, path: &str, st: &libc::stat) -> Result<bool, Refusal> {
+        Ok(kind(st) == libc::S_IFREG && self.ours(fd, st) && !self.guard.protected(path, st)?)
     }
 
     /// Shows one file of the system that programs read, if it is there. Says
@@ -475,7 +477,7 @@ impl<S: Show> Walk<'_, S> {
             return Ok(false);
         };
         let st = fstat(fd.as_raw_fd()).map_err(unreadable)?;
-        let show = self.may_show(&fd, &self.guard.names(path)?, &st);
+        let show = self.may_show(&fd, path, &st)?;
         if show {
             self.show.file(path, &fd, false)?;
         }
