@@ -747,6 +747,7 @@ async fn run_forward(
             &approvals::CardRequest {
                 fingerprint: &fingerprint,
                 detail: &detail,
+                shown: &approvals::RequestShown::new(req, capture_specs),
                 method: &req.normalized_method(),
                 url: &req.url,
                 origin: &origin,
@@ -778,6 +779,7 @@ async fn run_forward(
                     fingerprint: &fingerprint,
                     required: &required,
                     limits: &approval_limits,
+                    shown: &approvals::RequestShown::new(req, capture_specs),
                     method: &req.normalized_method(),
                     url: &req.url,
                     origin: &origin,

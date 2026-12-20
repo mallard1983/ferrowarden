@@ -1160,3 +1160,46 @@ async fn approving_a_card_use_needs_an_approvers_code() {
     let (st, j) = s.decide(&id, "approve", None).await;
     assert_eq!(st, StatusCode::OK, "{j}");
 }
+
+// ── What the approver is shown ────────────────────────────────────────────────
+
+#[tokio::test]
+async fn the_approver_gets_the_whole_request_and_no_event_holds_its_headers_or_body() {
+    let s = setup(|_| {}).await;
+    let (_, token) = s.key("agent-a", "[]").await;
+    let mut pay = s.pay();
+    pay["request"]["headers"]["X-Order"] = json!("HEADER_MARK");
+    pay["request"]["body"]["note"] = json!("BODY_MARK");
+    let (st, resp) = fwd(&s.app, &token, pay).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{resp}");
+    assert!(!resp.to_string().contains("BODY_MARK"), "not echoed");
+
+    let (st, _, list) = call(
+        &s.app,
+        "GET",
+        "/v1/admin/approvals",
+        &[("x-admin-key", ADMIN_KEY)],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let request = &list["pending"][0]["request"];
+    assert_eq!(
+        request["headers"],
+        json!([{ "name": "X-Order", "value": "HEADER_MARK" }])
+    );
+    let body = request["body"]["text"].as_str().unwrap();
+    assert!(body.contains("BODY_MARK") && body.contains("{{vault:Visa:number}}"));
+    assert_eq!(request["body"]["cut"], false);
+    assert!(request["url"]["text"].as_str().unwrap().ends_with("/pay"));
+    assert_eq!(request["capture"], json!([]));
+
+    let asked = events_of(&s.state, "approval_requested");
+    assert_eq!(asked.len(), 1);
+    for action in ["approval_requested", "forward"] {
+        for event in events_of(&s.state, action) {
+            let text = event.to_string();
+            assert!(!text.contains("HEADER_MARK") && !text.contains("BODY_MARK"));
+        }
+    }
+}
