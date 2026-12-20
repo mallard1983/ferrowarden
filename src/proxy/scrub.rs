@@ -350,13 +350,20 @@ impl ScrubSet {
             if needle.len() > text.len() {
                 continue;
             }
-            let found: Vec<Span> = memchr::memmem::find_iter(text, needle.as_bytes())
-                .map(|start| Span {
+            // Every place, overlapping ones too (`aaaa` twice in `aaaaa`), so
+            // that no part of a second one is left.
+            let mut found: Vec<Span> = Vec::new();
+            let finder = memchr::memmem::Finder::new(needle.as_bytes());
+            let mut from = 0;
+            while let Some(at) = finder.find(&text[from..]) {
+                let start = from + at;
+                found.push(Span {
                     start,
                     end: start + needle.len(),
                     form,
-                })
-                .collect();
+                });
+                from = start + 1;
+            }
             if !found.is_empty() {
                 spans = merge(spans, found);
             }
@@ -414,17 +421,21 @@ fn replace_with_shapes(body: &str, set: &ScrubSet) -> String {
     for (re, _) in compiled_patterns() {
         for found in re.captures_iter(body) {
             let whole = found.get(0).expect("a match has its whole");
-            if exact
-                .iter()
-                .any(|s| s.start < whole.end() && whole.start() < s.end)
-            {
+            // The spans are in order and apart, so their ends are too: the
+            // first that ends after the match starts is the only one to look at.
+            let first = exact.partition_point(|s| s.end <= whole.start());
+            if exact.get(first).is_some_and(|s| s.start < whole.end()) {
                 // What the pattern replaces: all but the prefix it keeps, and
                 // the closing quote of a member's value.
                 let from = found.get(1).map_or(whole.start(), |kept| kept.end());
                 let held = body[from..whole.end()].trim_end_matches('"');
                 let to = from + held.len();
                 // Held within one form, it goes with that form's text.
-                if !exact.iter().any(|s| s.start <= from && to <= s.end) {
+                let within = exact.partition_point(|s| s.end <= from);
+                if !exact
+                    .get(within)
+                    .is_some_and(|s| s.start <= from && to <= s.end)
+                {
                     parts.push((from, to, None));
                 }
             }

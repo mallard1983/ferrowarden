@@ -1158,3 +1158,25 @@ fn a_pattern_that_the_joined_values_of_a_header_match_is_applied() {
     assert!(!out.headers["x-result"].contains("CONFIDENTIAL"));
     assert_eq!(out.headers["x-other"], "BEGIN");
 }
+
+/// In answer to a card use, repeated values that join into a card code's
+/// shape (`"cvv":` and `"123"` in two `Set-Cookie` headers) are not returned.
+#[test]
+fn a_card_shape_that_joined_values_make_is_not_returned() {
+    let mut headers = HeaderMap::new();
+    for value in ["\"cvv\":", "\"123\""] {
+        headers.append("set-cookie", value.parse().unwrap());
+    }
+    let up = UpstreamResponse {
+        status: 200,
+        headers,
+        body: b"{}".to_vec().into(),
+        tls: None,
+    };
+    let out = render_response(&up, &[], true, &crate::redact::RedactSet::default());
+    assert!(
+        !out.headers["set-cookie"].contains("123"),
+        "{:?}",
+        out.headers
+    );
+}

@@ -702,3 +702,24 @@ fn a_value_that_covers_the_front_of_a_shape_takes_all_of_it() {
     let out = scrub_response(&format!("Authorization: Bearer {token}"), &[&token]);
     assert_eq!(out, "Authorization: Bearer [REDACTED]");
 }
+
+/// A form found again where it overlaps itself: nothing of the second is
+/// left.
+#[test]
+fn a_value_that_overlaps_itself_is_removed_whole() {
+    let half = &crate::test_values::random_secret()[..6];
+    let secret = format!("{half}{half}");
+    let out = scrub_response(&format!("<{half}{half}{half}>"), &[&secret]);
+    assert_eq!(out, "<[REDACTED]>");
+}
+
+/// Many values and many shapes in one body: each shape is judged by the one
+/// span that can hold it, with the same result as looking at all of them.
+#[test]
+fn many_values_and_shapes_in_one_body_are_each_replaced() {
+    let secret = crate::test_values::random_secret();
+    let token = crate::test_values::random_secret();
+    let body = format!("{secret} Bearer {token}\n").repeat(2000);
+    let out = scrub_response(&body, &[&secret]);
+    assert_eq!(out, "[REDACTED] Bearer [REDACTED]\n".repeat(2000));
+}

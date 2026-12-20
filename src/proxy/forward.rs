@@ -626,7 +626,12 @@ pub fn render_response(
         // Each value was checked on its own; joined, they can make a secret
         // or a shape that a pattern finds and that no one of them holds.
         let between = repeated_separator(name);
-        let checked = |text: &str| redact.redact_patterns(&scrub_response_with(text, secrets));
+        // The steps each value went through, card numbers and codes too.
+        let checked = |text: &str| {
+            redact
+                .redact_patterns(&scrub_response_with(text, secrets))
+                .map(|done| if card { cards::scrub_text(&done) } else { done })
+        };
         let alone: Option<Vec<String>> = sent.iter().map(|v| checked(v)).collect();
         let joined = checked(&sent.join(between));
         if secrets.is_made_by_joining(&sent, between)
