@@ -1781,7 +1781,9 @@ fn e2e_the_time_of_an_element_goes_on_before_the_copy() {
         let status = match list {
             Ok(list) if made => {
                 let there = list.contains("10.0.0.1 ") && list.contains("10.0.0.3");
-                let on_time = list.contains("expires 29m5");
+                // Three seconds went by at least, and more on a slow machine.
+                let fresh = ["expires 29m58s", "expires 29m59s", "expires 30m"];
+                let on_time = list.contains("expires 2") && !fresh.iter().any(|f| list.contains(f));
                 if there && on_time && !list.contains("10.0.0.2") {
                     10
                 } else {

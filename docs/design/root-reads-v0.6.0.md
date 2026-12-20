@@ -86,7 +86,7 @@ So `nft` never sees the host's network:
 - **Rules made with the old `iptables-legacy`**, which are not nftables rules. If the host has such tables, the first line of stderr says so.
 - **The name of an interface that a rule names by index** (`iif`, not `iifname`): the copy has no such interface, so `nft` prints the number. `lo` keeps its name.
 - **That a running program holds a table for itself** (`flags owner`). Its rules are shown.
-- **An element that expires** between the reading and the copy.
+- **An element that expires** between the reading and the copy. The list is the state of one moment, as any list of the rules is: one that expires while the copy is made, 10 seconds at most, can still be in it.
 
 **What may be refused:** a chain or a flowtable bound to an interface, because the copy has no such interface. Newer kernels take the name of one that isn't there, and then it is shown; kernel 6.18 takes it for a chain. Two kinds of rule are refused:
 - **Rules that use an `ipset`,** since those sets aren't in nftables.
