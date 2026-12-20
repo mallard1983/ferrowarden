@@ -2,7 +2,7 @@
 
 # The security model of agent SSH
 
-This page says what agent SSH enforces, where, by what mechanism, and what it does not protect. It is for anyone deciding whether to let an agent run commands on a host through Ferrowarden, and for a reviewer who wants to check each claim against the code. It covers `POST /v1/ssh/exec` and `POST /v1/ssh/write-file` ([API reference](api-reference.md#post-v1sshexec)), the host programs [`ferrowarden-exec`](ferrowarden-exec.md), `ferrowarden-install` ([the installer](ferrowarden-exec.md#the-installer-ferrowarden-install)) and [`ferrowarden-compose`](ferrowarden-compose.md), and the tests that pin each property. The model of the HTTP proxy is [security.md](security.md); property numbers below ("property 8") are its. The design, and where the code differs from it, is [design/ssh-v0.5.0.md](design/ssh-v0.5.0.md); where the two disagree, this page follows the code. No independent security audit has been published. To report a vulnerability, follow the [Security Policy](../SECURITY.md).
+This page says what agent SSH enforces, where, by what mechanism, and what it does not protect. It is for anyone deciding whether to let an agent run commands on a host through Ferrowarden, and for a reviewer who wants to check each claim against the code. It covers `POST /v1/ssh/exec` and `POST /v1/ssh/write-file` ([API reference](api-reference.md#post-v1sshexec)), the host programs [`ferrowarden-exec`](ferrowarden-exec.md), `ferrowarden-install` ([the installer](ferrowarden-exec.md#the-installer-ferrowarden-install)), [`ferrowarden-compose`](ferrowarden-compose.md) and [`ferrowarden-read`](ferrowarden-read.md) (new in v0.6.0), and the tests that pin each property. The model of the HTTP proxy is [security.md](security.md); property numbers below ("property 8") are its. The design, and where the code differs from it, is [design/ssh-v0.5.0.md](design/ssh-v0.5.0.md); where the two disagree, this page follows the code. No independent security audit has been published. To report a vulnerability, follow the [Security Policy](../SECURITY.md).
 
 In short: **Ferrowarden decides what may run, in one place; the host decides what a run can reach, in another; neither relies on the other being right.** Most of the layers below exist twice for that reason: once in Ferrowarden, on the words of a request, and once on the host, on what the run user can actually open.
 
@@ -24,7 +24,8 @@ What it does not promise:
 - It does not make an allowed program harmless. The rules decide which programs may run with which arguments; what a permitted program then does with its stdin, its environment and the files it can reach is the program's, within the host's confinement.
 - It does not catch a secret that comes back in a form no rule describes (hex, reversed, cut up) from a program that transforms it.
 - It is not a sandbox for a write run: a write run may do on the host whatever its user may, and the control is the approval.
-- It does not offer, in v0.5.0: sudo rules on a host that holds secrets ([#106](https://github.com/mallard1983/ferrowarden/issues/106), v0.6.0), PTYs, port forwarding, password authentication, Windows targets, streamed output, or secrets that live on the host.
+- It does not run a command an agent composed as root. What only root can read is available only as [a read root defined](#ferrowarden-read).
+- It does not offer PTYs, port forwarding, password authentication, Windows targets, streamed output, or secrets that live on the host.
 
 [What is not protected](#what-is-not-protected) lists the known limits one by one.
 
@@ -41,7 +42,7 @@ It extends the [threat model of security.md](security.md#threat-model).
 | The operator | Writes the rules, profiles, protected paths and host key pins, sets up each host, holds the admin key and the vault. A rule that is too wide, or a host left unprepared, is the operator's to get right; the checks below catch the mistakes they can see |
 | An approver | Decides, from what the agent sent, whether a write runs. Approving through the API or a link takes an approver's one-time code, and the admin UI needs a signed-in session ([approvals.md](approvals.md)); the record names who approved |
 | Ferrowarden and its vault | As in security.md. Ferrowarden also holds the private half of the ticket signing key (`install_key.pk8`, or `ssh.install_key_file`) |
-| Root on the target host and its kernel | `ferrowarden-install` and `ferrowarden-compose` run as root, and every run relies on the kernel for Landlock, `no_new_privs`, `/proc` and file permissions. A host whose root or kernel is compromised is out of scope |
+| Root on the target host and its kernel | The three helpers run as root, and every run relies on the kernel for Landlock, `no_new_privs`, `/proc` and file permissions. A host whose root or kernel is compromised is out of scope |
 | `sshd` on the host | It starts the wrapper as the run user's login shell and shows the wrapper its session; the wrapper checks that it was started so, and trusts the account database and the file system as root left them |
 
 ### Who is not trusted
@@ -250,7 +251,7 @@ Requirements on the operator's side that the wrapper checks only in part (see [W
 
 ## Stage 4: the root helpers
 
-Both are installed root-owned, started by the wrapper through `sudo -n` (the run user needs a sudoers entry for each), and never installed on the host that runs Ferrowarden or the vault. Both refuse to run as anything but root (`not_root`), make themselves non-dumpable, end themselves at a limit (the installer after 120 seconds, the helper after 30 minutes), and answer `ok` or `refused <reason>`, never content, paths or tickets. The host archive and the `.deb` ship them ([installing](ferrowarden-exec.md#installing-the-host-programs-the-deb)); creating the run users, their sudoers entries, `install.pub`, `install.conf` and the Compose registrations stays the operator's.
+All three are installed root-owned and started by the wrapper through `sudo -n` (the run user needs a sudoers entry for each). `ferrowarden-install` and `ferrowarden-compose` are never installed on the host that runs Ferrowarden or the vault; `ferrowarden-read` may be. Each refuses to run as anything but root (`not_root`), makes itself non-dumpable and ends itself at a limit: the installer after 120 seconds, the compose helper after 30 minutes, the read helper after 190 seconds. Each answers `ok` or `refused <reason>`, never content, paths or tickets. The one exception is the purpose of `ferrowarden-read`: after its `ok` comes the output of the command root wrote. The host archive and the `.deb` ship them ([installing](ferrowarden-exec.md#installing-the-host-programs-the-deb)); creating the run users, their sudoers entries, `install.pub`, `install.conf`, the Compose registrations and the definitions of reads stays the operator's.
 
 ### `ferrowarden-install`
 
@@ -278,9 +279,22 @@ Where: `src/bin/ferrowarden-compose.rs`, `src/compose/`, `src/ssh/compose_ticket
 - **A recheck before every action,** and as a call of its own: the containers of every generation that would now be refused (a protected path in, above or under a bind source; a file that became protected; a writable bind source no longer `nosuid`) are removed. [The recheck](ferrowarden-compose.md#the-recheck).
 - **Nothing is passed on.** Nothing Compose or Docker prints reaches the caller; the answer is `ok` or `refused <reason>` and a line per service (name, state, health, exit code); a name with an unusual character is shown as `?`. The detail goes to a log only root reads.
 
+### `ferrowarden-read`
+
+Where: `src/bin/ferrowarden-read.rs`, `src/read/`, `src/ssh/read_ticket.rs` (the host), `src/api/ssh_read.rs`, `src/ssh/root_read.rs` (Ferrowarden). New in v0.6.0. [The page](ferrowarden-read.md) is the reference, and [the design](design/root-reads-v0.6.0.md) has the reasons and every attack that was tried. It is the one helper that shows something only root can read, so its boundary is what the command can open, not what it is.
+
+- **Root writes the command.** A definition on the host has the whole command, the values a caller may choose from and the paths it may open. The caller gives a name and values from those lists. No shell reads any of it.
+- **A signed ticket for every call, approved or not.** A ticket (`FWRT`, ML-DSA-87 with its own context string) names the target, its host and port, the read, the choices and the SHA-384, size and revision of the protected list, with a random ID and a window of at most 15 minutes (Ferrowarden makes 5). It is spent before anything is read. Without it, any program in an ordinary run could start the helper through `sudo`.
+- **An empty root.** The command's file system holds the program, the libraries the run user could read anyway, and the files of the `allow` lines. Each file is opened without following a link, checked, and mounted by the descriptor that was checked, read-only. What appears later under a name isn't there.
+- **No file that is protected, under any name.** Each is compared by path, by every other name the mount table gives it, and by device and inode, with the protected paths of every target of the host, what `write-file` recorded, and the data of Ferrowarden and the vaults. A hard link in an allowed place refuses the read.
+- **No way to anything else.** The command has its own process, IPC, UTS and (except with `sockets`) network namespace, so no other process, daemon or port. Landlock repeats the limit on files on its own. seccomp allows a fixed list of system calls, with no socket but the netlink protocols of a power. Every capability is dropped but `CAP_DAC_OVERRIDE` and the one of a power. If a layer can't be set up, nothing runs.
+- **The vault's host.** Every container runtime is asked before every call, and one that can't be asked refuses it. A vault outside a container must be named by root, or every call is refused.
+- **The firewall is a copy.** Listing the rules takes `CAP_NET_ADMIN`, which can also redirect traffic. So the helper reads the rules itself, and `nft` lists a copy in a network and user namespace of its own.
+- **What ran is recorded.** The event has the SHA-384 of the definition, so a changed definition shows.
+
 ### The shared protected lock
 
-`/run/ferrowarden-exec/protected.lock`: `ferrowarden-install` holds it exclusively for a write, `ferrowarden-compose` holds it shared for a call. So no file is written while the helper works, and the helper never works while a file is being written. A call that cannot get a lock in 30 seconds is `lock_busy`. An `up` holds the shared lock while it pulls, so a `write-file` in that time can be refused `lock_busy`; `pull` first avoids that.
+`/run/ferrowarden-exec/protected.lock`: `ferrowarden-install` holds it exclusively for a write, `ferrowarden-compose` and `ferrowarden-read` hold it shared for a call. So no file is written while one of them works, and neither works while a file is being written. A call that cannot get a lock in 30 seconds is `lock_busy`. An `up` holds the shared lock while it pulls, so a `write-file` in that time can be refused `lock_busy`; `pull` first avoids that.
 
 ---
 
@@ -320,6 +334,12 @@ Each item is a limit of the code or of what it asks of the operator, and is in t
 - A redaction rule removes only what it names. A secret Ferrowarden never knew in a shape no rule describes is not caught. A secret a command receives in stdin or its environment is the program's to handle (a stdin item must be bound to the target, so the operator chose that it may go there): Ferrowarden decides whether the command may run, not what it does with the value.
 - A secret that a permitted program writes to a file the run user can read is not stopped by the scrubber. What bounds it is the host's confinement of read runs (they can write only in their private directory, which is removed with the run) and the approval of write runs.
 
+**Of root reads**
+
+- **What root allows is shown.** A secret in an allowed log, or in a kernel message, is in the output unless a redaction rule or the scrubbing of known values catches it.
+- **The helper knows a vault by its name.** A vault program that was renamed, a copy of its data elsewhere, and a wrong directory in a `service` line are not seen ([what the helper can't know](ferrowarden-read.md#on-the-host-of-ferrowarden-or-the-vault)).
+- **Not tried yet:** aarch64, hosts with SELinux or AppArmor in force, Podman and nested container hosts ([the list](ferrowarden-read.md#what-was-not-tried)). No independent review has been made of it so far.
+
 **Of the host**
 
 - **Root, and the kernel.** Nothing in the wrapper holds against root. A write run whose user can reach a rootful container runtime (possible only on a target with no protected paths, on a host without the installer) has root in effect and can escape its deadline, its lock and its signal scope; the control for that is the approval every write run needs and the hard gate on protected containers. A read target's run user can reach no runtime at all.
@@ -352,7 +372,7 @@ Every use is in [cryptography.md](cryptography.md), whose definitions of CNSA 1.
 | Key exchange (`cnsa2`) | `mlkem1024nistp384-sha384`, a hybrid of ML-KEM-1024 and P-384 | CNSA 2.0 algorithms in a hybrid with P-384; not the pure `mlkem1024-sha384` of the draft CNSA 2.0 SSH profile, which russh and OpenSSH do not implement. Stock OpenSSH does not offer it |
 | Host and user keys | `ssh-mldsa87-p384`, `ssh-mldsa44-ed25519`, `ssh-ed25519`, `ecdsa-sha2-nistp384`, `ecdsa-sha2-nistp256`, `rsa-sha2-512`, `rsa-sha2-256` (`compatible`); P-384 and `rsa-sha2-512` of 3072 or 4096 bits (`cnsa1`); `ssh-mldsa87-p384` (`cnsa2`) | `cnsa1`: CNSA 1.0 (RFC 9212). `cnsa2`: ML-DSA-87 joined with P-384, a CNSA 2.0 algorithm in a hybrid. `compatible`: not approved (Ed25519 and P-256 are in neither suite). A pinned key's algorithm must be one the profile allows |
 | Ciphers | `chacha20-poly1305@openssh.com`, `aes256-gcm@openssh.com`, `aes128-gcm@openssh.com` (`compatible`); `aes256-gcm@openssh.com` (`cnsa1`, `cnsa2`) | AES-256-GCM is CNSA 1.0 and 2.0; the others under `compatible` are not approved |
-| Install ticket and Compose ticket | ML-DSA-87 signature (aws-lc-rs) over a context string and the ticket; SHA-384 of the content and of the protected list | CNSA 2.0 (ML-DSA-87, SHA-384) |
+| Install, Compose and read tickets | ML-DSA-87 signature (aws-lc-rs) over a context string and the ticket; SHA-384 of the content and of the protected list | CNSA 2.0 (ML-DSA-87, SHA-384) |
 | One-shot approval fingerprint, plan hash | SHA-384 over a canonical text; SHA-384 of the plan file | CNSA 2.0 |
 | Journal chain | SHA-384 of the line before | CNSA 2.0 |
 
@@ -362,7 +382,7 @@ The key exchange and the signatures of the SSH client come from RustCrypto crate
 
 ## Where each claim is tested
 
-Unit tests run with `cargo test`; the end-to-end suite `tests/ssh.rs` runs in CI against the real container, a real OpenSSH server and the real wrapper ([cicd.md](cicd.md#the-ssh-target-and-its-end-to-end-suite)); `scripts/wrapper-ssh-test.sh` (the wrapper against a real `sshd` in a Debian container; CI does not run it) and `scripts/compose-helper-test.sh` (the Compose helper as root against a real Docker daemon in a privileged container; CI runs it in the unit test job) prove what in-process tests cannot see. Test names are as in the files.
+Unit tests run with `cargo test`; the end-to-end suite `tests/ssh.rs` runs in CI against the real container, a real OpenSSH server and the real wrapper ([cicd.md](cicd.md#the-ssh-target-and-its-end-to-end-suite)); `scripts/wrapper-ssh-test.sh` (the wrapper against a real `sshd` in a Debian container; CI does not run it) and `scripts/compose-helper-test.sh` and `scripts/read-helper-test.sh` (the Compose helper and the read helper as root, each against a real Docker daemon in a privileged container; CI runs both in the unit test job) prove what in-process tests cannot see. Test names are as in the files.
 
 | Property | Test |
 |---|---|
@@ -383,6 +403,8 @@ Unit tests run with `cargo test`; the end-to-end suite `tests/ssh.rs` runs in CI
 | The reads check | `owner_in_ids_is_changeable`, `writable_ancestor_is_changeable`, `acl_write_for_an_id_is_changeable` (`src/exec_wrapper/reads/tests.rs`) |
 | The runtime and protected-path host checks | `every_pinned_image_is_protected_through_the_api`, `volume_name_patterns`, `a_project_named_like_a_secrets_store_is_protected_without_a_container` (`src/exec_wrapper/runtime/tests.rs`), the pattern expansion tests in `src/exec_wrapper/protected/tests.rs`; end to end `a_protected_path_the_run_user_cannot_open_lets_runs_through_and_one_it_can_open_refuses` |
 | The installer: one-shot tickets, allow roots, groups, mounts, clock | `a_ticket_is_good_once_and_the_file_is_not_touched_by_the_second_try`, `a_ticket_is_spent_even_when_the_write_then_fails`, `paths_outside_the_allowed_directories_are_refused`, `a_group_a_run_user_is_in_is_refused`, `a_container_mount_of_the_path_or_above_refuses_after_spending`, `a_clock_stepped_back_does_not_revive_a_pruned_ticket` (`src/install/tests.rs`) |
+| Root reads: no way out of the view, with each protection switched off to show that the attack works without it | `scripts/read-helper-test.sh` (`src/read/e2e.rs`, `src/read/e2e/vaults.rs`) |
+| Root reads: the definition, the files, the vault's data | `src/read/defn.rs`, `src/read/files.rs`, `src/read/vaults/tests.rs`; end to end `tests/ssh.rs` |
 | Tickets: structure, context, signature | `a_signature_without_the_context_is_refused`, `unknown_and_duplicate_tags_are_refused`, `wrong_key` (`src/ssh/ticket.rs`); `the_context_keeps_the_kinds_apart` (`src/ssh/compose_ticket.rs`) |
 | A written file cannot be read back | end to end `a_file_is_written_by_the_installer_with_the_value_and_is_protected_after`, `a_written_file_cannot_be_read_back_through_a_read_rule_of_another_target` |
 | Compose: the project allow-list, holders, mounts, rechecks | `an_unknown_key_at_every_level_is_refused`, `a_holder_with_a_writable_bind_is_refused_even_if_nobody_reads_it`, `a_volume_a_holder_once_had_makes_a_holder` (`src/compose/policy/tests.rs`), `a_mount_never_shows_a_protected_file`, `what_a_run_user_can_change_is_not_mounted` (`src/compose/hostfs/tests.rs`), `a_recheck_is_due_once_and_after_a_failure_with_a_growing_wait` (`src/ssh/compose/tests.rs`); the whole helper in `src/compose/run/e2e.rs` run by `scripts/compose-helper-test.sh`; end to end `the_compose_helper_gets_the_protected_paths_and_an_approved_call` |

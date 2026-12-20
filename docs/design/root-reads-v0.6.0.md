@@ -1,6 +1,6 @@
 # Named root reads over SSH: design for v0.6.0
 
-**Status: being built.** The helper, the view with its powers and the call from Ferrowarden are in the source, but no release has them. [Slices](#slices) says what is left. The owner made the four scope decisions below on 2026-12-19. This page is for [#106](https://github.com/mallard1983/ferrowarden/issues/106). It builds on the [SSH design](ssh-v0.5.0.md) and the [SSH security model](../ssh-security.md), which say what exists today: v0.5.0 has no `sudo` rules.
+**Status: built, and not reviewed yet.** [ferrowarden-read.md](../ferrowarden-read.md) is the reference; this page has the reasons and what was tried. It comes with v0.6.0, after an independent review. [What is still open](#what-was-tried) is at the end of "What was tried". The owner made the four scope decisions below on 2026-12-19. This page is for [#106](https://github.com/mallard1983/ferrowarden/issues/106). It builds on the [SSH design](ssh-v0.5.0.md) and the [SSH security model](../ssh-security.md), which say what exists today: v0.5.0 has no `sudo` rules.
 
 ## Goal
 
@@ -253,7 +253,7 @@ Each is a pull request of its own.
 2. **The call** (built)**:** the wrapper's request, the rule, the event and the approval path in Ferrowarden.
 3. **The powers** (built), each with its attack tests.
 4. **The vault's host** (built)**:** the container checks, the `service` and `never` lines and the stand-in vault in the suite.
-5. **Packaging and documents:** the `.deb`, the archive, the guide and the security model.
+5. **Packaging and documents** (built)**:** the `.deb`, the archive, the guide and the security model.
 6. **The independent review,** before the release.
 
 ## Open for the owner

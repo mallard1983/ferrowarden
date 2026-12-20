@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Build the ferrowarden-host .deb: the three host programs and the directories
+# Build the ferrowarden-host .deb: the four host programs and the directories
 # they keep their state in (docs/ferrowarden-exec.md, docs/cicd.md).
 #
 #   [THIRD_PARTY_LICENSES=FILE] scripts/build-host-deb.sh VERSION TARGET BINDIR OUTDIR
 #
 #   VERSION  the Cargo.toml version, for example 0.5.0
 #   TARGET   x86_64-unknown-linux-musl or aarch64-unknown-linux-musl
-#   BINDIR   the directory holding ferrowarden-exec, ferrowarden-install and
-#            ferrowarden-compose (target/<target>/release)
+#   BINDIR   the directory holding ferrowarden-exec, ferrowarden-install,
+#            ferrowarden-compose and ferrowarden-read (target/<target>/release)
 #   OUTDIR   where ferrowarden-host_VERSION_ARCH.deb is written
 #   THIRD_PARTY_LICENSES  the notices of the crates the programs are built
 #            from, written by cargo-about for this target (the release workflow
@@ -45,7 +45,7 @@ esac
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 static="${root}/packaging/deb"
 
-for bin in ferrowarden-exec ferrowarden-install ferrowarden-compose; do
+for bin in ferrowarden-exec ferrowarden-install ferrowarden-compose ferrowarden-read; do
   [ -f "${bindir}/${bin}" ] || { echo "missing ${bindir}/${bin}" >&2; exit 1; }
 done
 command -v dpkg-deb >/dev/null || { echo "dpkg-deb is needed" >&2; exit 1; }
@@ -67,9 +67,9 @@ umask 022
 # Ownership is root:root by --root-owner-group; modes are set here.
 #
 # The programs are under /usr/local because the binaries name each other by
-# these fixed paths: the wrapper starts the installer and the compose helper
-# by them (src/exec_wrapper/install.rs INSTALLER, compose.rs HELPER), the
-# installer checks that a run user's login shell is the wrapper's
+# these fixed paths: the wrapper starts the three helpers by them
+# (src/exec_wrapper/install.rs INSTALLER, compose.rs and root_read.rs HELPER),
+# the installer checks that a run user's login shell is the wrapper's
 # (src/install/mod.rs RUN_SHELL), and the sudoers entries name them. They
 # cannot move without a change to the programs.
 install -d -m 0755 "${pkg}/usr/local/bin" "${pkg}/usr/local/sbin"
@@ -79,12 +79,14 @@ install -d -m 0755 "${pkg}/usr/local/bin" "${pkg}/usr/local/sbin"
 install -m 0711 "${bindir}/ferrowarden-exec" "${pkg}/usr/local/bin/ferrowarden-exec"
 install -m 0755 "${bindir}/ferrowarden-install" "${pkg}/usr/local/sbin/ferrowarden-install"
 install -m 0755 "${bindir}/ferrowarden-compose" "${pkg}/usr/local/sbin/ferrowarden-compose"
+install -m 0755 "${bindir}/ferrowarden-read" "${pkg}/usr/local/sbin/ferrowarden-read"
 
 # The directories the programs expect to find.
-install -d -m 0755 "${pkg}/etc/ferrowarden-exec" "${pkg}/etc/ferrowarden-exec/compose"
+install -d -m 0755 "${pkg}/etc/ferrowarden-exec" "${pkg}/etc/ferrowarden-exec/compose" "${pkg}/etc/ferrowarden-exec/reads"
 install -d -m 0755 "${pkg}/var/lib/ferrowarden-install"
 install -d -m 0700 "${pkg}/var/lib/ferrowarden-install/spent"
 install -d -m 0700 "${pkg}/var/lib/ferrowarden-compose"
+install -d -m 0700 "${pkg}/var/lib/ferrowarden-read"
 
 # /run is empty at every boot: tmpfiles.d makes the directories there.
 install -d -m 0755 "${pkg}/usr/lib/tmpfiles.d"

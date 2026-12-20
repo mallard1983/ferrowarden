@@ -46,18 +46,23 @@ check_all() {
   expect /usr/local/bin/ferrowarden-exec "root:root 711"
   expect /usr/local/sbin/ferrowarden-install "root:root 755"
   expect /usr/local/sbin/ferrowarden-compose "root:root 755"
+  expect /usr/local/sbin/ferrowarden-read "root:root 755"
   expect /etc/ferrowarden-exec "root:root 755"
   expect /etc/ferrowarden-exec/compose "root:root 755"
+  expect /etc/ferrowarden-exec/reads "root:root 755"
   expect /var/lib/ferrowarden-install "root:root 755"
   expect /var/lib/ferrowarden-install/spent "root:root 700"
   expect /var/lib/ferrowarden-compose "root:root 700"
+  expect /var/lib/ferrowarden-read "root:root 700"
   expect /usr/lib/tmpfiles.d/ferrowarden-exec.conf "root:root 644"
   expect /usr/share/doc/ferrowarden-host/copyright "root:root 644"
   grep -q "under their own licences" /usr/share/doc/ferrowarden-host/copyright || bad "copyright has no third-party notices"
   for p in /usr/local/bin/ferrowarden-exec /usr/local/sbin/ferrowarden-install \
-    /usr/local/sbin/ferrowarden-compose /etc/ferrowarden-exec \
-    /etc/ferrowarden-exec/compose /var/lib/ferrowarden-install \
+    /usr/local/sbin/ferrowarden-compose /usr/local/sbin/ferrowarden-read \
+    /etc/ferrowarden-exec /etc/ferrowarden-exec/compose \
+    /etc/ferrowarden-exec/reads /var/lib/ferrowarden-install \
     /var/lib/ferrowarden-install/spent /var/lib/ferrowarden-compose \
+    /var/lib/ferrowarden-read \
     /usr/lib/tmpfiles.d/ferrowarden-exec.conf \
     /usr/share/doc/ferrowarden-host/copyright; do
     expect_listed "$p"
@@ -66,8 +71,11 @@ check_all() {
   entries="$(grep -v -e "^#" -e "^[[:space:]]*$" /usr/lib/tmpfiles.d/ferrowarden-exec.conf | tr -s " ")"
   want="$(printf "%s\n" "d /run/ferrowarden-exec 0755 root root -" "d /run/ferrowarden-exec/locks 0755 root root -")"
   [ "$entries" = "$want" ] || bad "the tmpfiles.d entries are not the two expected lines: $entries"
-  # No conffile, no user, no sudoers entry.
-  [ ! -e /etc/sudoers.d/ferrowarden ] || bad "a sudoers entry was written"
+  # No conffile, no user, no sudoers entry, and no definition.
+  if dpkg -L ferrowarden-host | grep -q sudoers; then bad "a sudoers entry was written"; fi
+  for dir in /etc/ferrowarden-exec/compose /etc/ferrowarden-exec/reads; do
+    [ -z "$(ls -A "$dir")" ] || bad "$dir is not empty"
+  done
   if dpkg-query -W -f="\${Conffiles}" ferrowarden-host | grep -q .; then
     bad "the package has conffiles"
   fi
@@ -80,9 +88,14 @@ expect /usr/local/sbin "root:staff 2775"
 
 # State must survive removal: put something in each state directory.
 echo x > /var/lib/ferrowarden-install/spent/keep
+echo x > /var/lib/ferrowarden-read/keep
 dpkg -r ferrowarden-host
-[ ! -e /usr/local/sbin/ferrowarden-install ] || bad "a program is left after removal"
-[ -e /var/lib/ferrowarden-install/spent/keep ] || bad "removal deleted state"
+for bin in bin/ferrowarden-exec sbin/ferrowarden-install sbin/ferrowarden-compose sbin/ferrowarden-read; do
+  [ ! -e "/usr/local/$bin" ] || bad "$bin is left after removal"
+done
+for keep in ferrowarden-install/spent/keep ferrowarden-read/keep; do
+  [ -e "/var/lib/$keep" ] || bad "removal deleted state: $keep"
+done
 [ "$fail" -eq 0 ] || { echo "check failed after removal" >&2; exit 1; }
 
 dpkg -i /pkg.deb

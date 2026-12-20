@@ -152,6 +152,9 @@ POST /v1/ssh/write-file      -- always held for a person's approval
 
 POST /v1/ssh/exec            -- Docker Compose: project, then up|down|pull|start|stop|restart|status
 { "target": "docker1-rw", "argv": ["ferrowarden-compose", "app", "up"] }
+
+POST /v1/ssh/exec            -- what only root can read: a read the operator defined, then its choices
+{ "target": "web1-ro", "argv": ["ferrowarden-read", "nginx-log", "200", "error.log"] }
 ```
 
 - **Targets and rules are the operator's.** You cannot list them: ask the operator for the target names and what each allows. The only fields are `target`, `argv`, `stdin`, `timeout_secs` (1 to 3600, default 120, or 1800 for a Compose change); an unknown field is `400`.

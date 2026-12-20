@@ -72,8 +72,9 @@ Read these in order to decide whether to run it.
 | [Release notes](release-notes/) | What changed in each release and what must I do to upgrade? (One file per release.) |
 | [ferrowarden-exec](ferrowarden-exec.md) | What does the forced command on an SSH target do, in what order, what does it refuse, and what does it not check yet? |
 | [ferrowarden-compose](ferrowarden-compose.md) | How does a run user without Docker access run a Compose project on a host with protected files, and what may such a project contain? |
+| [ferrowarden-read](ferrowarden-read.md) | How does an agent read what only root can read on a host, such as a log or the firewall rules, and what can it never see? |
 | [SSH design for v0.5.0](design/ssh-v0.5.0.md) | How will agents run commands and local tools over SSH without keys or secrets, and what is refused whatever the configuration says? |
-| [Root reads design for v0.6.0](design/root-reads-v0.6.0.md) | How could an agent read what only root can read on a host, without reaching a secret there? (A proposal, not built.) |
+| [Root reads design for v0.6.0](design/root-reads-v0.6.0.md) | Why are root reads built the way they are, which attacks were tried, and what is still open? |
 | [Audits](audits/) | What did a review of the whole code base find, and what was done about each finding? (One file per audit.) |
 | [Diagrams](diagrams/) | Which figure is used where, what its shapes and colours mean, and how do I change one? |
 

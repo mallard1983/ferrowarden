@@ -422,7 +422,7 @@ Each service line is: the service, its state, its health, its exit code. `refuse
 
 ### Read what only root can read
 
-Not in a release yet. A host's operator can define reads by name, such as a log that only root can open. If the user tells you one exists, call it by its name and its choices, in the order the user gives:
+New in v0.6.0. A host's operator can define reads by name, such as a log that only root can open. If the user tells you one exists, call it by its name and its choices, in the order the user gives:
 
 ```json
 { "target": "web1-ro", "argv": ["ferrowarden-read", "nginx-log", "200", "error.log"] }
