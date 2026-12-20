@@ -2045,6 +2045,7 @@ fn pending_view(url: &str) -> crate::approvals::PendingView {
         rotate: None,
         card: None,
         ssh: None,
+        request: None,
         key_id: "11111111-1111-1111-1111-111111111111".into(),
         key_name: "monitoring-agent".into(),
         items: vec![
@@ -2322,6 +2323,7 @@ fn create_view() -> crate::approvals::PendingView {
         rotate: None,
         card: None,
         ssh: None,
+        request: None,
         method: String::new(),
         scheme: String::new(),
         host: String::new(),
@@ -3039,6 +3041,7 @@ fn ssh_view(one_shot: bool) -> crate::approvals::PendingView {
         profile: Some("deploy".into()),
         arg_count: 2,
         stdin_bytes: 7,
+        stdin: None,
         argv: one_shot.then(|| {
             ShownArgv::new(&[
                 "systemctl".to_string(),

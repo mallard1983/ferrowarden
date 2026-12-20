@@ -3302,7 +3302,7 @@ components:
       type: object
       required: [id, kind, key, credentials, request_id, created_at, expires_at]
       description: |
-        An approval waiting for a decision. A `forward` approval also says how long the grant may be (`max_minutes`, the smallest `ferrowarden_approval_max_minutes` among its credentials, at most `approval.max_grant_minutes`) and which credential set it (`max_minutes_credential`); a `max_minutes` of `0` means every use needs its own approval (`one_shot`), as for a card; and `sessions` names the sessions the request uses and the credential each was captured from. A `card_use` approval is for one forward request that uses a payment card: it shows the card, which of its values the request uses (`card_use`), the `method`, the `origin` and the `path` (no query, no full URL), and approving it allows that one request, once; it never gives a grant. A `forward` approval shows the request as the agent sent it (placeholders, never values), has `method`, `origin` and `url`, and approving it gives a grant. A `create` approval shows what the agent asked to have created, in `create`, has no method, origin or URL, and allows exactly one operation. A `rotate` approval shows which credential's password the agent asked to rotate, in `rotate`, and is the same kind of one-operation approval. There is never a value in any of them: a create's or a rotation's password has not been generated yet.
+        An approval waiting for a decision. A `forward` approval also says how long the grant may be (`max_minutes`, the smallest `ferrowarden_approval_max_minutes` among its credentials, at most `approval.max_grant_minutes`) and which credential set it (`max_minutes_credential`); a `max_minutes` of `0` means every use needs its own approval (`one_shot`), as for a card; and `sessions` names the sessions the request uses and the credential each was captured from. A `card_use` approval is for one forward request that uses a payment card: it shows the card, which of its values the request uses (`card_use`), the `method`, the `origin`, the `path` and the whole `request`, and approving it allows that one request, once; it never gives a grant. A `forward` approval shows the request as the agent sent it (placeholders, never values), has `method`, `origin` and `url` (and the whole `request` when it is a `one_shot`), and approving it gives a grant, or lets that one request through when it is a `one_shot`. A `create` approval shows what the agent asked to have created, in `create`, has no method, origin or URL, and allows exactly one operation. A `rotate` approval shows which credential's password the agent asked to rotate, in `rotate`, and is the same kind of one-operation approval. There is never a value in any of them: a create's or a rotation's password has not been generated yet.
       properties:
         id:
           type: string
@@ -3350,6 +3350,8 @@ components:
         url:
           type: string
           description: The URL as the agent sent it, with placeholders, truncated to 2048 characters.
+        request:
+          $ref: "#/components/schemas/ApprovalRequest"
         max_minutes:
           type: integer
           minimum: 0
@@ -3385,6 +3387,58 @@ components:
           type: string
           format: date-time
           description: When the approval stops being open if nobody decides. A denial stands for the same length of time.
+    ShownText:
+      type: object
+      required: [text, bytes, cut, sha384]
+      description: A text the agent wrote, with placeholders and never a value, for the approver to read. Characters that show nothing or reorder text are written as their codes (`\u{202e}`). Show it escaped, never as markup.
+      properties:
+        text:
+          type: string
+          description: The text, or its first 16 KiB when `cut` is true.
+        bytes:
+          type: integer
+          minimum: 0
+          description: The length of the whole text in bytes.
+        cut:
+          type: boolean
+          description: Not all of the text is in `text`. Approving covers all of it; say so to the person who decides.
+        sha384:
+          type: string
+          description: The SHA-384 of the whole text, in lower-case hex.
+    ApprovalRequest:
+      type: object
+      required: [url, headers, body, capture]
+      description: The whole request as the agent sent it. Present on the approval of one forward request (a `card_use`, or a `forward` with `one_shot`), never on one that gives a grant, and only to the approver (never in an event or a notification).
+      properties:
+        url:
+          $ref: "#/components/schemas/ShownText"
+        headers:
+          type: array
+          description: Every header, sorted by name.
+          items:
+            type: object
+            required: [name, value]
+            properties:
+              name:
+                type: string
+              value:
+                type: string
+        body:
+          description: "`null` when there is none. A JSON body is laid out over several lines, and `bytes` and `sha384` are of that text."
+          oneOf:
+            - $ref: "#/components/schemas/ShownText"
+            - type: "null"
+        capture:
+          type: array
+          description: What the request keeps from the answer, as sessions.
+          items:
+            type: object
+            required: [from, as]
+            properties:
+              from:
+                type: string
+              as:
+                type: string
     CardUseApproval:
       type: object
       required: [credentials, also_uses, covers]
@@ -3490,6 +3544,9 @@ components:
         stdin_bytes:
           type: integer
           minimum: 0
+        stdin:
+          description: The input as the agent sent it, with placeholders. A one-shot that has input only (never a grant), and only to the approver, as `argv` is.
+          $ref: "#/components/schemas/ShownText"
         plan:
           type: object
           description: |

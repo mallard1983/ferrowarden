@@ -49,7 +49,7 @@ use super::plans::PlanRecord;
 use super::rules::{Kind, RuleMatch};
 use super::targets::Target;
 use crate::approvals::{
-    needs, required_items, ApprovalNeed, PlanShown, ShownArgv, SshDetail, WriteFileShown,
+    needs, required_items, ApprovalNeed, PlanShown, ShownArgv, ShownText, SshDetail, WriteFileShown,
 };
 use crate::error::FerroResult;
 use crate::events::schema::{MAX_CREDENTIAL_LABELS, MAX_FIELD_CHARS};
@@ -134,7 +134,7 @@ pub fn decide(
 /// the argv may and may not appear). `rule` names the program as the **rule**
 /// writes it, never `argv[0]` as sent. `plan` is the plan a `bind_file` rule's
 /// request is bound to, shown with the argv and on the same surfaces: for a
-/// one-shot only.
+/// one-shot only, as `stdin` is.
 pub fn detail(
     target: &Target,
     rule: &RuleMatch,
@@ -157,6 +157,9 @@ pub fn detail(
         arg_count: argv.len().saturating_sub(1),
         stdin_bytes: stdin.map_or(0, str::len),
         argv: one_shot.then(|| ShownArgv::new(argv)),
+        stdin: stdin
+            .filter(|text| one_shot && !text.is_empty())
+            .map(ShownText::new),
         plan: plan
             .zip(rule.bind_file.as_deref())
             .filter(|_| one_shot)
@@ -281,6 +284,7 @@ pub fn file_detail(
         stdin_bytes: 0,
         argv: None,
         plan: None,
+        stdin: None,
         write_file: Some(WriteFileShown {
             path: path.to_string(),
             mode: file_mode(group),

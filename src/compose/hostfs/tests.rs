@@ -18,6 +18,7 @@ struct Tree {
     lists: Vec<ProtectedList>,
     written: Vec<String>,
     mounts: Mounts,
+    trusted_uid: u32,
     write_uid: Option<u32>,
     running: bool,
 }
@@ -53,6 +54,7 @@ impl Tree {
             written: vec!["/srv/app/.env".into()],
             // `nosuid`, as a host whose projects may write anywhere must be.
             mounts: Mounts::parse(b"1 0 8:1 / / rw,nosuid - ext4 x rw\n").unwrap(),
+            trusted_uid: uid(),
             write_uid: None,
             running: false,
         };
@@ -89,7 +91,7 @@ impl Tree {
     fn fs(&self) -> HostFs<'_> {
         HostFs {
             fs_root: &self.root,
-            trusted_uid: uid(),
+            trusted_uid: self.trusted_uid,
             reg: &self.reg,
             write_uid: self.write_uid,
             users: &self.users,
@@ -125,6 +127,41 @@ fn a_directory_of_the_project_passes() {
     mode(&t.at("/srv/app/data"), 0o755);
     mode(&t.at("/srv/app"), 0o700);
     assert!(!t.bind("/srv/app/data", false).unwrap().readable_by_run_user);
+}
+
+#[test]
+fn what_is_kept_is_kept_where_a_link_leads_too() {
+    let mut t = Tree::new();
+    t.dir("/srv/app/homes/ann");
+    t.dir("/srv/app/keys/deep");
+    let sources = ["/srv/app/homes", "/srv/app/homes/ann"];
+    let keys = ["/srv/app/keys", "/srv/app/keys/deep"];
+    for source in sources.iter().chain(&keys) {
+        assert!(t.bind(source, true).is_ok(), "{source}");
+    }
+    // A system directory that is a link, as `/home` is on some hosts.
+    symlink(t.at("/srv/app/homes"), t.at("/home")).unwrap();
+    // A protected path through one, and one that nobody has made yet.
+    symlink(t.at("/srv/app/keys"), t.at("/keys")).unwrap();
+    for running in [false, true] {
+        t.running = running;
+        for source in sources {
+            t.refused(source, reason::MOUNT_SYSTEM);
+        }
+        for path in ["/keys", "/keys/deep/later"] {
+            let text = format!(r#"{{"protected":["{path}"]}}"#);
+            t.lists = vec![ProtectedList::parse(text.as_bytes()).unwrap()];
+            for source in keys {
+                t.refused(source, reason::MOUNT_PROTECTED);
+            }
+        }
+        t.lists.clear();
+        t.written.push("/keys/deep/file".into());
+        t.refused(keys[1], reason::MOUNT_PROTECTED);
+        t.written.pop();
+        assert!(t.bind(keys[1], true).is_ok());
+        assert!(t.bind("/srv/app/data", true).is_ok());
+    }
 }
 
 #[test]
@@ -284,7 +321,48 @@ fn links_devices_and_open_parents_are_refused() {
     t.refused("/srv/app/conf", reason::MOUNT_SPECIAL_FILE);
     t.refused("/srv/app/conf/fifo", reason::MOUNT_SPECIAL_FILE);
     mode(&t.at("/srv/app"), 0o777);
-    t.refused("/srv/app/data", reason::MOUNT_SOURCE_UNSAFE);
+    t.refused("/srv/app/data", reason::MOUNT_PARENT_NOT_ROOT);
+}
+
+#[test]
+fn only_root_may_own_what_is_above_a_bind_source() {
+    let mut t = Tree::new();
+    // The whole tree belongs to the write user now, and root is someone else.
+    t.trusted_uid = RUN_UID;
+    t.write_uid = Some(uid());
+    for running in [false, true] {
+        t.running = running;
+        t.refused("/srv/app/conf", reason::MOUNT_PARENT_NOT_ROOT);
+        t.refused("/srv/app/conf/a.conf", reason::MOUNT_PARENT_NOT_ROOT);
+    }
+    // It may still own an input, and the directories above one.
+    assert!(t.fs().read_input("/srv/app/compose.yml").is_ok());
+}
+
+#[test]
+fn a_recheck_walks_to_the_source_again() {
+    let mut t = Tree::new();
+    t.dir("/srv/app/conf/html");
+    let html = "/srv/app/conf/html";
+    for running in [false, true] {
+        t.running = running;
+        assert!(t.bind(html, true).is_ok());
+        // Replaced by a link, or a directory above it was.
+        std::fs::rename(t.at(html), t.at("/srv/app/conf/was")).unwrap();
+        symlink("/", t.at(html)).unwrap();
+        t.refused(html, reason::MOUNT_SOURCE_UNSAFE);
+        std::fs::remove_file(t.at(html)).unwrap();
+        std::fs::rename(t.at("/srv/app/conf/was"), t.at(html)).unwrap();
+        std::fs::rename(t.at("/srv/app/conf"), t.at("/srv/app/was")).unwrap();
+        symlink("was", t.at("/srv/app/conf")).unwrap();
+        t.refused(html, reason::MOUNT_SOURCE_UNSAFE);
+        std::fs::remove_file(t.at("/srv/app/conf")).unwrap();
+        std::fs::rename(t.at("/srv/app/was"), t.at("/srv/app/conf")).unwrap();
+        // Someone else can change a directory above it.
+        mode(&t.at("/srv/app/conf"), 0o775);
+        t.refused(html, reason::MOUNT_PARENT_NOT_ROOT);
+        mode(&t.at("/srv/app/conf"), 0o755);
+    }
 }
 
 #[test]
@@ -309,6 +387,17 @@ fn a_writable_mount_holds_nothing_the_system_runs() {
         Some(reason::MOUNT_RUN_BY_SYSTEM)
     );
     assert!(t.bind("/srv/app/data", true).is_ok());
+    // A unit that leads to a file of the kernel's is not read.
+    std::fs::remove_file(&unit).unwrap();
+    symlink("/proc/version", &unit).unwrap();
+    assert_eq!(
+        t.bind("/srv/app/data", false).err(),
+        Some(reason::HOST_UNREADABLE)
+    );
+    // A masked one says nothing.
+    std::fs::remove_file(&unit).unwrap();
+    symlink("/dev/null", &unit).unwrap();
+    assert!(t.bind("/srv/app/data", false).is_ok());
 }
 
 #[test]

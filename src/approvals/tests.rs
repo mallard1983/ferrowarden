@@ -1209,6 +1209,7 @@ fn check_card(
         method: "POST",
         url: "https://shop.example.com/pay?order=5#frag",
         detail: &d,
+        shown: shown(),
     };
     s.check_card_use(&ask, cfg, now, &crate::approvals::quiet)
         .unwrap()
@@ -1529,6 +1530,17 @@ fn a_cap_that_comes_down_applies_to_the_open_approval_and_one_that_goes_up_does_
     assert_eq!(s.get(&id, t0()).unwrap().max_minutes, 30);
 }
 
+/// A request for the asks of these tests: what it shows is not looked at.
+fn shown() -> &'static RequestShown {
+    static SHOWN: std::sync::LazyLock<crate::approvals::RequestShown> =
+        std::sync::LazyLock::new(|| {
+            let request =
+                serde_json::json!({ "method": "POST", "url": "https://shop.example.com/pay" });
+            crate::approvals::RequestShown::new(&serde_json::from_value(request).unwrap(), None)
+        });
+    &SHOWN
+}
+
 fn once_ask<'a>(
     required: &'a Required,
     l: &'a Limits,
@@ -1547,6 +1559,7 @@ fn once_ask<'a>(
         required,
         limits: l,
         global_max: 480,
+        shown: shown(),
     }
 }
 
@@ -2009,6 +2022,7 @@ fn ssh_detail(target: &str, profile: Option<&str>, write_rule: bool, one_shot: b
         profile: profile.map(str::to_string),
         arg_count: 1,
         stdin_bytes: 0,
+        stdin: None,
         argv: one_shot.then(|| ShownArgv::new(&["docker".to_string(), "ps".to_string()])),
         plan: None,
         write_file: None,

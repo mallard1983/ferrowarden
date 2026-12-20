@@ -481,9 +481,42 @@ pub struct ApprovalDetail {
     pub path: String,
     /// The URL as the agent sent it: placeholders, never values.
     pub url: String,
+    /// The whole request of a forward that the approval lets through once.
+    pub request: RequestRow,
     pub request_id: String,
     pub created: String,
     pub expires: String,
+}
+
+/// A text the agent wrote, or its beginning when `cut`.
+#[derive(Default)]
+pub struct ShownRow {
+    pub text: String,
+    pub bytes: usize,
+    pub cut: bool,
+    pub sha384: String,
+}
+
+/// A forward request as the agent wrote it, shown to a signed-in approver or
+/// the holder of the link.
+#[derive(Default)]
+pub struct RequestRow {
+    pub url: ShownRow,
+    pub headers: Vec<HeaderRow>,
+    pub has_body: bool,
+    pub body: ShownRow,
+    pub captures: Vec<CaptureRow>,
+}
+
+pub struct HeaderRow {
+    pub name: String,
+    pub value: String,
+}
+
+/// A value kept from the answer, and the session it becomes.
+pub struct CaptureRow {
+    pub from: String,
+    pub name: String,
 }
 
 /// What an SSH approval shows: where the command would run, which rule
@@ -505,6 +538,8 @@ pub struct SshRow {
     pub profile: String,
     pub arg_count: usize,
     pub stdin_bytes: usize,
+    pub has_stdin: bool,
+    pub stdin: ShownRow,
     pub has_argv: bool,
     pub argv: Vec<ArgvRow>,
     pub argv_omitted: usize,

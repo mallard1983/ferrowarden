@@ -35,8 +35,9 @@ use crate::ssh::plans::PlanOutput;
 use crate::ui::admin_pages::{begin_post, caller, fmt_time, nav};
 use crate::ui::handlers::{page, Reply};
 use crate::ui::pages::{
-    ApprovalDetail, ApprovalListRow, ApprovalPage, ApprovalRow, ApprovalsPage, ArgvRow, CardUseRow,
-    CreateRow, GrantRow, PlanRow, Preset, RotateRow, RotationRow, SessionRow, SshRow,
+    ApprovalDetail, ApprovalListRow, ApprovalPage, ApprovalRow, ApprovalsPage, ArgvRow, CaptureRow,
+    CardUseRow, CreateRow, GrantRow, HeaderRow, PlanRow, Preset, RequestRow, RotateRow,
+    RotationRow, SessionRow, ShownRow, SshRow,
 };
 use crate::ui::session::SessionView;
 use crate::ui::web::{parse_form, Transport};
@@ -133,6 +134,8 @@ fn ssh_row(v: &PendingView) -> SshRow {
             profile: s.profile.clone().unwrap_or_default(),
             arg_count: s.arg_count,
             stdin_bytes: s.stdin_bytes,
+            has_stdin: s.stdin.is_some(),
+            stdin: s.stdin.as_ref().map(shown_row).unwrap_or_default(),
             has_argv: s.argv.is_some(),
             argv: s
                 .argv
@@ -169,8 +172,42 @@ fn ssh_row(v: &PendingView) -> SshRow {
             write_template: s
                 .write_file
                 .as_ref()
-                .map_or_else(String::new, |w| w.template.clone()),
+                .map_or_else(String::new, |w| approvals::visible(&w.template)),
         },
+    }
+}
+
+fn shown_row(t: &approvals::ShownText) -> ShownRow {
+    ShownRow {
+        text: t.text.clone(),
+        bytes: t.bytes,
+        cut: t.cut,
+        sha384: t.sha384.clone(),
+    }
+}
+
+/// The request a forward approval lets through once, for the page.
+fn request_row(r: &approvals::RequestShown) -> RequestRow {
+    RequestRow {
+        url: shown_row(&r.url),
+        headers: r
+            .headers
+            .iter()
+            .map(|(name, value)| HeaderRow {
+                name: name.clone(),
+                value: value.clone(),
+            })
+            .collect(),
+        has_body: r.body.is_some(),
+        body: r.body.as_ref().map(shown_row).unwrap_or_default(),
+        captures: r
+            .captures
+            .iter()
+            .map(|c| CaptureRow {
+                from: c.from.clone(),
+                name: c.name.clone(),
+            })
+            .collect(),
     }
 }
 
@@ -534,6 +571,7 @@ pub(super) fn detail(v: &PendingView) -> ApprovalDetail {
         target: target(v),
         path: v.path(),
         url: v.url.clone(),
+        request: v.request.as_ref().map(request_row).unwrap_or_default(),
         request_id: v.request_id.clone(),
         created: fmt_time(v.created),
         expires: fmt_time(v.expires),
