@@ -21,12 +21,13 @@
 //!    `list_mismatch`), that the ticket is for this host (`wrong_target`),
 //!    and the definition (`not_defined`, `definition_invalid`,
 //!    `wrong_target`, `choice_not_offered`);
-//! 3. that no vault runs here (`vault_on_host`);
-//! 4. the locks: the helper's own while it changes its state, and the host's
+//! 3. the locks: the helper's own while it changes its state, and the host's
 //!    protected-file lock, shared, until the command has ended, so no
 //!    protected file is put anywhere meanwhile (`lock_busy`);
-//! 5. the clock floor, the ticket is spent, and its list becomes the
+//! 4. the clock floor, the ticket is spent, and its list becomes the
 //!    target's (`ticket_expired`, `ticket_spent`, `list_not_adopted`);
+//! 5. where Ferrowarden and the vaults of this host keep their data
+//!    ([`super::vaults`]: `containers_unknown`, `vault_not_named`);
 //! 6. for the power `firewall`, the host's rules ([`super::firewall`]:
 //!    `firewall_changing`, `firewall_not_copied`);
 //! 7. the view ([`super::files`], [`super::view`]), and the command.
@@ -40,6 +41,7 @@ use sha2::{Digest, Sha384};
 use super::defn::{self, Definition, Power};
 use super::files::{self, Guard, Walk};
 use super::firewall::{self, Rules};
+use super::vaults::{self, HostReads};
 use super::view::{self, View};
 use super::{reason, refuse, Ended, Layers, Refusal};
 use crate::compose_list::{self, ProtectedList};
@@ -50,7 +52,7 @@ use crate::read_ticket::{self, ReadTicket};
 
 /// The longest one call lives, in seconds: the alarm the program arms first.
 /// It is above the sum of the limits of its parts.
-pub(crate) const CALL_MAX_SECS: u64 = 180;
+pub(crate) const CALL_MAX_SECS: u64 = 190;
 /// All of stdin must arrive within this.
 const INPUT_TIME: Duration = Duration::from_secs(30);
 /// Both locks must be taken within this.
@@ -58,6 +60,7 @@ const LOCK_TIME: Duration = Duration::from_secs(30);
 const _: () = assert!(
     INPUT_TIME.as_secs()
         + LOCK_TIME.as_secs()
+        + vaults::ASK_TIME.as_secs()
         + files::WALK_TIME.as_secs()
         // Read once, and copied once.
         + 2 * firewall::COPY_TIME.as_secs()
@@ -73,6 +76,8 @@ pub(crate) struct Config {
     /// ports this host serves.
     install_conf: PathBuf,
     reads: PathBuf,
+    /// What root says about every read of this host.
+    host_reads: PathBuf,
     state: PathBuf,
     written: PathBuf,
     lock_dir: PathBuf,
@@ -88,6 +93,7 @@ impl Config {
             public_key: "/etc/ferrowarden-exec/install.pub".into(),
             install_conf: "/etc/ferrowarden-exec/install.conf".into(),
             reads: "/etc/ferrowarden-exec/reads".into(),
+            host_reads: "/etc/ferrowarden-exec/reads.conf".into(),
             state: "/var/lib/ferrowarden-read".into(),
             written: "/var/lib/ferrowarden-install/written".into(),
             lock_dir: "/run/ferrowarden-exec".into(),
@@ -160,6 +166,13 @@ pub(crate) fn run(cfg: &Config, caller: &Caller) -> Result<Ended, Refusal> {
         .map_err(not_prepared)?;
     let conf = std::str::from_utf8(&conf).map_err(not_prepared)?;
     let served = hostconf::parse(conf).map_err(not_prepared)?;
+    let host_reads = match fs.read_file(&cfg.host_reads, vaults::MAX_CONF) {
+        Ok(text) => std::str::from_utf8(&text)
+            .map_err(not_prepared)
+            .and_then(|text| HostReads::parse(text).map_err(not_prepared))?,
+        Err(fsx::WalkError::Missing) => HostReads::default(),
+        Err(e) => return Err(not_prepared(e)),
+    };
 
     let (ticket, list) = read_input(caller.input)?;
     let ticket = ReadTicket::verify(&ticket, &key, now_unix()?).map_err(|e| Refusal(e.reason()))?;
@@ -179,9 +192,6 @@ pub(crate) fn run(cfg: &Config, caller: &Caller) -> Result<Ended, Refusal> {
     let argv = definition
         .argv(&ticket.choices)
         .map_err(|()| Refusal(reason::CHOICE_NOT_OFFERED))?;
-    if files::vault_runs(&fs)? {
-        return refuse(reason::VAULT_ON_HOST);
-    }
 
     let (_shared, lists) = settle(cfg, &fs, &state, &ticket, &list)?;
     // Under the lock: what is recorded as written now stays so until the
@@ -196,6 +206,15 @@ pub(crate) fn run(cfg: &Config, caller: &Caller) -> Result<Ended, Refusal> {
         Err(fsx::DirError::Missing) => Vec::new(),
         Err(e) => return Err(not_prepared(e)),
     };
+    // As late as can be, but before this process leaves the host's network:
+    // the runtimes' sockets are looked for there.
+    let places = vaults::places(
+        &fs,
+        &host_reads,
+        &served.via_docker,
+        &mounts(&fs)?,
+        &cfg.layers,
+    )?;
     let base = cfg.state.join("view");
     fs.open_private_dir(&base, true).map_err(not_prepared)?;
 
@@ -215,13 +234,8 @@ pub(crate) fn run(cfg: &Config, caller: &Caller) -> Result<Ended, Refusal> {
 
     view::enter_namespaces(&cfg.layers, definition.power)?;
     // The mounts as this process has them now: they change no more.
-    let mounts = fs
-        .read_plain(Path::new("/proc/self/mountinfo"), mountinfo::MAX_BYTES)
-        .ok()
-        .flatten()
-        .and_then(|text| Mounts::parse(&text).ok())
-        .ok_or(Refusal(reason::HOST_UNREADABLE))?;
-    let guard = Guard::new(&lists, &written, &mounts, &cfg.layers)?;
+    let mounts = mounts(&fs)?;
+    let guard = Guard::new(&lists, &written, &places, &mounts, &cfg.layers)?;
     let mut view = View::new(&base, &cfg.layers, definition.power)?;
     let mut walk = Walk {
         guard: &guard,
@@ -253,6 +267,15 @@ pub(crate) fn run(cfg: &Config, caller: &Caller) -> Result<Ended, Refusal> {
             (note.as_bytes(), caller.err),
         ],
     )
+}
+
+/// The mount table as this process has it now.
+fn mounts(fs: &fsx::Fs) -> Result<Mounts, Refusal> {
+    fs.read_plain(Path::new("/proc/self/mountinfo"), mountinfo::MAX_BYTES)
+        .ok()
+        .flatten()
+        .and_then(|text| Mounts::parse(&text).ok())
+        .ok_or(Refusal(reason::HOST_UNREADABLE))
 }
 
 /// The run user that called.

@@ -261,6 +261,22 @@ impl Config {
         }
     }
 
+    /// Where the host's container runtimes are looked for. `via_docker` are
+    /// the sockets of the `runtime-via-docker` lines.
+    fn places<'a>(&'a self, via_docker: &'a [PathBuf]) -> mounts::Places<'a> {
+        mounts::Places {
+            net_unix: &self.net_unix,
+            proc_root: &self.proc_root,
+            daemon_json: &self.daemon_json,
+            docker_root: &self.docker_root,
+            storage_confs: &self.storage_confs,
+            storage_conf_dirs: &self.storage_conf_dirs,
+            podman_root: &self.podman_root,
+            max_entries: PROC_MAX_ENTRIES,
+            via_docker,
+        }
+    }
+
     /// The fixed layout inside `root`, trusting `uid` instead of root, with
     /// no runtime sockets. For tests.
     #[cfg(test)]
@@ -276,6 +292,30 @@ impl Config {
             ..Self::fixed()
         }
     }
+}
+
+/// Asks every container runtime of this host, a user's rootless one too, the
+/// way a `write-file` with a group does ([`mounts`]). An error is a runtime
+/// that cannot be asked, or a refusal of `ask`. For `ferrowarden-read`,
+/// which shares this code.
+#[allow(dead_code)]
+pub(crate) fn ask_runtimes(
+    fs: &fsx::Fs,
+    via_docker: &[String],
+    deadline: Instant,
+    ask: &mut mounts::Ask<'_>,
+) -> Result<(), &'static str> {
+    let cfg = Config::fixed();
+    let via_docker: Vec<PathBuf> = via_docker.iter().map(PathBuf::from).collect();
+    mounts::ask_all(
+        fs,
+        &cfg.places(&via_docker),
+        &cfg.sockets,
+        ask,
+        cfg.trusted_uid,
+        true,
+        deadline,
+    )
 }
 
 fn refuse<T>(code: &'static str) -> Result<T, Refusal> {
@@ -525,17 +565,7 @@ pub fn run(cfg: &Config, extra_args: usize, input: RawFd) -> Result<(), Refusal>
     let via_docker: Vec<PathBuf> = conf.via_docker.iter().map(PathBuf::from).collect();
     mounts::check(
         &fs,
-        &mounts::Places {
-            net_unix: &cfg.net_unix,
-            proc_root: &cfg.proc_root,
-            daemon_json: &cfg.daemon_json,
-            docker_root: &cfg.docker_root,
-            storage_confs: &cfg.storage_confs,
-            storage_conf_dirs: &cfg.storage_conf_dirs,
-            podman_root: &cfg.podman_root,
-            max_entries: PROC_MAX_ENTRIES,
-            via_docker: &via_docker,
-        },
+        &cfg.places(&via_docker),
         &cfg.sockets,
         &ticket.path,
         cfg.trusted_uid,

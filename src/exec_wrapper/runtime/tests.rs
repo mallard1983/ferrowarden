@@ -1,3 +1,4 @@
+use super::super::store_names::{normalise_image, PROTECTED_IMAGES};
 use super::*;
 
 use std::collections::HashMap;
@@ -186,6 +187,7 @@ fn protected_images_are_pinned() {
         PROTECTED_IMAGES,
         &[
             "vaultwarden/server",
+            "dani-garcia/vaultwarden",
             "openbao/openbao",
             "hashicorp/vault",
             "library/vault",
@@ -200,6 +202,7 @@ fn image_matching_examples() {
         "vaultwarden/server:1.36.0",
         "docker.io/vaultwarden/server@sha256:abc",
         "quay.io/openbao/openbao:2",
+        "ghcr.io/dani-garcia/vaultwarden:1",
         "ghcr.io/mallard1983/ferrowarden:0.4.0",
         "localhost:5000/ferrowarden",
         "vault:1.13",

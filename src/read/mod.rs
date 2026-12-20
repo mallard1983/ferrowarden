@@ -6,6 +6,7 @@
 //! * [`run`]: one call, in order.
 //! * [`defn`]: the definition of a read.
 //! * [`files`]: which files of the host the view shows.
+//! * [`vaults`]: what no read may show where Ferrowarden or a vault runs.
 //! * [`firewall`]: the host's firewall rules, and a copy of them.
 //! * [`view`]: the view, and the command in it.
 //! * [`seccomp`]: the system calls the command may make.
@@ -16,6 +17,7 @@ pub(crate) mod firewall;
 pub(crate) mod run;
 pub(crate) mod seccomp;
 pub(crate) mod sys;
+pub(crate) mod vaults;
 pub(crate) mod view;
 
 #[cfg(test)]
@@ -69,8 +71,12 @@ pub(crate) mod reason {
     pub const DEFINITION_INVALID: &str = "definition_invalid";
     /// The ticket's choices are not ones the definition offers.
     pub const CHOICE_NOT_OFFERED: &str = "choice_not_offered";
-    /// Ferrowarden or a vault runs on this host.
-    pub const VAULT_ON_HOST: &str = "vault_on_host";
+    /// A container runtime of the host cannot say what its containers have
+    /// mounted, so a vault's data could be anywhere.
+    pub const CONTAINERS_UNKNOWN: &str = "containers_unknown";
+    /// Ferrowarden or a vault runs outside a container, and `reads.conf` does
+    /// not name the data directory of each one.
+    pub const VAULT_NOT_NAMED: &str = "vault_not_named";
     pub const TICKET_EXPIRED: &str = "ticket_expired";
     pub const TICKET_SPENT: &str = "ticket_spent";
     pub const LIST_NOT_ADOPTED: &str = "list_not_adopted";

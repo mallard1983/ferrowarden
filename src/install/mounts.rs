@@ -381,15 +381,20 @@ struct Progress {
     waiting_on_docker: bool,
 }
 
+/// The question a Docker-API socket is asked: its path, the uid that serves
+/// it, and until when. A refusal of it is the answer of the whole search.
+pub(crate) type Ask<'a> = dyn FnMut(&Path, u32, Instant) -> Result<(), &'static str> + 'a;
+
 /// One socket found in `/proc/net/unix` or named by a daemon (see the module
-/// comment). `docker`: it is a Docker-API socket whatever its name is.
+/// comment). `rootless`: one that another user than `trusted` serves is asked
+/// too. `docker`: it is a Docker-API socket whatever its name is.
 /// `via`: the operator said it runs only what a Docker-API runtime lists.
 #[allow(clippy::too_many_arguments)]
 fn check_found(
     path: &Path,
-    dest: &str,
+    ask: &mut Ask<'_>,
     trusted: u32,
-    group_install: bool,
+    rootless: bool,
     deadline: Instant,
     docker: bool,
     via: bool,
@@ -407,13 +412,13 @@ fn check_found(
             path.file_name().and_then(OsStr::to_str),
             Some("docker.sock" | "podman.sock")
         );
-    if served_by != trusted && !group_install {
+    if served_by != trusted && !rootless {
         // A rootless runtime of that user: its containers cannot read a file
         // that only root can.
         return Ok(());
     }
     if docker {
-        check_docker(path, dest, served_by, deadline)?;
+        ask(path, served_by, deadline)?;
         progress.asked.push((path.to_path_buf(), served_by));
         Ok(())
     } else if via {
@@ -449,14 +454,14 @@ pub(super) fn check_all(
         found,
         declared,
         via_docker,
-        dest,
+        &mut |socket, by, until| check_docker(socket, dest, by, until),
         peer,
         group_install,
     )
 }
 
-/// [`check_all`] up to `deadline`, which the caller started before it looked
-/// for anything, and with `stores`: which runtimes hold containers by what
+/// Asks every runtime socket there is (see [`check_all`]) up to `deadline`,
+/// which the caller started before it looked for anything, and with `stores`: which runtimes hold containers by what
 /// they keep on disk. A runtime that holds containers and has no Docker-API
 /// socket that answered in this call (Podman runs containers with no API
 /// service at all) cannot be seen: "unknown".
@@ -468,9 +473,9 @@ fn check_sockets(
     found: &[PathBuf],
     declared: &[Declared],
     via_docker: &[PathBuf],
-    dest: &str,
+    ask: &mut Ask<'_>,
     peer: u32,
-    group_install: bool,
+    rootless: bool,
 ) -> Result<(), &'static str> {
     let mut progress = Progress::default();
     let via = |p: &Path| via_docker.iter().any(|v| v == p);
@@ -490,7 +495,7 @@ fn check_sockets(
             Api::Grpc if via(&s.path) => progress.waiting_on_docker = true,
             Api::Grpc => return Err(reason::MOUNTS_UNKNOWN),
             Api::Docker => {
-                check_docker(&s.path, dest, peer, deadline)?;
+                ask(&s.path, peer, deadline)?;
                 progress.asked.push((s.path.clone(), peer));
             }
         }
@@ -502,9 +507,9 @@ fn check_sockets(
         if exists(path) && seen.insert(path.as_path()) {
             check_found(
                 path,
-                dest,
+                ask,
                 peer,
-                group_install,
+                rootless,
                 deadline,
                 false,
                 via(path),
@@ -522,9 +527,9 @@ fn check_sockets(
         if seen.insert(d.path.as_path()) {
             check_found(
                 &d.path,
-                dest,
+                ask,
                 peer,
-                group_install,
+                rootless,
                 deadline,
                 true,
                 false,
@@ -598,20 +603,19 @@ pub(super) struct Places<'a> {
     pub via_docker: &'a [PathBuf],
 }
 
-/// [`check_sockets`] with the sockets found in `/proc/net/unix` (which must
-/// be read) and those the daemons name, and with the runtimes' state looked
-/// at. The deadline starts here, before any of that is looked for, and is
-/// checked again before the answer is given.
-pub(super) fn check(
+/// Asks every runtime socket of the host: [`check_sockets`] with the sockets
+/// found in `/proc/net/unix` (which must be read) and those the daemons name,
+/// and with the runtimes' state looked at. Everything must end by `deadline`,
+/// which is checked again before the answer is given.
+pub(super) fn ask_all(
     fs: &Fs,
     places: &Places<'_>,
     sockets: &[Socket],
-    dest: &str,
+    ask: &mut Ask<'_>,
     peer: u32,
-    group_install: bool,
-    limit: Duration,
+    rootless: bool,
+    deadline: Instant,
 ) -> Result<(), &'static str> {
-    let deadline = Instant::now() + limit;
     let table = read_table(fs, places.net_unix)?;
     let found = parse_net_unix(&table, NET_UNIX_MAX_LINES).map_err(|_| reason::MOUNTS_UNKNOWN)?;
     let declared = daemons::find(
@@ -640,9 +644,31 @@ pub(super) fn check(
         &found,
         &declared,
         places.via_docker,
-        dest,
+        ask,
+        peer,
+        rootless,
+    )
+}
+
+/// Whether a mount of any container covers `dest`: [`check_docker`] for every
+/// runtime of the host, all of it within `limit`.
+pub(super) fn check(
+    fs: &Fs,
+    places: &Places<'_>,
+    sockets: &[Socket],
+    dest: &str,
+    peer: u32,
+    group_install: bool,
+    limit: Duration,
+) -> Result<(), &'static str> {
+    ask_all(
+        fs,
+        places,
+        sockets,
+        &mut |socket, by, until| check_docker(socket, dest, by, until),
         peer,
         group_install,
+        Instant::now() + limit,
     )
 }
 

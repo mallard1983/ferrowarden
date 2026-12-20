@@ -25,7 +25,7 @@ pub const NOT_ADOPTED: &str = "list_not_adopted";
 /// Every reason the helper refuses with (`src/read/mod.rs`, the ticket's own
 /// in `read_ticket.rs`, and the installer's `lock_busy`). Another word is not
 /// passed on.
-pub const REASONS: [&str; 31] = [
+pub const REASONS: [&str; 32] = [
     "usage",
     "not_root",
     "not_run_user",
@@ -36,7 +36,8 @@ pub const REASONS: [&str; 31] = [
     "not_defined",
     "definition_invalid",
     "choice_not_offered",
-    "vault_on_host",
+    "containers_unknown",
+    "vault_not_named",
     "ticket_expired",
     "ticket_spent",
     "list_not_adopted",
