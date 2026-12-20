@@ -277,6 +277,22 @@ impl Mounts {
         Some(out)
     }
 
+    /// [`Self::aliases`], and every point at which a part of `path` is mounted:
+    /// where its files can be found by another name than its own.
+    // For `ferrowarden-read`, which shares this file.
+    #[allow(dead_code)]
+    pub(crate) fn elsewhere(&self, path: &str) -> Option<Vec<String>> {
+        let place = self.place(path)?;
+        let mut out = self.aliases(path)?;
+        out.extend(
+            self.0
+                .iter()
+                .filter(|m| m.dev == place.dev && at_or_under(&m.root, &place.path))
+                .map(|m| m.point.clone()),
+        );
+        Some(out)
+    }
+
     /// Every name on this host of what a bind of `dir` shows, or of a part of
     /// it: `dir` itself, and each place it shows under each mount that has
     /// that place or lies in it. A pattern is a statement about names, so it

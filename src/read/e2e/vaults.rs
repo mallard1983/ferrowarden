@@ -230,7 +230,16 @@ impl Runtime {
         );
         self.says(
             &format!("/containers/{id}/json"),
-            json!({ "Mounts": mounts }),
+            json!({ "Mounts": mounts, "State": { "Pid": 0 } }),
+        );
+    }
+
+    /// The same, of which `pid` is the first process.
+    fn runs(&self, id: &str, pid: u32, mounts: Value) {
+        self.has(id, "lab/own:1", json!({}), mounts.clone());
+        self.says(
+            &format!("/containers/{id}/json"),
+            json!({ "Mounts": mounts, "State": { "Pid": pid } }),
         );
     }
 }
@@ -343,16 +352,30 @@ fn e2e_what_a_users_own_runtime_says_takes_nothing_away() {
     assert_eq!(lab.without(&[]).refused(), Some(reason::VAULT_NOT_NAMED));
     // Root's runtime has that container, and says where its data is.
     let rt = Runtime::at(SOCKET);
-    rt.has(&c, "lab/own:1", json!({}), json!([]));
+    rt.runs(&c, pid, json!([]));
     assert!(lab.got(&lab.without(&[])), "the test is no good");
-    rt.has(&c, "lab/own:1", json!({}), bind_of("/srv/keeper"));
+    rt.runs(&c, pid, bind_of("/srv/keeper"));
     assert_eq!(lab.without(&[]).refused(), Some(reason::FILE_PROTECTED));
+    // It has one of that name, but the keeper is not in it: a user can give a
+    // control group of their own any name.
+    for first in [0, std::process::id()] {
+        rt.runs(&c, first, json!([]));
+        assert_eq!(lab.without(&[]).refused(), Some(reason::VAULT_NOT_NAMED));
+    }
     // Only a user's runtime claims it: it could have made that up.
     rt.has(&c, "lab/own:1", json!({}), json!([]));
     drop(rt);
     assert_eq!(lab.without(&[]).refused(), Some(reason::VAULT_NOT_NAMED));
     let mut users = Command::new("setpriv")
-        .args(["--reuid", "fwapp", "--clear-groups", ATTACK, "runtime", &c])
+        .args([
+            "--reuid",
+            "fwapp",
+            "--clear-groups",
+            ATTACK,
+            "runtime",
+            &c,
+            &pid.to_string(),
+        ])
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();

@@ -10,7 +10,8 @@
 # attacks must be able to work when the helper's protections are off. It has
 # no access to the Docker daemon of this machine, and starts one of its own for
 # the tests named `docker_`. Everything the test makes is in the container and
-# goes with it. The build needs the network. The kernel must
+# goes with it. /tmp is a file system of its own, or `dind` would mount one over
+# the build in it. The build needs the network. The kernel must
 # have Landlock (version 6, Linux 6.12).
 set -euo pipefail
 
@@ -23,6 +24,7 @@ if [ "${1:-}" != --inside ]; then
   exec docker run --rm --init --privileged --network bridge \
     -v "$root:/src:ro" \
     -v /var/lib/docker \
+    --tmpfs /tmp:exec,mode=1777 \
     -v "${FW_CARGO_REGISTRY:-fw-read-test-registry}:/usr/local/cargo/registry" \
     -v "${FW_READ_TEST_TARGET:-fw-read-test-target}:/tmp/t" \
     -e CARGO_TARGET_DIR=/tmp/t -e FW_READ_TEST_LAB=1 \

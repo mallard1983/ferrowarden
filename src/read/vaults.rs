@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Deserializer};
 
-use super::{reason, refuse, Refusal};
+use super::{reason, refuse, Layer, Layers, Refusal};
 use crate::install::fsx::{self, Fs};
 use crate::install::hostconf::related;
 use crate::mountinfo::{at_or_under, Mounts};
@@ -143,6 +143,19 @@ struct Container {
 struct Inspected {
     #[serde(rename = "Mounts", deserialize_with = "list")]
     mounts: Vec<Mount>,
+}
+
+/// The first process of a container, 0 when it does not run.
+#[derive(Deserialize)]
+struct First {
+    #[serde(rename = "State")]
+    state: State,
+}
+
+#[derive(Deserialize)]
+struct State {
+    #[serde(rename = "Pid")]
+    pid: u32,
 }
 
 #[derive(Deserialize)]
@@ -265,18 +278,48 @@ impl Runtime {
         })
     }
 
+    /// The control group of a container that runs, as the runtime's word for
+    /// its first process and the kernel's for that process have it.
+    fn group(&self, fs: &Fs, id: &str, until: Instant) -> Result<Option<String>, Refusal> {
+        let first: Option<First> = get(
+            &self.socket,
+            self.uid,
+            &format!("/containers/{id}/json"),
+            until,
+        )
+        .map_err(Refusal)?;
+        let Some(pid) = first.map(|f| f.state.pid).filter(|pid| *pid > 0) else {
+            return Ok(None);
+        };
+        let groups = proc_file(fs, &pid.to_string(), "cgroup")?;
+        Ok(groups.and_then(|g| group_of(&g, id)))
+    }
+
+    /// The container `r` runs in, if it is one of this runtime's. The name of
+    /// the control group alone does not say so: a user may have a part of the
+    /// control groups to name as they like.
+    fn container_of(&self, fs: &Fs, r: &Running, until: Instant) -> Result<Option<&str>, Refusal> {
+        for c in &self.containers {
+            let Some(group) = group_of(&r.cgroup, &c.id) else {
+                continue;
+            };
+            if self.group(fs, &c.id, until)? == Some(group) {
+                return Ok(Some(&c.id));
+            }
+        }
+        Ok(None)
+    }
+
     /// Adds where the data of the secrets stores' containers is to `places`.
-    /// `within` is the control groups of the programs that run.
+    /// `within` is the containers in which one of [`PROGRAMS`] runs.
     fn protect(
         &self,
-        within: &[String],
+        within: &HashSet<String>,
         mounts: &Mounts,
         until: Instant,
         places: &mut Vec<String>,
     ) -> Result<(), &'static str> {
-        let store = |c: &&Container| {
-            self.stores.contains(&c.id) || within.iter().any(|g| g.contains(&c.id))
-        };
+        let store = |c: &&Container| self.stores.contains(&c.id) || within.contains(&c.id);
         // A project is one deployment: its other containers may hold a copy.
         let projects: HashSet<&str> = self
             .containers
@@ -400,6 +443,16 @@ struct Running {
     cgroup: String,
 }
 
+/// The line of `/proc/<pid>/cgroup` whose group has the container's id in its
+/// name, up to that name: what is below it is the container's own.
+fn group_of(groups: &str, id: &str) -> Option<String> {
+    groups.lines().find_map(|line| {
+        let name = line.find(id)?;
+        let end = line[name..].find('/').map_or(line.len(), |n| name + n);
+        Some(line[..end].to_owned())
+    })
+}
+
 fn unreadable<E>(_: E) -> Refusal {
     Refusal(reason::HOST_UNREADABLE)
 }
@@ -509,6 +562,7 @@ pub(crate) fn places(
     conf: &HostReads,
     via_docker: &[String],
     mounts: &Mounts,
+    layers: &Layers,
 ) -> Result<Vec<String>, Refusal> {
     let until = Instant::now() + ASK_TIME;
     let mut places = Vec::new();
@@ -521,19 +575,21 @@ pub(crate) fn places(
     .map_err(|_| Refusal(UNKNOWN))?;
     // After the containers: a container that is started between the two is not
     // on the list, so what runs in it counts as outside one.
-    let (inside, outside): (Vec<_>, Vec<_>) = running(fs)?.into_iter().partition(|r| {
-        runtimes
-            .iter()
-            .filter(|rt| rt.uid == 0)
-            .flat_map(|rt| &rt.containers)
-            .any(|c| r.cgroup.contains(&c.id))
-    });
+    let mut within = HashSet::new();
+    let mut outside = Vec::new();
+    for r in running(fs)? {
+        let mut container = None;
+        for rt in runtimes.iter().filter(|rt| rt.uid == 0) {
+            container = container.or(rt.container_of(fs, &r, until)?);
+        }
+        match container {
+            Some(id) => {
+                within.insert(id.to_owned());
+            }
+            None => outside.push(r),
+        }
+    }
     all_named(&outside, conf, &|pid| parent(fs, pid))?;
-    let within: Vec<String> = inside
-        .into_iter()
-        .chain(outside)
-        .map(|r| r.cgroup)
-        .collect();
     for rt in &runtimes {
         rt.protect(&within, mounts, until, &mut places)
             .map_err(Refusal)?;
@@ -541,10 +597,13 @@ pub(crate) fn places(
     places.retain(|p| !is_time_zone(p));
     places.extend(conf.services.iter().map(|(_, dir)| dir.clone()));
     places.extend(conf.never.iter().cloned());
-    with_other_names(places, mounts)
+    if layers.on(Layer::Aliases) {
+        places = with_other_names(places, mounts)?;
+    }
+    Ok(places)
 }
 
-/// Adds the other names each place has now. A volume can be unmounted before
+/// Adds the other names each place, or a part of it, has now. A volume can be unmounted before
 /// the files are looked at, and then nothing tells any more that another
 /// mount shows the same files.
 fn with_other_names(mut places: Vec<String>, mounts: &Mounts) -> Result<Vec<String>, Refusal> {
@@ -552,7 +611,7 @@ fn with_other_names(mut places: Vec<String>, mounts: &Mounts) -> Result<Vec<Stri
     for place in &places {
         names.extend(
             mounts
-                .aliases(place)
+                .elsewhere(place)
                 .ok_or(Refusal(reason::HOST_UNREADABLE))?,
         );
     }

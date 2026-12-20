@@ -6,8 +6,8 @@
  *                            environment in memory, in System V shared
  *                            memory and in root's keyring, and gives it to
  *                            whoever connects
- *   attack runtime <id>      a user's own container runtime, which says it
- *                            has the container <id>
+ *   attack runtime <id> <pid> a user's own container runtime, which says it
+ *                            has the container <id> with the process <pid>
  *   attack <name> [args]     one attack. It prints what it got, or WORKED
  *                            when there is nothing to get
  *
@@ -183,7 +183,7 @@ static int keeper(void)
 
 /* ---- a user's own runtime ---- */
 
-static void answer(int c, const char *id)
+static void answer(int c, const char *id, const char *pid)
 {
 	char ask[1024] = "", body[512] = "{}";
 	size_t n = 0;
@@ -202,12 +202,13 @@ static void answer(int c, const char *id)
 		snprintf(body, sizeof body,
 			 "[{\"Id\":\"%s\",\"Image\":\"vault\"}]", id);
 	else if (strstr(ask, "GET /containers/"))
-		strcpy(body, "{\"Mounts\":[]}");
+		snprintf(body, sizeof body,
+			 "{\"Mounts\":[],\"State\":{\"Pid\":%s}}", pid);
 	dprintf(c, "HTTP/1.0 200 OK\r\nContent-Length: %zu\r\n\r\n%s",
 		strlen(body), body);
 }
 
-static int runtime(const char *id)
+static int runtime(const char *id, const char *pid)
 {
 	struct sockaddr_un u = { .sun_family = AF_UNIX,
 				 .sun_path = "/tmp/docker.sock" };
@@ -218,7 +219,7 @@ static int runtime(const char *id)
 	puts("ready");
 	fflush(stdout);
 	while ((c = accept(fd, NULL, NULL)) >= 0) {
-		answer(c, id);
+		answer(c, id, pid);
 		close(c);
 	}
 	return fail("accept");
@@ -612,7 +613,7 @@ int main(int argc, char **argv)
 	if (IS("keeper"))
 		return keeper();
 	if (IS("runtime"))
-		return runtime(a);
+		return runtime(a, b);
 	if (IS("cat"))
 		return cat(a);
 	if (IS("list"))

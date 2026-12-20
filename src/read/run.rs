@@ -208,7 +208,13 @@ pub(crate) fn run(cfg: &Config, caller: &Caller) -> Result<Ended, Refusal> {
     };
     // As late as can be, but before this process leaves the host's network:
     // the runtimes' sockets are looked for there.
-    let places = vaults::places(&fs, &host_reads, &served.via_docker, &mounts(&fs)?)?;
+    let places = vaults::places(
+        &fs,
+        &host_reads,
+        &served.via_docker,
+        &mounts(&fs)?,
+        &cfg.layers,
+    )?;
     let base = cfg.state.join("view");
     fs.open_private_dir(&base, true).map_err(not_prepared)?;
 

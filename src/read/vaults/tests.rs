@@ -154,13 +154,29 @@ fn where_a_volume_is() {
 fn a_place_keeps_the_names_it_had() {
     let mounts = Mounts::parse(
         b"1 0 8:1 / / rw - ext4 x rw\n2 1 0:50 / /d/nas rw - nfs4 x rw\n\
-          3 1 0:50 / /srv/mirror rw - nfs4 x rw\n",
+          3 1 0:50 / /srv/mirror rw - nfs4 x rw\n4 1 0:50 /sub /srv/part rw - nfs4 x rw\n",
     )
     .unwrap();
     assert_eq!(
         with_other_names(vec!["/d/nas".into(), "/srv/a".into()], &mounts).unwrap(),
-        ["/d/nas", "/srv/a", "/srv/mirror"]
+        ["/d/nas", "/srv/a", "/srv/mirror", "/srv/part"]
     );
+}
+
+#[test]
+fn the_group_of_a_container() {
+    let id = "0123456789abcdef".repeat(4);
+    let own = format!("0::/system.slice/docker-{id}.scope");
+    assert_eq!(group_of(&format!("{own}\n"), &id).as_ref(), Some(&own));
+    // Groups the container made itself.
+    let deep = format!("0::/system.slice/docker-{id}.scope/system.slice/vault.service\n");
+    assert_eq!(group_of(&deep, &id).as_ref(), Some(&own));
+    let old = format!("12:pids:/docker/{id}\n0::/\n");
+    assert_eq!(group_of(&old, &id), Some(format!("12:pids:/docker/{id}")));
+    // One a user made, of the same name.
+    let made = format!("0::/user.slice/docker-{id}.scope\n");
+    assert_ne!(group_of(&made, &id), Some(own));
+    assert_eq!(group_of("0::/system.slice/vault.service\n", &id), None);
 }
 
 #[test]
