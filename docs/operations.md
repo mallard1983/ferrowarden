@@ -871,7 +871,9 @@ fi
 
 # The restored journal would give numbers again that the archive already has: keep it
 # apart, with the keys' backup, and let the next start make a new one (audit-archive.md,
-# "After a restore"). Nothing is started here: see below first.
+# "After a restore"). This is the default place, `audit` beside keys_file: if you set
+# audit.journal_dir, move that directory instead, wherever it is. Nothing is started
+# here: see below first.
 docker run --rm -v ferrowarden_ferrowarden-keys:/data -v /backup-keys:/out alpine \
   sh -c 'if [ -d /data/audit ]; then mv /data/audit "/out/audit-restored-$(date +%Y%m%d%H%M%S)"; fi'
 )
@@ -890,7 +892,7 @@ Start the stack under the same Compose project name as the backup. A different n
 - **Agent keys revoked since the backup work again**, and policies narrowed since then are wide again. Compare the keys with the `key_revoke` and `key_policy_change` records since the backup (the audit archive has them, or your event log), and revoke and narrow them again. If you can't tell, revoke every key and issue new ones.
 - **Approvers and local accounts removed since the backup are back**, with the authenticator secrets they had. Remove them again. An approver enrolled since then is gone.
 - **SSH targets** deleted or narrowed since then are back as they were, and the paths `write-file` has written since then are forgotten, so a command that reads one is no longer refused. Add them to the targets' `protected_paths`.
-- **`install_key.pk8`** replaced since the backup is the old one again: hosts that trust only the new key refuse its tickets. If you replaced it because somebody had a copy, don't use it again: delete it, let the next start make another, and put the new public key on the hosts.
+- **`install_key.pk8`** replaced since the backup is the old one again: hosts that trust only the new key refuse its tickets. If you replaced it because somebody had a copy, don't use it again: delete it and let the next start make another (if you set `ssh.install_key_file`, Ferrowarden makes none: put a new key there yourself before you start), and put the new public key on the hosts.
 - **The audit journal** was moved to `/backup-keys` by the commands above, so the start made a new one ([why](audit-archive.md#after-a-restore)). Keep the moved directory: segments that weren't archived yet at the time of the backup are only there.
 
 If the backup itself may have been read by somebody else, treat everything in it as leaked: new agent keys, approvers enrolled again, local accounts made again, a new install key, and a new [internal CA](#internal-ca-renewal).

@@ -221,7 +221,9 @@ The tool cannot prove that the newest records have not been held back: a host th
 Download the object with your S3 tool, then decrypt it with the identity:
 
 ```sh
-age -d -i key.txt segment-00000000000000000001-<sha384>.jsonl.age > segment-00000000000000000001.jsonl
+# The object's file name, as you downloaded it:
+obj='segment-00000000000000000001-....jsonl.age'
+age -d -i key.txt "$obj" > segment-00000000000000000001.jsonl
 sha384sum segment-00000000000000000001.jsonl   # the hash in the object's name
 ```
 

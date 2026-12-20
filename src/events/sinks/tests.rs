@@ -495,7 +495,9 @@ async fn syslog_tls_leaves_a_connection_the_collector_closed() {
         host: "localhost".into(),
         port: listener.local_addr().unwrap().port(),
     };
-    // Two events on each connection, and then its end.
+    // Two events on each connection, and then its end, which the collector
+    // says it has sent before the next two go.
+    let (ended, mut closed) = tokio::sync::mpsc::unbounded_channel();
     let collector = tokio::spawn(async move {
         let mut got = 0;
         for _ in 0..3 {
@@ -510,6 +512,7 @@ async fn syslog_tls_leaves_a_connection_the_collector_closed() {
             }
             got += 2;
             tls.shutdown().await.unwrap();
+            ended.send(()).unwrap();
         }
         got
     });
@@ -519,7 +522,12 @@ async fn syslog_tls_leaves_a_connection_the_collector_closed() {
         for _ in 0..2 {
             sink.send_event(&e, &line(&e)).await.unwrap();
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        timeout(Duration::from_secs(10), closed.recv())
+            .await
+            .expect("the collector did not end the connection")
+            .unwrap();
+        // The end was written before it said so; this is for it to arrive.
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let got = timeout(Duration::from_secs(10), collector).await;
     assert_eq!(got.expect("an event was lost").unwrap(), 6);
