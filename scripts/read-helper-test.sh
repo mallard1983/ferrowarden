@@ -54,5 +54,7 @@ ldconfig
 echo 'ALL ALL=(root) NOPASSWD: /usr/local/sbin/ferrowarden-read' >/etc/sudoers.d/read
 chmod 0440 /etc/sudoers.d/read
 
-# Not in parallel: every test uses the one host.
-cargo test --locked --bin ferrowarden-read -- --ignored --test-threads=1 "${@:-e2e}"
+# Not in parallel: every test uses the one host. The output says what this
+# kernel does not have, and so was not tested ("NOT TESTED").
+cargo test --locked --bin ferrowarden-read -- --ignored --test-threads=1 --show-output \
+  "${@:-e2e}"

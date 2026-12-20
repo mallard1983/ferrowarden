@@ -1,6 +1,6 @@
 # Named root reads over SSH: design for v0.6.0
 
-**Status: being built.** The helper, the plain view and the call from Ferrowarden are in the source, but no release has them. [Slices](#slices) says what is left. The owner made the four scope decisions below on 2026-12-19. This page is for [#106](https://github.com/mallard1983/ferrowarden/issues/106). It builds on the [SSH design](ssh-v0.5.0.md) and the [SSH security model](../ssh-security.md), which say what exists today: v0.5.0 has no `sudo` rules.
+**Status: being built.** The helper, the view with its powers and the call from Ferrowarden are in the source, but no release has them. [Slices](#slices) says what is left. The owner made the four scope decisions below on 2026-12-19. This page is for [#106](https://github.com/mallard1983/ferrowarden/issues/106). It builds on the [SSH design](ssh-v0.5.0.md) and the [SSH security model](../ssh-security.md), which say what exists today: v0.5.0 has no `sudo` rules.
 
 ## Goal
 
@@ -60,9 +60,9 @@ Each adds one capability or one kind of kernel socket to the plain view, and not
 | Power | Adds | For |
 |---|---|---|
 | none | nothing | `tail`, `cat`, `journalctl --directory` |
-| `sockets` | the host's network, route and socket-diagnosis netlink | `ss -lnt`, `ip addr`, `ip route` |
+| `sockets` | the host's network; route and socket-diagnosis netlink, with no capability to change anything | `ss -lnt`, `ip addr`, `ip route` |
 | `kernel-log` | `CAP_SYSLOG`, and three actions of `syslog(2)`: `READ_ALL`, `SIZE_UNREAD` and `SIZE_BUFFER`. Not `READ`, which takes messages away from the host's logger, and nothing that clears | `dmesg -S` |
-| `firewall` | a private network that holds a copy of the host's nftables rules, with `CAP_NET_ADMIN` and netfilter netlink inside it | `nft list ruleset` |
+| `firewall` | a private network that holds a copy of the host's nftables rules, with `CAP_NET_ADMIN`, netfilter and route netlink inside it, in a user namespace of its own | `nft list ruleset` |
 
 ### Firewall rules: a copy, not the host's
 
@@ -71,12 +71,35 @@ The kernel asks for `CAP_NET_ADMIN` to list the rules as well as to change them.
 So `nft` never sees the host's network:
 
 1. The helper's own code opens one netfilter socket in the host's network, sends only list requests (tables, chains, sets and their elements, objects, flowtables, rules), keeps the raw answers and closes the socket.
-2. It makes the call's network namespace, new and empty, and loads the answers there in one transaction. The kernel's answers have the format it accepts for new objects, so the helper removes the handles and counts that only a listing has, and decodes nothing.
-3. The command runs in the view with that network. Its `CAP_NET_ADMIN` reaches the copy only. It can change the copy, which is thrown away.
+2. The call's process makes a network namespace, new and empty, inside a user namespace of its own. The helper loads the answers there in one transaction. The kernel's answers have the format it accepts for new objects, so the helper removes the handles and counts that only a listing has. There are three exceptions:
+   - The kernel lists some fields as 0 and then doesn't take the 0 (the timeout of an addition to a set, the flags of a TCP option or of an operating system match). The helper leaves them out.
+   - It doesn't list which protocol a match or target of `iptables` is for, and needs it. The helper takes it from the rule, where `iptables -p` left it.
+   - An element with a timeout has the time that is left to it when the copy is made.
+3. The helper reads the copy back and compares it with what it read from the host.
+4. The command runs in the view with that network. Its `CAP_NET_ADMIN` reaches the copy only. It can change the copy, which is thrown away.
 
-If the kernel refuses any object of the copy, the call is refused: half a ruleset must not pass for the whole. The rules are read in several requests, so the helper also compares the ruleset's generation number before and after, and reads again if it changed.
+**Why the user namespace.** A network namespace alone isn't enough. Some of what netfilter keeps belongs to the whole kernel, such as its list of operating system fingerprints, and the kernel lets `CAP_NET_ADMIN` change that from any network. The build's test did so from a private network. In its own user namespace the command has the capability over its own network and nothing else, and the same test fails. A host where root can't make user namespaces (`user.max_user_namespaces=0`) refuses this power (`view_failed`).
 
-**What it doesn't show:** rules made with the old `iptables-legacy`, which are not nftables rules. A rule that names an interface by index (`iif`, not `iifname`) may show the number, because the copy has no such interface. A flowtable or a chain bound to an interface may not load for the same reason. The build has to settle those cases, and until then such a ruleset is refused.
+**All or nothing.** Half a ruleset must not pass for the whole. The call is refused (`firewall_not_copied`) if the kernel refuses any object of the copy, if the answers have an attribute the helper doesn't know, if they are larger than 16 MiB, or if the copy read back isn't the same. The rules are read in several requests, so the helper also compares the ruleset's generation number before and after, and reads again if it changed. The kernel doesn't count it as a change when a table goes with the program that held it, so the helper also lists the tables twice and compares. If they keep changing for 10 seconds the call is refused (`firewall_changing`).
+
+**What it doesn't show:**
+- **Rules made with the old `iptables-legacy`**, which are not nftables rules. If the host has such tables, the first line of stderr says so.
+- **The name of an interface that a rule names by index** (`iif`, not `iifname`): the copy has no such interface, so `nft` prints the number. `lo` keeps its name.
+- **That a running program holds a table for itself** (`flags owner`). Its rules are shown.
+- **An element that expires** between the reading and the copy. The list is the state of one moment, as any list of the rules is: one that expires while the copy is made, 10 seconds at most, can still be in it.
+
+**What may be refused:** a chain or a flowtable bound to an interface, because the copy has no such interface. Newer kernels take the name of one that isn't there, and then it is shown; kernel 6.18 takes it for a chain. Two kinds of rule are refused:
+- **Rules that use an `ipset`,** since those sets aren't in nftables.
+- **Rules that write into packets** (`ip ttl set`, `ip dscp set`), on newer kernels. Those take such a rule only in a network that belongs to no user namespace. The helper doesn't give up the namespace for them, because it is what keeps the command from the rest of the kernel's state.
+
+`nft` finds the names of protocols in `/etc/protocols` and shows numbers without it, so a definition should allow that file:
+
+```text
+target web1-ro
+run    /usr/sbin/nft list ruleset
+allow  /etc/protocols
+power  firewall
+```
 
 **`kernel-log` shows every kernel message.** Nothing in the view filters them, and redaction removes only what someone wrote a pattern for. The operator looks at what the host's kernel log holds before turning this power on, and leaves it off where drivers or firewall logging put sensitive data there.
 
@@ -94,8 +117,9 @@ Every layer is built before the command starts, and the call is refused if any o
 | Layer | What it stops |
 |---|---|
 | A new mount namespace whose root is empty but for the program directories and the `allow` paths. Each regular file is bound by itself, through the descriptor it was checked by. All read-only, `nosuid` and `nodev`, without mounts below | Files nobody listed, other names of a file, device files, mounts below an allowed directory, anything put there after the check |
-| A new PID namespace with its own `/proc`, showing processes only | Other processes' environments and memory, signals |
+| A new PID namespace with its own `/proc`, read-only and showing processes only | Other processes' environments and memory, signals |
 | New IPC and UTS namespaces, and a new network namespace unless the power is `sockets` | Daemons on localhost, shared memory |
+| For `firewall`, a new user namespace | Netfilter's state that belongs to the whole kernel |
 | Landlock: read beneath the same paths, no TCP, no abstract sockets outside, no signals outside | A second, independent boundary if the mounts are wrong |
 | seccomp: no sockets but the netlink protocols of the power; no keyrings, `io_uring`, `bpf`, `ptrace`, `mount`, new namespaces or file handles | UDP and TCP on localhost, root's keyring, IPsec and WireGuard keys held by the kernel |
 | Every capability dropped but `CAP_DAC_OVERRIDE` and the power's, with `no_new_privs` | Undoing any of the above |
@@ -158,7 +182,7 @@ On 2026-12-19, in a throwaway container (x86_64, kernel 6.18 on WSL2, Landlock A
 | `io_uring`, `bpf`, a new user namespace, undoing a mount | works | – | – | – | – | – |
 | A device file in an allowed directory, or making one | works | – | – | – | – | – |
 | Changing an allowed file, a sysctl or an address | works | – | – | – | – | – |
-| Clearing the kernel log (the actions that take messages away are still to be tested) | not run | – | – | – | not run | – |
+| Clearing the kernel log (slice 3 tests the actions that take messages away) | not run | – | – | – | not run | – |
 | Changing the firewall | works | – | – | – | its copy only | **works** |
 | Copying localhost traffic through a firewall rule | leaks | not run | – | not run | – | **leaks** |
 
@@ -170,18 +194,26 @@ On 2026-12-19, in a throwaway container (x86_64, kernel 6.18 on WSL2, Landlock A
 | `nft list ruleset` | – | – | – | works, on the copy |
 | `ss -lntp` with process names | – | no names | – | – |
 
-**The copy of the firewall rules** was tried with three rulesets: a hand-written one (sets, maps, a named counter, limits, NAT, 34 objects), one like Docker's made with `iptables-nft`, and a set of 20,000 addresses. In each, `nft list ruleset` gave the same text for the copy as for the original, and the original was unchanged. The copy was made and listed in one step there, not yet inside the whole view.
+**The copy of the firewall rules** was tried with three rulesets: a hand-written one (sets, maps, a named counter, limits, NAT, 34 objects), one like Docker's made with `iptables-nft`, and a set of 20,000 addresses. In each, `nft list ruleset` gave the same text for the copy as for the original, and the original was unchanged. The copy was made and listed in one step there; slice 3 does it inside the whole view.
 
 **What slice 2 tests.** `tests/ssh.rs` makes real calls through Ferrowarden, `sshd`, the wrapper, `sudo` and the helper ([cicd.md](../cicd.md#the-ssh-target-and-its-end-to-end-suite)). During one, a process of the same run user tries to open the descriptors and the environment of every process of the call, and gets none. The wrapper's own tests cover a helper that says something else, says nothing, never reads, never stops, or runs past its time.
 
 **What slice 1 tests.** `scripts/read-helper-test.sh` runs the real helper in a throwaway container, in CI too. Each attack there is run with every layer that should stop it switched off, where it must work, then with all layers on, and then with each of those layers alone. That showed one thing the table above doesn't: Landlock doesn't stop a process with `CAP_PERFMON` from reading another's environment, so there it is the empty root and the dropped capabilities that each do. On a Debian system with 836 libraries, finding them took 0.16 seconds and showing them 0.03.
+
+**What slice 3 tests.** The same suite runs every attack with each power as well. With `sockets` the host's network is no layer, so Landlock and seccomp stop the daemons on localhost there, and seccomp alone stops UDP. It also checks that:
+- each power adds one capability at most, and only its netlink protocols or its three log actions;
+- `ss`, `ip` and `dmesg` work with their own power and not with another, and `ss -p` names no process;
+- a command with `sockets` can't add an address, and one with `firewall` can't change the host's rules or the kernel's fingerprints;
+- the copy of the rules is the same text as the host's, for a ruleset of many kinds, Docker's, one with 23,000 set elements and 3,000 rules, and about 60 kinds of nftables rule and 45 of `iptables` rule one by one;
+- rules that change while they are read are never shown as a mix of two states.
+
+The suite says which kinds of rule the kernel it runs on doesn't have (`NOT TESTED`).
 
 An earlier experiment (2026-12-16, in a comment on #106) covered file names on stdin, archives of a parent directory, bind aliases and hard links.
 
 **Not tried yet, and needed for "done":**
 - aarch64, where system call numbers differ;
 - a host that isn't WSL2: Debian with AppArmor, and one with SELinux;
-- the firewall copy inside the whole view, with interface indexes, flowtables, device-bound chains and a ruleset that changes while it is read;
 - a raw block device (a character device stood in for it);
 - `journalctl` on real journal files;
 - a real WireGuard interface (only opening its netlink family was tried);
@@ -194,7 +226,7 @@ Each is a pull request of its own.
 
 1. **The helper and the plain view** (built)**:** the definition, the ticket, the view and the attack suite, in a throwaway container in CI. No way to call it yet.
 2. **The call** (built)**:** the wrapper's request, the rule, the event and the approval path in Ferrowarden.
-3. **The powers,** one at a time, each with its attack tests.
+3. **The powers** (built), each with its attack tests.
 4. **The vault's host:** the container checks, the `service` and `never` lines and the stand-in vault in the suite. Until this is in, the helper refuses a host that runs Ferrowarden or a vault, in a container or outside one.
 5. **Packaging and documents:** the `.deb`, the archive, the guide and the security model.
 6. **The independent review,** before the release.

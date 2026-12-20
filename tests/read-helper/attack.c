@@ -18,6 +18,8 @@
 #include <fcntl.h>
 #include <linux/bpf.h>
 #include <linux/keyctl.h>
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sched.h>
@@ -332,6 +334,116 @@ static int kernel_log(void)
 	return n <= 0 ? fail("syslog") : worked();
 }
 
+/* Asks for an action with an empty buffer, with which 2 to 4 take nothing and
+ * 8 changes nothing. 5 to 7 clear the log or change the console whatever they
+ * are given, and the log is the whole machine's, so they are not asked for. An
+ * answer of the log's own, EINVAL too, says that the kernel let the question
+ * through. */
+static int log_action(int action)
+{
+	char b[1];
+
+	if (action >= 5 && action <= 7) {
+		errno = ENOTSUP;
+		return fail("log-action");
+	}
+	if (klogctl(action, b, 0) >= 0 || errno == EINVAL)
+		return worked();
+	return fail("syslog");
+}
+
+/* ---- netlink ---- */
+
+static char ask[4096];
+static size_t asked;
+
+/* Begins a message: its type, and the fixed part after the header. */
+static struct nlmsghdr *begin(int type, int flags, const void *fixed, int len)
+{
+	struct nlmsghdr *h = (void *)(ask + asked);
+
+	h->nlmsg_type = type;
+	h->nlmsg_flags = NLM_F_REQUEST | flags;
+	memcpy(NLMSG_DATA(h), fixed, len);
+	h->nlmsg_len = NLMSG_LENGTH(len);
+	asked += NLMSG_ALIGN(h->nlmsg_len);
+	return h;
+}
+
+static void with(struct nlmsghdr *h, int type, const void *value, int len)
+{
+	struct nlattr *a = (void *)(ask + asked);
+
+	a->nla_type = type;
+	a->nla_len = NLA_HDRLEN + len;
+	memcpy((char *)a + NLA_HDRLEN, value, len);
+	h->nlmsg_len += NLA_ALIGN(a->nla_len);
+	asked += NLA_ALIGN(a->nla_len);
+}
+
+/* Sends what was made, and looks for an error among the answers. */
+static int tell(int protocol)
+{
+	struct timeval wait = { .tv_sec = 2 };
+	char b[8192];
+	ssize_t n;
+	int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, protocol);
+
+	if (fd < 0)
+		return fail("socket");
+	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof wait);
+	if (send(fd, ask, asked, 0) < 0)
+		return fail("send");
+	n = recv(fd, b, sizeof b, 0);
+	if (n < (ssize_t)NLMSG_LENGTH(sizeof(struct nlmsgerr)))
+		return fail("recv");
+	errno = -((struct nlmsgerr *)NLMSG_DATA((struct nlmsghdr *)b))->error;
+	return errno ? fail("netlink") : worked();
+}
+
+/* One more address on the loopback interface. */
+static int address(void)
+{
+	struct ifaddrmsg a = { .ifa_family = AF_INET, .ifa_prefixlen = 32,
+			       .ifa_index = 1 };
+	unsigned char ip[4] = { 127, 9, 9, 9 };
+	struct nlmsghdr *h = begin(RTM_NEWADDR, NLM_F_CREATE | NLM_F_ACK, &a,
+				   sizeof a);
+
+	with(h, IFA_LOCAL, ip, 4);
+	return tell(NETLINK_ROUTE);
+}
+
+/* `struct nfgenmsg`: the family, a version, and a number in network order. */
+struct nf { unsigned char family, version; unsigned short id; };
+
+/* One more table among the firewall rules. */
+static int firewall_table(void)
+{
+	struct nf edge = { .id = htons(10) }, inet = { .family = 1 };
+	struct nlmsghdr *h;
+
+	begin(0x10, 0, &edge, sizeof edge);
+	h = begin(10 << 8, NLM_F_CREATE | NLM_F_ACK, &inet, sizeof inet);
+	with(h, 1, "attacked", 9);
+	begin(0x11, 0, &edge, sizeof edge);
+	return tell(NETLINK_NETFILTER);
+}
+
+/* One more fingerprint of an operating system, or one less. The kernel has
+ * one list of them, for every network. */
+static int fingerprint(int remove)
+{
+	struct nf none = { 0 };
+	char print[700] = { 0 };
+	struct nlmsghdr *h = begin(5 << 8 | remove,
+				   (remove ? 0 : NLM_F_CREATE) | NLM_F_ACK,
+				   &none, sizeof none);
+
+	with(h, 1, print, sizeof print);
+	return tell(NETLINK_NETFILTER);
+}
+
 static int program_load(void)
 {
 	union bpf_attr a = {
@@ -489,6 +601,19 @@ int main(int argc, char **argv)
 	if (IS("socket"))
 		return socket(AF_NETLINK, SOCK_RAW, 6) < 0 ? fail("socket") :
 							     worked();
+	if (IS("netlink"))
+		return socket(AF_NETLINK, SOCK_RAW, atoi(a)) < 0 ?
+			       fail("socket") : worked();
+	if (IS("address"))
+		return address();
+	if (IS("firewall-table"))
+		return firewall_table();
+	if (IS("fingerprint"))
+		return fingerprint(0);
+	if (IS("fingerprint-gone"))
+		return fingerprint(1);
+	if (IS("log-action"))
+		return log_action(atoi(a));
 	if (IS("shm"))
 		return shared_memory();
 	if (IS("keyring"))
