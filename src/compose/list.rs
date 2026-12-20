@@ -132,8 +132,6 @@ impl ProtectedList {
     }
 
     /// The patterns that name one path, without a wildcard, as that path.
-    // For `ferrowarden-read`, which shares this file.
-    #[allow(dead_code)]
     pub(crate) fn literal_paths(&self) -> impl Iterator<Item = String> + '_ {
         self.patterns.iter().filter_map(|p| {
             p.comps().iter().try_fold(String::new(), |path, c| match c {

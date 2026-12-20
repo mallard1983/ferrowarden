@@ -157,7 +157,11 @@ fn networks(value: &Value, ctx: &Ctx, declared: &mut Declared) -> Result<(), Ref
                 // namespace, and `container:<id>` as another container's, for
                 // any container that is attached to it: the same sharing the
                 // service keys are refused for.
-                if name.is_empty() || name == "host" || name.contains(':') {
+                // It finds a network by its id, or the start of one, as well as
+                // by its name, and which network an id is cannot be seen here:
+                // it can be the host's.
+                let id = name.len() >= 12 && name.bytes().all(|b| b.is_ascii_hexdigit());
+                if name.is_empty() || name == "host" || name.contains(':') || id {
                     return Err(refuse(reason::NETWORK_NAME));
                 }
                 name_clean(ctx, name)?;

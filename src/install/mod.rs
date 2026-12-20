@@ -61,6 +61,9 @@ mod daemons;
 pub(crate) mod fsx;
 pub(crate) mod hostconf;
 pub(crate) mod lock;
+// The other helpers ask it more than the installer does.
+#[allow(dead_code)]
+pub(crate) mod mountinfo;
 mod mounts;
 pub(crate) mod spent;
 mod stores;
@@ -187,6 +190,9 @@ pub struct Config {
     /// The table of listening unix sockets (`/proc/net/unix`, under
     /// `fs_root`): the runtime sockets outside the fixed list are found in it.
     pub net_unix: PathBuf,
+    /// The mounts of this process (under `fs_root`): what a container has
+    /// mounted may be the file's directory under another name.
+    pub mountinfo: PathBuf,
     /// The default `daemon.json` of Docker (under `fs_root`): its `hosts` are
     /// runtime sockets too.
     pub daemon_json: PathBuf,
@@ -239,6 +245,7 @@ impl Config {
             subuid: "/etc/subuid".into(),
             proc_root: "/proc".into(),
             net_unix: "/proc/net/unix".into(),
+            mountinfo: "/proc/self/mountinfo".into(),
             daemon_json: "/etc/docker/daemon.json".into(),
             docker_root: "/var/lib/docker".into(),
             storage_confs: vec![
@@ -266,6 +273,7 @@ impl Config {
     fn places<'a>(&'a self, via_docker: &'a [PathBuf]) -> mounts::Places<'a> {
         mounts::Places {
             net_unix: &self.net_unix,
+            mountinfo: &self.mountinfo,
             proc_root: &self.proc_root,
             daemon_json: &self.daemon_json,
             docker_root: &self.docker_root,

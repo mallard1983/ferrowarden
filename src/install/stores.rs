@@ -92,7 +92,7 @@ pub(super) fn find(fs: &Fs, places: &Places<'_>) -> Result<Stores, &'static str>
 }
 
 fn docker_store(fs: &Fs, places: &Places<'_>) -> Result<Option<Store>, &'static str> {
-    let root = match fs.read_plain(places.daemon_json, CONF_MAX) {
+    let root = match fs.read_config(places.daemon_json, CONF_MAX) {
         Ok(None) => places.docker_root.to_path_buf(),
         Ok(Some(data)) => match data_root(&data)? {
             Some(root) => root,
@@ -142,7 +142,7 @@ fn podman_roots(fs: &Fs, places: &Places<'_>) -> Result<Vec<PathBuf>, &'static s
     }
     let mut roots = vec![places.podman_root.to_path_buf()];
     for file in files {
-        match fs.read_plain(&file, CONF_MAX) {
+        match fs.read_config(&file, CONF_MAX) {
             Ok(None) => {}
             Ok(Some(data)) => {
                 if let Some(root) = graphroot(&data)? {
@@ -183,7 +183,7 @@ fn podman_store_has_containers(
             continue;
         }
         let file = root.join(text).join("containers.json");
-        match fs.read_plain(&file, LIST_MAX) {
+        match fs.read_config(&file, LIST_MAX) {
             Ok(None) => {}
             Ok(Some(data)) => {
                 let list: Vec<IgnoredAny> = match serde_json::from_slice(&data) {

@@ -202,9 +202,14 @@ fn the_detail_names_the_rule_and_shows_the_argv_of_a_one_shot_only() {
     assert_eq!(one.profile.as_deref(), Some("free"));
     assert_eq!((one.arg_count, one.stdin_bytes), (2, 3));
     assert_eq!(one.argv.as_ref().unwrap().args, sent);
-    let grant = detail(&t, &rule(2, Kind::Read, None), &sent, None, false, None);
-    assert!(grant.argv.is_none() && !grant.write_rule);
-    assert_eq!(grant.stdin_bytes, 0);
+    assert_eq!(one.stdin.as_ref().unwrap().text, "abc");
+    let stdin = Some("abc");
+    let grant = detail(&t, &rule(2, Kind::Read, None), &sent, stdin, false, None);
+    assert!(grant.argv.is_none() && grant.stdin.is_none() && !grant.write_rule);
+    assert_eq!(grant.stdin_bytes, 3);
+    // What a grant keeps of a one-shot's detail has neither.
+    let kept = one.without_argv();
+    assert!(kept.argv.is_none() && kept.stdin.is_none());
     assert_eq!(
         grant.scope(),
         crate::approvals::Scope::Ssh {

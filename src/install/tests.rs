@@ -40,6 +40,9 @@ fn svc_gid() -> u32 {
 /// may be the runner's own egid). The fixture checks that.
 const RUN_GID: u32 = 2_000_002;
 
+/// A host with one file system.
+const PLAIN_MOUNTS: &str = "1 0 8:1 / / rw - ext4 x rw\n";
+
 /// A clock that always says `t`.
 fn clock_at(t: u64) -> Clock {
     Arc::new(move || t)
@@ -78,6 +81,7 @@ fn host() -> Host {
         ("srv/fw-write", 0o755),
         ("srv/fw-write-group", 0o755),
         ("proc/net", 0o755),
+        ("proc/self", 0o755),
         ("etc/docker", 0o755),
     ] {
         mkdir(&root.join(d), mode);
@@ -88,6 +92,7 @@ fn host() -> Host {
         "Num       RefCount Protocol Flags    Type St Inode Path\n",
     )
     .unwrap();
+    std::fs::write(root.join("proc/self/mountinfo"), PLAIN_MOUNTS).unwrap();
     // The parents the tree made on the way are the tree's owner's, too.
     for d in ["etc", "var", "var/lib", "run", "srv"] {
         set_mode(&root.join(d), 0o755);
@@ -710,6 +715,43 @@ fn a_container_mount_of_the_path_or_above_refuses_after_spending() {
     );
     assert!(!h.root.join("srv/fw-write/a").exists());
     assert_eq!(h.spent_entries(), 1);
+}
+
+#[test]
+fn a_container_mount_of_the_directory_under_another_name_refuses() {
+    let h = host();
+    let mountinfo = h.root.join("proc/self/mountinfo");
+    for (text, source, why) in [
+        // Bound to another place, which the container has, or a directory
+        // above that place.
+        (
+            "2 1 8:1 /srv/fw-write /mnt/w rw - ext4 x rw\n",
+            "/mnt/w",
+            reason::PATH_IN_CONTAINER_MOUNT,
+        ),
+        (
+            "2 1 8:1 /srv /mnt/w rw - ext4 x rw\n",
+            "/mnt",
+            reason::PATH_IN_CONTAINER_MOUNT,
+        ),
+        // A table that is not understood could hold such a line.
+        ("what\n", "/srv/other", reason::MOUNTS_UNKNOWN),
+    ] {
+        std::fs::write(&mountinfo, format!("{PLAIN_MOUNTS}{text}")).unwrap();
+        let mut cfg = h.cfg.clone();
+        cfg.sockets = vec![fake_docker(&h, docker_reply(&[source]))];
+        let t = h.ticket("/srv/fw-write/a", b"x");
+        assert_eq!(
+            refused(h.call_with(&cfg, &h.signed(&t), b"x")),
+            why,
+            "{text}"
+        );
+        assert!(!h.root.join("srv/fw-write/a").exists());
+        let _ = std::fs::remove_file(h.root.join("docker.sock"));
+    }
+    std::fs::remove_file(&mountinfo).unwrap();
+    let t = h.ticket("/srv/fw-write/a", b"x");
+    assert_eq!(refused(h.call(&h.signed(&t), b"x")), reason::MOUNTS_UNKNOWN);
 }
 
 #[test]

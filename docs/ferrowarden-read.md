@@ -80,6 +80,7 @@ The caller gives one value for each `choice`, in the order of the `choice` lines
 - **A directory** stands for every plain file in it, and below it. Links, devices, sockets and whatever is mounted below it are left out.
 - **A name may not go through a link.** `allow_unusable` says that a part of the path is one, or that nothing is there.
 - **One protected file in a directory refuses the whole read** (`file_protected`), and so does one file with a second name, a hard link (`file_linked`). Name the files you need instead.
+- **A protected path that goes through a link counts where it leads too**, with everything below it. So do the directories below that can't be allowed: with `/var/lib/docker` a link to `/data/docker`, nothing in `/data/docker` is shown. A pattern with a wildcard (`*` or `**`) is only matched against names, so write it for the real path.
 - At most 20,000 files in all, looked at within 30 seconds (`tree_too_big`).
 
 These can't be allowed (`allow_forbidden`):
@@ -205,7 +206,7 @@ A refusal is `409` `ssh_read_refused`, and its message has the reason.
 | `file_protected` | A file or directory the read would show is protected: by a target's `protected_paths`, by `write-file`, by `reads.conf`, or as the data of a vault's container. Name only the files you need. A path you no longer protect in Ferrowarden counts until each target that made root reads here makes one again. For a target you deleted, remove its file in `/var/lib/ferrowarden-read/lists/` |
 | `file_linked` | A file the read would show has a second name (a hard link), which could be a secret's. Name only the files you need |
 | `tree_too_big` | Over 20,000 files, 2,000,000 directory entries, directories over 64 deep, or over 30 seconds to look at them. Allow less |
-| `containers_unknown` | A container runtime can't be asked, or its answer isn't understood ([container runtimes](#container-runtimes)). Or a vault's volume is somewhere the helper can't find, such as on a file system that isn't mounted |
+| `containers_unknown` | A container runtime can't be asked, or its answer isn't understood ([container runtimes](#container-runtimes)). Or a vault's volume is somewhere the helper can't find, such as on a file system that isn't mounted. Or a `dockerd` that isn't the host's own, such as a rootless one, was started with `--config-file`: the helper doesn't open a file that such a process names |
 | `vault_not_named` | Ferrowarden or a vault runs outside a container and `reads.conf` has too few `service` lines, or one whose directory isn't there or goes through a link |
 | `firewall_not_copied`, `firewall_changing` | A rule can't be copied, so none is shown; the rules kept changing for 10 seconds |
 | `view_failed` | A protection could not be set up, so nothing ran. For `firewall`: `user.max_user_namespaces` may be 0 |

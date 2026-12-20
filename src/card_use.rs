@@ -15,8 +15,8 @@
 //! item id behind every name the request uses (an item replaced under the
 //! same name is not the one the human approved). It is computed
 //! from the request as sent, so it holds placeholders, never a card value, and
-//! it is itself never shown: the human sees the key, the card, the method, the
-//! host and the path.
+//! it is itself never shown: the human sees the key, the card and the whole
+//! request it was made from (`approvals::RequestShown`).
 
 use serde::Serialize;
 use serde_json::Value;

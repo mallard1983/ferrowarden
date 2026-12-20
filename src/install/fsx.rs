@@ -113,6 +113,117 @@ fn walk_errno(e: i32) -> WalkError {
     }
 }
 
+/// The `f_type` of the file systems whose files the kernel makes up. Opening
+/// or reading such a file can do something (`/proc/kmsg` and `trace_pipe` hand
+/// each line out once), and none is a place anybody keeps a file.
+const KERNEL_FILES: &[u32] = &[
+    0x0000_9fa0, // proc
+    0x6265_6572, // sysfs
+    0x6462_6720, // debugfs
+    0x7472_6163, // tracefs
+    0x7363_6673, // securityfs
+    0x6265_6570, // configfs
+    0x0027_e0eb, // cgroup
+    0x6367_7270, // cgroup2
+    0xcafe_4a11, // bpf
+    0x4249_4e4d, // binfmt_misc
+    0x6165_676c, // pstore
+    0xde5e_81e4, // efivarfs
+    0xf97c_ff8c, // selinuxfs
+    0x4341_5d53, // smackfs
+];
+
+fn is_kernel_file(fd: &OwnedFd) -> Result<bool, WalkError> {
+    // SAFETY: `st` is valid for writes and `fstatfs` fills it when it succeeds.
+    let kind = unsafe {
+        let mut st: libc::statfs = std::mem::zeroed();
+        if libc::fstatfs(fd.as_raw_fd(), &mut st) != 0 {
+            return Err(WalkError::Io);
+        }
+        // The numbers have 32 bits, whatever the type of the field is.
+        st.f_type as u32
+    };
+    Ok(KERNEL_FILES.contains(&kind))
+}
+
+/// Reads a regular file whole, up to `max` bytes (longer is `Unsafe`),
+/// following links. Missing, or gone while it was read (a `/proc` file of a
+/// process that ended), is `Ok(None)`.
+///
+/// What the name leads to is looked at before it is opened: opening is an act
+/// of its own for some files (a watchdog's timer starts), and a FIFO has a
+/// writer that sees it. Only a regular file is opened, by the descriptor that
+/// was looked at, so another file under the name changes nothing. With
+/// `stored`, one the kernel makes up is `Unsafe` too.
+pub(crate) fn read_regular(
+    path: &Path,
+    max: usize,
+    stored: bool,
+) -> Result<Option<Vec<u8>>, WalkError> {
+    let gone = |e: i32| matches!(e, libc::ENOENT | libc::ESRCH);
+    let fd = match openat(libc::AT_FDCWD, path.as_os_str(), libc::O_PATH, 0) {
+        Ok(fd) => fd,
+        Err(e) if gone(e) => return Ok(None),
+        Err(_) => return Err(WalkError::Io),
+    };
+    let st = fstat(fd.as_raw_fd()).map_err(|_| WalkError::Io)?;
+    if st.st_mode & libc::S_IFMT != libc::S_IFREG || (stored && is_kernel_file(&fd)?) {
+        return Err(WalkError::Unsafe);
+    }
+    let own = format!("/proc/self/fd/{}", fd.as_raw_fd());
+    let flags = libc::O_RDONLY | libc::O_NONBLOCK;
+    let file = match openat(libc::AT_FDCWD, OsStr::new(&own), flags, 0) {
+        Ok(fd) => File::from(fd),
+        Err(e) if gone(e) => return Ok(None),
+        Err(_) => return Err(WalkError::Io),
+    };
+    let mut out = Vec::new();
+    match file.take(max as u64 + 1).read_to_end(&mut out) {
+        Ok(_) => {}
+        Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return Ok(None),
+        Err(_) => return Err(WalkError::Io),
+    }
+    if out.len() > max {
+        return Err(WalkError::Unsafe);
+    }
+    Ok(Some(out))
+}
+
+/// The longest name of a file, in bytes.
+const MAX_NAME: usize = 255;
+
+/// Whether looking for `path` failed because nothing is there, so nothing can
+/// be another name of it.
+pub(crate) fn is_nowhere(e: &std::io::Error, path: &Path) -> bool {
+    match e.raw_os_error() {
+        Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP) => true,
+        // Nor can there be a file whose name is longer than names can be. One
+        // such line must not stop every call on the host.
+        Some(libc::ENAMETOOLONG) => path.iter().any(|name| name.len() > MAX_NAME),
+        _ => false,
+    }
+}
+
+/// Where the absolute `path` leads, with every link on the way followed. Of
+/// one that is not there, the part that is there is followed: the rest can
+/// still be made, and is then found at that place.
+pub(crate) fn leads_to(path: &Path) -> Result<String, ()> {
+    for at in path.ancestors() {
+        match std::fs::canonicalize(at) {
+            Ok(mut real) => {
+                let rest = path.strip_prefix(at).map_err(|_| ())?;
+                if !rest.as_os_str().is_empty() {
+                    real.push(rest);
+                }
+                return real.into_os_string().into_string().map_err(|_| ());
+            }
+            Err(e) if is_nowhere(&e, at) => {}
+            Err(_) => return Err(()),
+        }
+    }
+    Err(())
+}
+
 /// The name as text if it is a number (a process or a task of `/proc`).
 pub(crate) fn numbered(name: &OsStr) -> Option<&str> {
     name.to_str()
@@ -353,41 +464,32 @@ impl Fs {
 
     /// Reads a file that needs no trust (`/etc/passwd` and the like are
     /// checked by what they say, not by who may write them: a run user who
-    /// could write them has root already). Missing, or gone while it was
-    /// read (a `/proc` file of a process that ended), is `Ok(None)`.
-    ///
-    /// It is opened without blocking and must be a regular file: a FIFO put
-    /// where a file is expected is `Unsafe`, at once.
+    /// could write them has root already), as [`read_regular`] does: the
+    /// host's own files may be links, and what is no regular file is `Unsafe`
+    /// and is not opened.
     pub(crate) fn read_plain(&self, path: &Path, max: usize) -> Result<Option<Vec<u8>>, WalkError> {
-        let full = self
-            .root
-            .join(path.strip_prefix("/").map_err(|_| WalkError::Unsafe)?);
-        // A symlink is followed here (the host's own files may be links), and
-        // the open does not wait for a writer.
-        let file = match openat(
-            libc::AT_FDCWD,
-            full.as_os_str(),
-            libc::O_RDONLY | libc::O_NONBLOCK,
-            0,
-        ) {
-            Ok(fd) => File::from(fd),
-            Err(libc::ENOENT) => return Ok(None),
-            Err(_) => return Err(WalkError::Io),
-        };
-        let st = fstat(file.as_raw_fd()).map_err(|_| WalkError::Io)?;
-        if st.st_mode & libc::S_IFMT != libc::S_IFREG {
-            return Err(WalkError::Unsafe);
-        }
-        let mut out = Vec::new();
-        match file.take(max as u64 + 1).read_to_end(&mut out) {
-            Ok(_) => {}
-            Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return Ok(None),
-            Err(_) => return Err(WalkError::Io),
-        }
-        if out.len() > max {
-            return Err(WalkError::Unsafe);
-        }
-        Ok(Some(out))
+        read_regular(&self.under_root(path)?, max, false)
+    }
+
+    /// [`Self::read_plain`] for a configuration file, which the kernel does
+    /// not make up: the name of one can come from a setting or from a command
+    /// line.
+    pub(crate) fn read_config(
+        &self,
+        path: &Path,
+        max: usize,
+    ) -> Result<Option<Vec<u8>>, WalkError> {
+        read_regular(&self.under_root(path)?, max, true)
+    }
+
+    fn under_root(&self, path: &Path) -> Result<PathBuf, WalkError> {
+        let below = path.strip_prefix("/").map_err(|_| WalkError::Unsafe)?;
+        Ok(self.root.join(below))
+    }
+
+    /// The user this tree trusts: root outside the tests.
+    pub(crate) fn trusted_uid(&self) -> u32 {
+        self.trusted_uid
     }
 
     /// The directory the tree is under (for tests that build one).
@@ -1012,6 +1114,76 @@ mod tests {
             fs.read_plain(Path::new("/etc/ln"), 10).unwrap().unwrap(),
             b"hello"
         );
+    }
+
+    /// What is not a regular file is not even opened: for a device that alone
+    /// can do something. The kernel says who opened a FIFO.
+    #[test]
+    fn what_is_no_regular_file_is_never_opened() {
+        let (_d, fs) = tree();
+        mkdir(&fs, "etc", 0o755);
+        let path = CString::new(fs.root.join("etc/f").as_os_str().as_bytes()).unwrap();
+        // SAFETY: a NUL-terminated path; plain calls with constant flags.
+        let watch = unsafe {
+            assert_eq!(libc::mkfifo(path.as_ptr(), 0o644), 0);
+            let raw = libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC);
+            assert!(raw >= 0);
+            assert!(libc::inotify_add_watch(raw, path.as_ptr(), libc::IN_OPEN) >= 0);
+            OwnedFd::from_raw_fd(raw)
+        };
+        let mut watch = File::from(watch);
+        let mut events = [0u8; 256];
+        for read in [Fs::read_plain, Fs::read_config] {
+            assert_eq!(
+                read(&fs, Path::new("/etc/f"), 10).unwrap_err(),
+                WalkError::Unsafe
+            );
+            let none = watch.read(&mut events).unwrap_err();
+            assert_eq!(none.kind(), io::ErrorKind::WouldBlock);
+        }
+        // The watch does see an open.
+        drop(openat(
+            libc::AT_FDCWD,
+            fs.root.join("etc/f").as_os_str(),
+            libc::O_RDONLY | libc::O_NONBLOCK,
+            0,
+        ));
+        assert!(watch.read(&mut events).unwrap() > 0);
+    }
+
+    #[test]
+    fn a_configuration_file_is_none_of_the_kernels() {
+        let (_d, fs) = tree();
+        mkdir(&fs, "etc", 0o755);
+        symlink("/proc/version", fs.root.join("etc/f")).unwrap();
+        let path = Path::new("/etc/f");
+        assert!(fs.read_plain(path, 4096).unwrap().is_some());
+        assert_eq!(fs.read_config(path, 4096).unwrap_err(), WalkError::Unsafe);
+        std::fs::remove_file(fs.root.join("etc/f")).unwrap();
+        assert_eq!(fs.read_config(path, 4096).unwrap(), None);
+        std::fs::write(fs.root.join("etc/f"), b"{}").unwrap();
+        assert_eq!(fs.read_config(path, 4096).unwrap().unwrap(), b"{}");
+    }
+
+    #[test]
+    fn where_a_path_leads() {
+        let (_d, fs) = tree();
+        mkdir(&fs, "a/b", 0o755);
+        let at = |p: &str| std::fs::canonicalize(&fs.root).unwrap().join(p);
+        symlink(at("a"), at("ln")).unwrap();
+        symlink("loop", at("loop")).unwrap();
+        let long = "x".repeat(MAX_NAME + 1);
+        for (path, real) in [
+            ("a/b", "a/b"),
+            ("ln", "a"),
+            ("ln/b", "a/b"),
+            // Not there, or not yet: as far as there is something.
+            ("ln/later/on", "a/later/on"),
+            ("loop/x", "loop/x"),
+            (&format!("ln/{long}"), &format!("a/{long}")),
+        ] {
+            assert_eq!(leads_to(&at(path)).unwrap(), at(real).to_str().unwrap());
+        }
     }
 
     #[test]
