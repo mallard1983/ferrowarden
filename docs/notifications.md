@@ -40,8 +40,8 @@ A single failed key or password is not an alert; five from one address in five m
 ## Rate limiting
 
 - At most **one notification per category and subject** every `min_interval_secs` (default 60). The subject is the key id for `blocked` and `admin`, the source IP for `auth_failure` (a lockout is its own subject), `vault` for the vault and `system` for system notices. Occurrences held back are counted and summarised in the next notification for that subject: *"and 14 more since 12:03 UTC"*.
-- At most **`max_per_hour`** notifications in total (default 60). Beyond that Ferrowarden sends one *"notifications paused, N suppressed"* message and then stays silent until the hour rolls over.
-- **Refused SSH commands** (`protected_container`) have a budget of their own, apart from that one: a quarter of `max_per_hour` (at least 1) each hour, for all keys together. They never use the shared budget, so a burst of them cannot hold back a blocked forward or a vault lock. Past their budget the rest of the hour's are counted as suppressed, with no message; each is still in the event log.
+- At most **`max_per_hour`** notifications an hour (default 60), not counting those of the next point. Beyond that Ferrowarden sends one *"notifications paused, N suppressed"* message and then stays silent until the hour rolls over.
+- **Alerts that others can cause at will** have budgets of their own, apart from that one and from each other: blocked forwards, refused SSH commands (`protected_container`), and failed sign-ins with their lockouts. Each gets a quarter of `max_per_hour` (at least 1) each hour, for all keys and addresses together. They never use the shared budget, so an agent with refused requests, or somebody guessing keys from many addresses, can't silence a vault or a system alert. Past a budget the rest of the hour's are counted as suppressed, with no message; each is still in the event log.
 - The rotation digest is not held back by either limit: it is at most one message a day, however many items it lists, and a reminder that was held back is a rotation that was missed. It counts towards the hourly cap but is not held back by it.
 - The recovery notice after a vault lock is not held back by the per-subject limit, so you always hear that the problem is over. It counts towards the hourly cap but is not held back by it: with `max_per_hour = 1` the lock notice uses the hour's only slot and the recovery notice still goes out.
 - The tables behind these limits are bounded (1024 subjects, 4096 source addresses) and expired entries are pruned, so a flood of distinct keys or addresses cannot grow memory without limit.
@@ -80,7 +80,7 @@ webhook_url = "https://hooks.example.com/ferrowarden"    # generic JSON POST; to
 
 events = ["blocked", "auth_failure", "vault", "system", "approval", "rotation"]  # add "admin" to be told about key changes
 min_interval_secs = 60          # per category and subject
-max_per_hour = 60               # all notifications together
+max_per_hour = 60               # an hour; see "Rate limiting"
 auth_failure_threshold = 5      # failures from one IP ...
 auth_failure_window_secs = 300  # ... within this many seconds
 allow_http = false              # permit http:// URLs for hosts other than this machine
@@ -301,5 +301,5 @@ curl -X POST https://ferrowarden.example.com:3000/v1/admin/notify/test \
 | `set only one of ... and ..._FILE` | Remove one of the two |
 | The test button reports `could not connect` | The hostname must resolve from inside the Ferrowarden container; mind the Docker network |
 | `the notifier answered HTTP 401` or `403` | Wrong or missing token |
-| Nothing arrives for blocked requests | `events` must include `blocked`; the same key notifies at most once per `min_interval_secs` (the rest are summarised) and the hourly cap pauses everything for the rest of the hour |
+| Nothing arrives for blocked requests | `events` must include `blocked`; the same key notifies at most once per `min_interval_secs` (the rest are summarised), and blocked forwards stop for the rest of the hour after a quarter of `max_per_hour` |
 | `a notifier is not keeping up` in the logs | That notifier is slower than the notifications arrive; its queue (100) overflowed |

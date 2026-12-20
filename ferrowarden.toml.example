@@ -296,7 +296,8 @@ tls_key_file = "/run/certs/server.key"
 # webhook_url = "https://hooks.example.com/ferrowarden"   # JSON POST (Matrix, Slack, ... via their bridges)
 # events = ["blocked", "auth_failure", "vault", "system", "approval", "rotation"]   # add "admin" for key changes and UI sign-ins; "approval" is the prompt for a request waiting for a human (docs/approvals.md); "rotation" is the daily digest of credentials due for rotation (docs/managed-credentials.md)
 # min_interval_secs = 60          # per category and subject; the rest are summarised
-# max_per_hour = 60               # all notifications together, then one "paused" notice
+# max_per_hour = 60               # an hour, then one "paused" notice; blocked requests and
+#                                 # failed sign-ins have budgets of a quarter of it each
 # auth_failure_threshold = 5      # failed authentications from one IP ...
 # auth_failure_window_secs = 300  # ... within this many seconds
 # allow_http = false              # true permits http:// URLs for hosts other than this machine
