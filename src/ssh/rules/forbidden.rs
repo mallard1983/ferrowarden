@@ -331,6 +331,7 @@ const GIT_VALUE_OPTIONS: &[&str] = &[
     "--namespace",
     "--super-prefix",
     "--attr-source",
+    "--shallow-file",
 ];
 
 /// `tar` long options that run a program. Refused by abbreviation (GNU tar

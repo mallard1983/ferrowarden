@@ -311,7 +311,10 @@ fn call_32(nr: u32, args: [u32; 3]) -> i32 {
 fn the_calls_of_a_32_bit_program_are_no_way_round() {
     // A kernel without the 32-bit calls ends a process that makes one, and
     // then there is no way round to close. Number 20 is `getpid`.
-    if !libc::WIFEXITED(child(false, || i32::from(call_32(20, [0; 3]) <= 0))) {
+    // A filter the test inherited may answer them with an error instead,
+    // which is no way round to close either.
+    let probe = child(false, || i32::from(call_32(20, [0; 3]) <= 0));
+    if !libc::WIFEXITED(probe) || libc::WEXITSTATUS(probe) != 0 {
         return;
     }
     let outside = Outsider::start();

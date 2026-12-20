@@ -877,6 +877,15 @@ fn a_wildcard_does_not_choose_the_repository_of_git() {
         "git --namespace status -C /tmp/x status"
     ));
     assert!(ok(&["git * status **"], "git --no-pager status -s"));
+    // So does `--shallow-file`, given by a `*` or written out.
+    assert!(!ok(
+        &["git * status **"],
+        "git --shallow-file status -C /tmp/x status"
+    ));
+    assert!(!ok(
+        &["git --shallow-file status **"],
+        "git --shallow-file status -C /tmp/x status"
+    ));
     assert!(!ok(&["git -C /srv/a **"], "git -C /srv/a -C /tmp/x status"));
     // Written out it is the operator's, also next to a rule that does not
     // take it, and whichever comes first.
