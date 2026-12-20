@@ -23,7 +23,6 @@ fn unavailable(problem: ManagedProblem) -> ManagedState {
 
 fn state() -> AppState {
     let cfg: Config = serde_json::from_value(serde_json::json!({
-        "admin_key": "a".repeat(32),
         "unlock_mode": "manual"
     }))
     .unwrap();
@@ -272,7 +271,7 @@ async fn an_unusable_grant_cap_and_a_cap_without_approval_are_reported_once_per_
 // ── Unlocking and the refresher, beyond the happy path ────────────────────────
 
 fn state_with(extra: serde_json::Value) -> AppState {
-    let mut cfg = serde_json::json!({ "admin_key": "a".repeat(32), "unlock_mode": "manual" });
+    let mut cfg = serde_json::json!({ "unlock_mode": "manual" });
     for (k, v) in extra.as_object().unwrap() {
         cfg[k] = v.clone();
     }

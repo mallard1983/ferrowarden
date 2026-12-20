@@ -304,7 +304,9 @@ The request is refused with `403` and nothing is sent.
 
 See [`ferrowarden.toml.example`](../ferrowarden.toml.example) for all available settings with inline documentation.
 
-Environment variables mirror config file keys with the `FERROWARDEN_` prefix:
+Environment variables mirror config file keys with the `FERROWARDEN_` prefix. Two underscores stand for the dot of a section: `notify.max_per_hour` is `FERROWARDEN_NOTIFY__MAX_PER_HOUR`.
+
+**Unknown settings.** A key in `ferrowarden.toml` that isn't a setting stops the start, and the error names it: a misspelled key would otherwise leave the default in force. That goes for a key under the wrong `[section]` too. A `FERROWARDEN_` variable that Ferrowarden doesn't read is ignored with a warning that names it (never its value); under `FERROWARDEN_SSH__`, `FERROWARDEN_CRYPTO__` and `FERROWARDEN_AUDIT__S3__` it stops the start. A notifier's token without that notifier's URL, or the audit archive's credentials without `audit.s3.endpoint`, also stop the start: the feature they were set for would be off. An empty variable counts as not set.
 
 | Config key | Environment variable | Default |
 |---|---|---|

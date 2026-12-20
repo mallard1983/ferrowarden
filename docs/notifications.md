@@ -119,7 +119,7 @@ Tokens are **never read from the config file**. They come from the environment, 
 | `FERROWARDEN_NOTIFY_NTFY_TOKEN` | `FERROWARDEN_NOTIFY_NTFY_TOKEN_FILE` | ntfy access token (optional) |
 | `FERROWARDEN_NOTIFY_WEBHOOK_TOKEN` | `FERROWARDEN_NOTIFY_WEBHOOK_TOKEN_FILE` | Bearer token for the webhook (optional) |
 
-Setting both a variable and its `_FILE` is a startup error, as is an empty file or a token that is not printable ASCII. Surrounding whitespace is trimmed. A token is held in memory that is wiped when it is dropped (the HTTP client library keeps its own copy of the header value while a request is built and sent, which this program cannot zero), sent only as a header marked sensitive, and never written to a log, an event, an error message or the status page. Error messages name the variable and the kind of problem, not the value.
+Setting both a variable and its `_FILE` is a startup error, and so is a token for a sender whose URL isn't set (that sender would be off), as is an empty file or a token that is not printable ASCII. Surrounding whitespace is trimmed. A token is held in memory that is wiped when it is dropped (the HTTP client library keeps its own copy of the header value while a request is built and sent, which this program cannot zero), sent only as a header marked sensitive, and never written to a log, an event, an error message or the status page. Error messages name the variable and the kind of problem, not the value.
 
 ### Gotify
 

@@ -1715,7 +1715,6 @@ fn state_with(r: &Rig, extra: Json) -> Arc<crate::state::AppState> {
 fn state_result(r: &Rig, extra: Json) -> FerroResult<Arc<crate::state::AppState>> {
     let mut cfg = json!({
         "unlock_mode": "file",
-        "admin_key": "a".repeat(32),
         "vault": {
             "backend": "kv",
             "kv": {

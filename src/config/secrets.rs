@@ -25,6 +25,14 @@ pub enum Both {
     DirectWins,
 }
 
+/// The variable that gives the secret `name`, if one does: `name` itself or
+/// its `_FILE` form. Nothing is read.
+pub fn given(name: &str, get: impl Fn(&str) -> Option<String>) -> Option<String> {
+    [name.to_string(), format!("{name}_FILE")]
+        .into_iter()
+        .find(|n| get(n).is_some())
+}
+
 /// Look up the secret `name`, directly or through the file `{name}_FILE`.
 ///
 /// `get` reads an environment variable (empty counts as unset); `read` reads

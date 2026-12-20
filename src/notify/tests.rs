@@ -1702,7 +1702,6 @@ async fn a_prompt_for_an_approval_the_store_cleared_is_not_sent_through_the_stat
     let log = Arc::new(EventLog::buffer_only(64));
     let handle = start_with(&config_for(&r.url), &log, fast()).unwrap();
     let cfg: crate::config::Config = serde_json::from_value(serde_json::json!({
-        "admin_key": "a".repeat(32),
         "unlock_mode": "manual"
     }))
     .unwrap();

@@ -63,7 +63,7 @@ The archive is **off** unless `audit.s3.endpoint` is set. It needs the journal (
 | `FERROWARDEN_AUDIT_S3_ACCESS_KEY_ID` | `FERROWARDEN_AUDIT_S3_ACCESS_KEY_ID_FILE` |
 | `FERROWARDEN_AUDIT_S3_SECRET_ACCESS_KEY` | `FERROWARDEN_AUDIT_S3_SECRET_ACCESS_KEY_FILE` |
 
-Setting both the variable and its `_FILE` is an error. Each value must be printable ASCII without spaces. They are read only when `endpoint` is set, the secret access key is kept in wiped memory, and neither is ever logged or put in an event.
+Setting both the variable and its `_FILE` is an error. Each value must be printable ASCII without spaces. With `endpoint` not set they stop the start: they were set for an archive that would be off. The secret access key is kept in wiped memory, and neither is ever logged or put in an event.
 
 **TLS.** The connection is https only and the store's certificate and name are always verified; there is no option to skip it. The public roots are trusted, plus the certificates in `ca_file` for a private CA. There is no proxy and no redirect is followed. The connection's key exchange and cipher suites follow the `[crypto]` profile of the `archive` class: `crypto.archive` (`FERROWARDEN_CRYPTO__ARCHIVE`), which defaults to `crypto.profile` ([tls.md](tls.md#the-crypto-section)). Check that the store supports a strict profile before you set one: under `cnsa2`, for example, it must offer TLS 1.3 with ML-KEM-1024, and uploads fail when it does not.
 
