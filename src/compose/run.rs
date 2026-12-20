@@ -429,7 +429,8 @@ fn call(
     }
     let mut host = helper.host(&lists, &ticket.host, ticket.port)?;
 
-    helper.recheck(&host, removed)?;
+    let called = registration.as_ref().map(|(reg, _)| reg.project.as_str());
+    let gone = helper.recheck(&host, called, removed)?;
     if let (Some((reg, text)), Call::Change(_, action)) = (&registration, &call) {
         helper.docker.check_version()?;
         if matches!(action, Action::Up | Action::Pull) {
@@ -440,7 +441,7 @@ fn call(
                 .add_live_groups(&helper.fs, Path::new("/proc"), MAX_TASKS, &mut host.users)
                 .or_else(not_prepared)?;
         }
-        return helper.change(&host, reg, text, *action, shared);
+        return helper.change(&host, reg, text, *action, gone, shared);
     }
     Ok(Vec::new())
 }
@@ -667,15 +668,22 @@ impl<'a> Helper<'a> {
     /// Checks every generation that has containers, and removes the
     /// containers of each one that no longer passes. One that cannot be
     /// checked is left as it is and does not keep the others from being
-    /// checked; the first such fault is the answer, once all are done.
-    fn recheck(&self, host: &Host, removed: &mut Vec<Line>) -> Result<(), Refusal> {
+    /// checked; the first such fault is the answer, once all are done. `Some`
+    /// is why the containers of the project `called` were removed.
+    fn recheck(
+        &self,
+        host: &Host,
+        called: Option<&str>,
+        removed: &mut Vec<Line>,
+    ) -> Result<Option<Refusal>, Refusal> {
         let base = self.base();
         let projects = generation::projects(&base)?;
         if projects.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         let containers = self.docker.containers()?;
         let mut first_fault = Ok(());
+        let mut gone = None;
         for project in projects {
             let found = generation::list(&base, &project).unwrap_or_else(|e| {
                 first_fault = first_fault.and(Err(e));
@@ -698,9 +706,10 @@ impl<'a> Helper<'a> {
                     }
                     continue;
                 }
-                match self.passes(host, &g) {
-                    Ok(true) => continue,
-                    Ok(false) => {}
+                match self.fails(host, &g) {
+                    Ok(None) => continue,
+                    Ok(why) if called == Some(project.as_str()) => gone = why,
+                    Ok(_) => {}
                     Err(e) => {
                         first_fault = first_fault.and(Err(e));
                         continue;
@@ -717,13 +726,13 @@ impl<'a> Helper<'a> {
                 }
             }
         }
-        first_fault
+        first_fault.map(|()| gone)
     }
 
-    /// Whether a generation's mounts and files still pass. `Err` is a check
-    /// that could not be made: nothing is removed on a guess, and the call
-    /// ends without doing anything else.
-    fn passes(&self, host: &Host, g: &Generation) -> Result<bool, Refusal> {
+    /// Why a generation's mounts and files no longer pass, `None` when they
+    /// do. `Err` is a check that could not be made: nothing is removed on a
+    /// guess, and the call ends without doing anything else.
+    fn fails(&self, host: &Host, g: &Generation) -> Result<Option<Refusal>, Refusal> {
         let record = g.record()?;
         let then = conf::Registration::parse(&record.project, &record.registration)
             .or(refuse(reason::STATE_FAILED))?;
@@ -746,23 +755,26 @@ impl<'a> Helper<'a> {
             then.inputs().map(|(_, path)| path),
             &|path| fs.protected(path),
         ) {
-            return Ok(false);
+            return Ok(Some(Refusal(reason::INPUT_NOT_WRITTEN_HERE)));
         }
         match policy::recheck(&record.verdict, &fs) {
-            Ok(()) => Ok(true),
+            Ok(()) => Ok(None),
             Err(Refusal(hostfs::reason::HOST_UNREADABLE | hostfs::reason::MOUNT_TREE_TOO_BIG)) => {
                 refuse(reason::RECHECK_INCOMPLETE)
             }
-            Err(_) => Ok(false),
+            Err(why) => Ok(Some(why)),
         }
     }
 
+    /// The action itself. `gone` is why the recheck of this call removed the
+    /// project's containers, if it did.
     fn change(
         &self,
         host: &Host,
         reg: &Registration,
         text: &str,
         action: Action,
+        gone: Option<Refusal>,
         shared: OwnedFd,
     ) -> Result<Vec<Line>, Refusal> {
         let project = reg.project.as_str();
@@ -818,7 +830,10 @@ impl<'a> Helper<'a> {
                         return refuse(reason::NOT_UP);
                     }
                 } else if g.is_none() {
-                    return refuse(reason::NOT_UP);
+                    // What was to be started is gone: say what to change.
+                    return Err(gone
+                        .filter(|_| matches!(action, Action::Start | Action::Restart))
+                        .unwrap_or(Refusal(reason::NOT_UP)));
                 }
                 let args: &[&str] = match action {
                     Action::Down => &["down", "--remove-orphans"],

@@ -44,7 +44,7 @@ data /srv/app-data
 | Line | How many | Meaning |
 |---|---|---|
 | `target <name>` | 1 or more | A Ferrowarden target, by its **name** (not its `host`, which is what `install.conf` names), whose tickets may act on the project |
-| `write-user <user>` | 0 or 1 | The one account besides root that may be able to change the project's files: a write target's run user, whose every change a person approved |
+| `write-user <user>` | 0 or 1 | The one account besides root that may be able to change the project's files: a write target's run user, whose every change a person approved. It may not own a directory above a bind source ([Bind mounts](#bind-mounts)) |
 | `directory <path>` | 1 | The project directory |
 | `compose <path>` | 1 | The compose file |
 | `include <path>` | any | Another compose file that it includes or extends |
@@ -142,7 +142,19 @@ The search finds a value as it is. One that the project's author encodes, or wri
 
 ### Bind mounts
 
-A source must exist, lie under one of the registration's roots (`mount_outside_roots`), and be reached through directories that only root and the write user can change, with no link on the way (`mount_source_unsafe`). It may not
+A source must exist (`mount_source_missing`), lie under one of the registration's roots (`mount_outside_roots`), and be reached with no link on the way (`mount_source_unsafe`).
+
+**Every directory above a source must be root's, and nobody else may be able to change it: not by its owner, its mode or an ACL** (`mount_parent_not_root`). That goes for the write user too. Docker opens the source by its name and follows a link, at every start, so whoever can change a directory above it could put a link to `/` there. The source itself may belong to the write user, and what is in it: only its name must be out of reach. With `root /srv/app/conf` and a bind of `/srv/app/conf/html`, `/srv`, `/srv/app` and `/srv/app/conf` must be root's.
+
+**v0.5.0 let the write user own those directories.** If it does on your host, change the layout before you install a later version, because the first call or recheck after that removes the containers of such a project:
+
+1. Find who owns what is above each source: `namei -l /srv/app/conf/html`.
+2. Give those directories to root, writable by nobody else: `chown root:root /srv/app /srv/app/conf && chmod 0755 /srv/app /srv/app/conf`. Look for links there that you didn't make.
+3. The write user can keep its files, such as `compose.yml`, and the sources themselves. In a directory that is root's it can change a file, but can't make one or rename another over it. A tool that replaces files that way needs a directory of its own for the inputs, with no bind source below it.
+
+If the containers are gone already, do the same and run `up`.
+
+A source may not
 
 - be, hold or lie in a protected path, under any name that the host's mounts give it (`mount_protected`), nor a system directory or one of the helper's own (`mount_system`);
 - be named by a systemd unit, a cron entry or a sudoers entry (`mount_run_by_system`). This is a search for the path in those files, so a comment counts;
@@ -159,9 +171,10 @@ Before every action, and as a call of its own with `--recheck`, the helper looks
 
 - a protected path is now in, above or under one of its bind sources, or
 - the source of one of its writable binds, a mount under it, or another name of its files, is no longer `nosuid`, or
+- a bind source, or a directory above it, is a link now (`mount_source_unsafe`), or someone other than root can change a directory above it (`mount_parent_not_root`). Each source is walked to again without following a link. One that is gone is left alone, since only root could put something in its place, or
 - a file it was made from has become protected since, or is protected and no longer one that Ferrowarden wrote. This is judged by the host and port that the generation's own `up` or `pull` ticket named, which the generation records, and not by those of the ticket of the call that rechecks: one machine listed under two host names would otherwise lose a generation to a recheck made through the other name. A generation record without a host (made by a build from before this field) cannot be read, and is treated as any unreadable record is: nothing is removed by it, the call ends with the fault once the others are checked.
 
-So a change to the protected list reaches containers that already run. The generation stays until the next `up` or `down` (or, when its project is no longer registered, until the next recheck). A project that cannot be checked (`recheck_incomplete`, or another reason that says what is wrong) keeps its containers, and the call is refused once the other projects are checked. Their containers may have been removed by then; a refused call lists what it removed. A recheck does not look again at who can change the files in a mount: that was settled when the project came up.
+So a change to the protected list reaches containers that already run. The generation stays until the next `up` or `down` (or, when its project is no longer registered, until the next recheck). A project that cannot be checked (`recheck_incomplete`, or another reason that says what is wrong) keeps its containers, and the call is refused once the other projects are checked. Their containers may have been removed by then; a refused call lists what it removed. A recheck does not look again at who can change the files in a mount: that was settled when the project came up. A `start` or `restart` whose containers the recheck of the same call removed is refused with the reason it removed them for.
 
 **A file of a running project that becomes protected therefore takes the project down at the next call**, whether the operator lists it or `write-file` writes it for the first time. The containers were started with what was in the file before, which Ferrowarden may not know, and their services were not checked as ones that hold a secret. Its volumes stay. Bring it up again with `up`, which needs the file to be one that `write-file` wrote. Writing a new version of a file that was protected already removes nothing.
 

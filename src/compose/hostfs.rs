@@ -2,10 +2,15 @@
 //! trusted, and what a bind mount would give a container.
 //!
 //! Every path is walked from `/` one component at a time without following a
-//! link, and every directory on the way must belong to root or the project's
-//! write user and be writable by nobody else. So nobody else can put another
-//! file, directory or link in the place of what was checked, between the check
-//! and the moment Docker opens the path by name.
+//! link, and who can change the directories on the way is looked at.
+//!
+//! * Above a **bind source** it may be root only. Docker opens the source by
+//!   name, follows a link, and does so again at every later start, so whoever
+//!   could put a link there would choose what the container sees. The walk is
+//!   made again at every recheck, so before every start too.
+//! * Above an **input** it may be root and the project's write user. An input
+//!   is read through the descriptor that was checked, once, and what runs is
+//!   made from that.
 //!
 //! What a run user can do is judged generously, so that a doubt refuses: the
 //! owner of a file can do anything to it (it can change the mode), an id of a
@@ -71,7 +76,11 @@ pub(crate) mod reason {
     pub const MOUNT_PROTECTED: &str = "mount_protected";
     pub const MOUNT_SYSTEM: &str = "mount_system";
     pub const MOUNT_SOURCE_MISSING: &str = "mount_source_missing";
+    /// A bind source is a link, is reached through one, or is no plain path.
     pub const MOUNT_SOURCE_UNSAFE: &str = "mount_source_unsafe";
+    /// Someone other than root, the write user included, owns or can change a
+    /// directory above a bind source.
+    pub const MOUNT_PARENT_NOT_ROOT: &str = "mount_parent_not_root";
     pub const MOUNT_CHANGEABLE: &str = "mount_changeable_by_run_user";
     pub const MOUNT_SPECIAL_FILE: &str = "mount_special_file";
     pub const MOUNT_TREE_TOO_BIG: &str = "mount_tree_too_big";
@@ -130,9 +139,10 @@ pub(crate) struct HostFs<'a> {
     pub deadline: Instant,
     /// Entries looked at so far.
     pub entries: std::cell::Cell<usize>,
-    /// A recheck of containers that run already: only what a mount shows is
-    /// looked at. Who can change the files in it was settled when it was
-    /// started, and the containers have written there since.
+    /// A recheck of containers that run already: what a mount shows, and that
+    /// the path to its source is still root's and has no link. Who can change
+    /// the files in it was settled when it was started, and the containers have
+    /// written there since.
     pub running: bool,
 }
 
@@ -180,18 +190,26 @@ struct Walked<'a> {
 
 enum WalkFault {
     Missing,
+    /// A link, or something else that is no directory, on the way.
     Unsafe,
+    /// Someone who may not can change a directory on the way.
+    Open,
     Failed,
 }
 
-impl HostFs<'_> {
-    fn trusted_owner(&self, uid: u32) -> bool {
-        uid == self.trusted_uid || self.write_uid == Some(uid)
-    }
+/// Who may be able to change a file or directory.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Keepers {
+    Root,
+    RootAndWriteUser,
+}
 
-    /// Whether only root and the write user can change the file or directory.
-    fn closed(&self, fd: RawFd, st: &libc::stat) -> Result<bool, WalkFault> {
-        if !self.trusted_owner(st.st_uid) || st.st_mode & 0o022 != 0 {
+impl HostFs<'_> {
+    /// Whether only the keepers can change the file or directory.
+    fn closed(&self, fd: RawFd, st: &libc::stat, keepers: Keepers) -> Result<bool, WalkFault> {
+        let owner = st.st_uid == self.trusted_uid
+            || (keepers == Keepers::RootAndWriteUser && self.write_uid == Some(st.st_uid));
+        if !owner || st.st_mode & 0o022 != 0 {
             return Ok(false);
         }
         match acl(fd) {
@@ -201,9 +219,9 @@ impl HostFs<'_> {
         }
     }
 
-    /// Opens `path` (`O_PATH`) without following a link, checking every
-    /// directory above it.
-    fn walk(&self, path: &str) -> Result<Walked<'_>, WalkFault> {
+    /// Opens `path` (`O_PATH`) without following a link, checking that only
+    /// the keepers can change any directory above it.
+    fn walk(&self, path: &str, keepers: Keepers) -> Result<Walked<'_>, WalkFault> {
         let names: Vec<&OsStr> = Path::new(path)
             .strip_prefix("/")
             .map_err(|_| WalkFault::Unsafe)?
@@ -231,8 +249,8 @@ impl HostFs<'_> {
             if kind(&st) != libc::S_IFDIR {
                 return Err(WalkFault::Unsafe);
             }
-            if !self.closed(cur.as_raw_fd(), &st)? {
-                return Err(WalkFault::Unsafe);
+            if !self.closed(cur.as_raw_fd(), &st, keepers)? {
+                return Err(WalkFault::Open);
             }
             // An ACL may let someone search it: then everyone can.
             let has_acl = acl(cur.as_raw_fd())
@@ -258,10 +276,11 @@ impl HostFs<'_> {
     /// able to change it, and it may have one name only: a second name could
     /// lie in a directory that was never checked.
     pub(crate) fn read_input(&self, path: &str) -> Result<Captured, Refusal> {
-        let w = self.walk(path).map_err(|f| {
+        let keepers = Keepers::RootAndWriteUser;
+        let w = self.walk(path, keepers).map_err(|f| {
             Refusal(match f {
                 WalkFault::Missing => reason::INPUT_UNUSABLE,
-                WalkFault::Unsafe => reason::INPUT_UNSAFE,
+                WalkFault::Unsafe | WalkFault::Open => reason::INPUT_UNSAFE,
                 WalkFault::Failed => reason::HOST_UNREADABLE,
             })
         })?;
@@ -269,7 +288,7 @@ impl HostFs<'_> {
             return refuse(reason::INPUT_UNUSABLE);
         }
         let closed = self
-            .closed(w.fd.as_raw_fd(), &w.st)
+            .closed(w.fd.as_raw_fd(), &w.st, keepers)
             .or(refuse(reason::HOST_UNREADABLE))?;
         if !closed || w.st.st_nlink != 1 {
             return refuse(reason::INPUT_UNSAFE);
@@ -527,25 +546,33 @@ impl Host for HostFs<'_> {
             return refuse(reason::BIND_NOT_NOSUID);
         }
         let covers_input = self.reg.inputs().any(|(_, p)| self.mounts.shows(source, p));
-        if self.running {
-            return Ok(BindFacts {
-                covers_input,
-                readable_by_run_user: false,
-            });
-        }
-        let w = self.walk(source).map_err(|f| {
-            Refusal(match f {
-                WalkFault::Missing => reason::MOUNT_SOURCE_MISSING,
-                WalkFault::Unsafe => reason::MOUNT_SOURCE_UNSAFE,
-                WalkFault::Failed => reason::HOST_UNREADABLE,
-            })
-        })?;
+        let shown = BindFacts {
+            covers_input,
+            readable_by_run_user: false,
+        };
+        let w = match self.walk(source, Keepers::Root) {
+            Ok(w) => w,
+            // The containers still have what was there, and only root could
+            // put something else in its place: the walk got that far.
+            Err(WalkFault::Missing) if self.running => return Ok(shown),
+            Err(f) => {
+                return refuse(match f {
+                    WalkFault::Missing => reason::MOUNT_SOURCE_MISSING,
+                    WalkFault::Unsafe => reason::MOUNT_SOURCE_UNSAFE,
+                    WalkFault::Open => reason::MOUNT_PARENT_NOT_ROOT,
+                    WalkFault::Failed => reason::HOST_UNREADABLE,
+                })
+            }
+        };
         let is_dir = match kind(&w.st) {
             libc::S_IFDIR => true,
             libc::S_IFREG => false,
             libc::S_IFLNK => return refuse(reason::MOUNT_SOURCE_UNSAFE),
             _ => return refuse(reason::MOUNT_SPECIAL_FILE),
         };
+        if self.running {
+            return Ok(shown);
+        }
         if self.changeable(w.fd.as_raw_fd(), &w.st)? {
             return refuse(reason::MOUNT_CHANGEABLE);
         }
@@ -562,8 +589,8 @@ impl Host for HostFs<'_> {
             .iter()
             .any(|u| has_acl || allows(u, &w.st, 4) || (is_dir && allows(u, &w.st, 1)));
         Ok(BindFacts {
-            covers_input,
             readable_by_run_user: readable,
+            ..shown
         })
     }
 }

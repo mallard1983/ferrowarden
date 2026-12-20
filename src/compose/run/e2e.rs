@@ -1181,13 +1181,6 @@ fn e2e_the_running_version_cannot_swap_a_source_of_the_next() {
         "command: [sh, -c, 'trap \"mv /data/db /data/was; ln -s / /data/db; exit\" TERM; \
          sleep 600 & wait']",
     );
-    let sees_the_host = |container: &str| {
-        Command::new("docker")
-            .args(["exec", container, "test", "-e", "/x/etc/ferrowarden-exec"])
-            .status()
-            .unwrap()
-            .success()
-    };
     lab.project(&hostile);
     assert_eq!(lab.call(Action::Up), Ok(strings(&BOTH_RUN)));
     sh("sleep 1");
@@ -1234,6 +1227,77 @@ fn e2e_the_running_version_cannot_swap_a_source_of_the_next() {
     let holder = Ok(strings(&BOTH_RUN[..1]));
     assert_eq!(lab.call(Action::Up), holder);
     assert!(!sees_the_host(&container("holder")));
+}
+
+/// Whether the container has the host's root at `/x`.
+fn sees_the_host(container: &str) -> bool {
+    Command::new("docker")
+        .args(["exec", container, "test", "-e", "/x/etc/ferrowarden-exec"])
+        .status()
+        .unwrap()
+        .success()
+}
+
+/// An approved write run that an agent steers, as the write user, puts a link
+/// to `/` in the place of a directory the project has mounted.
+#[test]
+#[ignore = "needs the host of scripts/compose-helper-test.sh"]
+fn e2e_the_write_user_cannot_swap_a_source() {
+    let lab = Lab::new();
+    let conf = "/etc/ferrowarden-exec/compose/app.conf";
+    put(
+        conf,
+        format!("{REGISTRATION}write-user fwwrite\n").as_bytes(),
+        0o644,
+    );
+    sh("mkdir /srv/app/conf/html && chown fwwrite /srv/app/compose.yml /srv/app/conf/html");
+    let with_html = lab
+        .services("")
+        .replace("'./data:/data'", "'./data:/data', './conf/html:/x:ro'");
+    std::fs::write("/srv/app/compose.yml", &with_html).unwrap();
+
+    // It may own an input and the source itself.
+    assert_eq!(lab.call(Action::Up), Ok(strings(&BOTH_RUN)));
+    assert_eq!(lab.call(Action::Restart), Ok(strings(&BOTH_RUN)));
+
+    // A project that v0.5.0 brought up in such a layout.
+    sh(
+        "chown fwwrite /srv/app/conf && setpriv --reuid fwwrite --regid fwwrite --clear-groups \
+        sh -c 'cd /srv/app/conf && mv html was && ln -s / html'",
+    );
+    let restarted = lab.call(Action::Restart);
+    if restarted.is_ok() {
+        assert!(
+            !sees_the_host(&container("plain")),
+            "a container was given the root of the host"
+        );
+    }
+    let not_root = Err(hostfs::reason::MOUNT_PARENT_NOT_ROOT);
+    assert_eq!(restarted, not_root);
+    let both = strings(&["removed app holder", "removed app plain"]);
+    assert_eq!(*lab.removed.borrow(), both);
+    assert_eq!(sh("docker ps -aq"), "");
+
+    assert_eq!(lab.call(Action::Up), not_root);
+
+    // The owner is root again, and the link still there.
+    sh("chown root /srv/app/conf");
+    let is_a_link = Err(hostfs::reason::MOUNT_SOURCE_UNSAFE);
+    assert_eq!(lab.call(Action::Up), is_a_link);
+    let back = "cd /srv/app/conf && rm html && mv was html";
+    sh(back);
+    assert_eq!(lab.call(Action::Up), Ok(strings(&BOTH_RUN)));
+    // A link alone is found before a start, and by a recheck of its own.
+    let link = "cd /srv/app/conf && mv html was && ln -s / html";
+    assert!(lab.call(Action::Stop).is_ok());
+    sh(link);
+    assert_eq!(lab.call(Action::Start), is_a_link);
+    sh(back);
+    assert_eq!(lab.call(Action::Up), Ok(strings(&BOTH_RUN)));
+    sh(link);
+    let recheck = lab.input(None, Action::Recheck, r#"{"protected":[]}"#);
+    assert_eq!(lab.send(&["--recheck"], &recheck), Ok(both));
+    assert_eq!(sh("docker ps -aq"), "");
 }
 
 #[test]
