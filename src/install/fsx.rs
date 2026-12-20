@@ -189,6 +189,41 @@ pub(crate) fn read_regular(
     Ok(Some(out))
 }
 
+/// The longest name of a file, in bytes.
+const MAX_NAME: usize = 255;
+
+/// Whether looking for `path` failed because nothing is there, so nothing can
+/// be another name of it.
+pub(crate) fn is_nowhere(e: &std::io::Error, path: &Path) -> bool {
+    match e.raw_os_error() {
+        Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP) => true,
+        // Nor can there be a file whose name is longer than names can be. One
+        // such line must not stop every call on the host.
+        Some(libc::ENAMETOOLONG) => path.iter().any(|name| name.len() > MAX_NAME),
+        _ => false,
+    }
+}
+
+/// Where the absolute `path` leads, with every link on the way followed. Of
+/// one that is not there, the part that is there is followed: the rest can
+/// still be made, and is then found at that place.
+pub(crate) fn leads_to(path: &Path) -> Result<String, ()> {
+    for at in path.ancestors() {
+        match std::fs::canonicalize(at) {
+            Ok(mut real) => {
+                let rest = path.strip_prefix(at).map_err(|_| ())?;
+                if !rest.as_os_str().is_empty() {
+                    real.push(rest);
+                }
+                return real.into_os_string().into_string().map_err(|_| ());
+            }
+            Err(e) if is_nowhere(&e, at) => {}
+            Err(_) => return Err(()),
+        }
+    }
+    Err(())
+}
+
 /// The name as text if it is a number (a process or a task of `/proc`).
 pub(crate) fn numbered(name: &OsStr) -> Option<&str> {
     name.to_str()
@@ -1128,6 +1163,27 @@ mod tests {
         assert_eq!(fs.read_config(path, 4096).unwrap(), None);
         std::fs::write(fs.root.join("etc/f"), b"{}").unwrap();
         assert_eq!(fs.read_config(path, 4096).unwrap().unwrap(), b"{}");
+    }
+
+    #[test]
+    fn where_a_path_leads() {
+        let (_d, fs) = tree();
+        mkdir(&fs, "a/b", 0o755);
+        let at = |p: &str| std::fs::canonicalize(&fs.root).unwrap().join(p);
+        symlink(at("a"), at("ln")).unwrap();
+        symlink("loop", at("loop")).unwrap();
+        let long = "x".repeat(MAX_NAME + 1);
+        for (path, real) in [
+            ("a/b", "a/b"),
+            ("ln", "a"),
+            ("ln/b", "a/b"),
+            // Not there, or not yet: as far as there is something.
+            ("ln/later/on", "a/later/on"),
+            ("loop/x", "loop/x"),
+            (&format!("ln/{long}"), &format!("a/{long}")),
+        ] {
+            assert_eq!(leads_to(&at(path)).unwrap(), at(real).to_str().unwrap());
+        }
     }
 
     #[test]

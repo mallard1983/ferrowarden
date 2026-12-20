@@ -80,6 +80,7 @@ The caller gives one value for each `choice`, in the order of the `choice` lines
 - **A directory** stands for every plain file in it, and below it. Links, devices, sockets and whatever is mounted below it are left out.
 - **A name may not go through a link.** `allow_unusable` says that a part of the path is one, or that nothing is there.
 - **One protected file in a directory refuses the whole read** (`file_protected`), and so does one file with a second name, a hard link (`file_linked`). Name the files you need instead.
+- **A protected path that goes through a link counts where it leads too**, with everything below it. So do the directories below that can't be allowed: with `/var/lib/docker` a link to `/data/docker`, nothing in `/data/docker` is shown. A pattern with a wildcard (`*` or `**`) is only matched against names, so write it for the real path.
 - At most 20,000 files in all, looked at within 30 seconds (`tree_too_big`).
 
 These can't be allowed (`allow_forbidden`):

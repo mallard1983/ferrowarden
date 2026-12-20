@@ -33,7 +33,9 @@ use super::mountinfo::{at_or_under, Mounts};
 use super::policy::{BindFacts, Host};
 use super::Refusal;
 use crate::install::accounts::RunIds;
-use crate::install::fsx::{acl_grants_write, cstring, errno, fstat, openat, read_regular};
+use crate::install::fsx::{
+    acl_grants_write, cstring, errno, fstat, leads_to, openat, read_regular,
+};
 use crate::install::hostconf::FORBIDDEN_ROOTS;
 
 /// The most bytes of one input file: what `write-file` can write.
@@ -325,6 +327,25 @@ impl HostFs<'_> {
         self.listed(path) || self.written.iter().any(|w| w == path)
     }
 
+    /// Whether a bind of `source` shows where one of `paths` leads, when that
+    /// is another place than its name: `/home` can be a link to `/srv/home`.
+    fn shows_led(
+        &self,
+        source: &str,
+        mut paths: impl Iterator<Item = String>,
+    ) -> Result<bool, Refusal> {
+        paths.try_fold(false, |shown, path| {
+            let real = leads_to(&self.fs_root.join(path.trim_start_matches('/')))
+                .or(refuse(reason::HOST_UNREADABLE))?;
+            // Without the directory `/` is in, in tests.
+            let real = match Path::new(&real).strip_prefix(self.fs_root) {
+                Ok(rest) => format!("/{}", rest.display()),
+                Err(_) => real,
+            };
+            Ok(shown || (real != path && self.mounts.shows(source, &real)))
+        })
+    }
+
     /// Refuses when a file the installer wrote has a second name: a check by
     /// name and place could then miss it. (The installer makes files with one
     /// link, and only root can add one.)
@@ -522,13 +543,19 @@ impl Host for HostFs<'_> {
                 .lists
                 .iter()
                 .any(|l| names.iter().any(|n| l.covers(n) || l.reaches_under(n)))
+            || self.shows_led(
+                source,
+                self.lists
+                    .iter()
+                    .flat_map(ProtectedList::literal_paths)
+                    .chain(self.written.iter().cloned()),
+            )?
         {
             return refuse(reason::MOUNT_PROTECTED);
         }
-        if FORBIDDEN_ROOTS
-            .iter()
-            .chain(self.own_dirs)
-            .any(|d| self.mounts.shows(source, d))
+        let system = || FORBIDDEN_ROOTS.iter().chain(self.own_dirs);
+        if system().any(|d| self.mounts.shows(source, d))
+            || self.shows_led(source, system().map(|d| (*d).to_owned()))?
         {
             return refuse(reason::MOUNT_SYSTEM);
         }

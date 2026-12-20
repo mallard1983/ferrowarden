@@ -33,8 +33,6 @@ pub(crate) const MAX_FILES: usize = 20_000;
 /// The most entries of directories one call looks at.
 const MAX_ENTRIES: usize = 2_000_000;
 const MAX_DEPTH: usize = 64;
-/// The longest name of a file, in bytes.
-const MAX_NAME: usize = 255;
 /// The most files of a library directory that are open at once.
 const OPEN_AT_ONCE: usize = 128;
 /// All files must have been looked at within this.
@@ -128,29 +126,12 @@ fn join(dir: &str, name: &str) -> String {
     format!("{}/{name}", dir.trim_end_matches('/'))
 }
 
-/// Whether looking for `path` failed because nothing is there, so nothing can
-/// be another name of it.
-fn is_nowhere(e: &std::io::Error, path: &str) -> bool {
-    match e.raw_os_error() {
-        Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP) => true,
-        // Nor can there be a file whose name is longer than names can be. One
-        // such line must not stop every read of the host.
-        Some(libc::ENAMETOOLONG) => path.split('/').any(|name| name.len() > MAX_NAME),
-        _ => false,
-    }
-}
-
-/// The path each of `places` leads to, without those that are not there.
+/// The path each of `places` leads to ([`fsx::leads_to`]).
 pub(crate) fn led_to(places: &[String]) -> Result<Vec<String>, Refusal> {
-    let mut out = Vec::new();
-    for path in places {
-        match std::fs::canonicalize(path) {
-            Ok(p) => out.push(p.into_os_string().into_string().map_err(unreadable)?),
-            Err(e) if is_nowhere(&e, path) => {}
-            Err(e) => return Err(unreadable(e)),
-        }
-    }
-    Ok(out)
+    places
+        .iter()
+        .map(|path| fsx::leads_to(Path::new(path)).map_err(unreadable))
+        .collect()
 }
 
 /// What no read may show, under any name.
@@ -161,6 +142,9 @@ pub(crate) struct Guard<'a> {
     /// What this host keeps from every read, with all that is under it
     /// ([`super::vaults`]): each path, and where it leads if it is a link.
     places: BTreeSet<String>,
+    /// Where every other protected path that names one file or directory, and
+    /// each of [`NEVER`], leads: that is kept with all that is under it too.
+    led: BTreeSet<String>,
     mounts: &'a Mounts,
     /// The protected files and directories that are there now.
     inodes: HashSet<(u64, u64)>,
@@ -177,24 +161,27 @@ impl<'a> Guard<'a> {
     ) -> Result<Self, Refusal> {
         use std::os::unix::fs::MetadataExt as _;
 
-        // Each place is followed once, so what is kept by name and what is
+        // Each path is followed once, so what is kept by name and what is
         // kept by its inode are the same, whatever becomes of a link.
         let mut kept: BTreeSet<String> = places.iter().cloned().collect();
         let real = led_to(places)?;
         kept.extend(real.iter().cloned());
 
-        let mut inodes = HashSet::new();
-        let literal = lists.iter().flat_map(ProtectedList::literal_paths);
-        let all = literal
+        let named: Vec<String> = lists
+            .iter()
+            .flat_map(ProtectedList::literal_paths)
             .chain(written.iter().cloned())
-            .chain(real)
-            .chain(NEVER.iter().map(|n| (*n).to_owned()));
-        for path in all {
-            match std::fs::metadata(&path) {
+            .chain(NEVER.iter().map(|n| (*n).to_owned()))
+            .collect();
+        let led: BTreeSet<String> = led_to(&named)?.into_iter().collect();
+
+        let mut inodes = HashSet::new();
+        for path in real.iter().chain(&led) {
+            match std::fs::metadata(path) {
                 Ok(md) => {
                     inodes.insert((md.dev(), md.ino()));
                 }
-                Err(e) if is_nowhere(&e, &path) => {}
+                Err(e) if fsx::is_nowhere(&e, Path::new(path)) => {}
                 Err(e) => return Err(unreadable(e)),
             }
         }
@@ -202,6 +189,7 @@ impl<'a> Guard<'a> {
             lists,
             written: written.iter().map(String::as_str).collect(),
             places: kept,
+            led,
             mounts,
             inodes,
             layers,
@@ -222,6 +210,9 @@ impl<'a> Guard<'a> {
         self.lists.iter().any(|l| l.covers(path))
             || self.written.contains(path)
             || self.places.iter().any(|p| at_or_under(path, p))
+            || Path::new(path)
+                .ancestors()
+                .any(|a| a.to_str().is_some_and(|a| self.led.contains(a)))
             || NEVER.iter().any(|n| at_or_under(path, n))
     }
 

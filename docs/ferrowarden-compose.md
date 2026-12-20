@@ -156,7 +156,7 @@ If the containers are gone already, do the same and run `up`.
 
 A source may not
 
-- be, hold or lie in a protected path, under any name that the host's mounts give it (`mount_protected`), nor a system directory or one of the helper's own (`mount_system`);
+- be, hold or lie in a protected path, under any name that the host's mounts give it (`mount_protected`), nor a system directory or one of the helper's own (`mount_system`). A path that goes through a link counts where it leads too: with `/home` a link to `/srv/home`, no source may be in `/srv/home`. A pattern with a wildcard is only matched against names, so write it for the real path;
 - be named by a systemd unit, a cron entry or a sudoers entry (`mount_run_by_system`). This is a search for the path in those files, so a comment counts;
 - lie inside a directory that another mount lets a container write to (`mount_in_writable_mount`): a process there could put a link in its place. Every container that is there counts, running or stopped: those of other projects, and those of this project's earlier versions, which run on until Compose has replaced them (an `up` that was cut short can leave some too). So a version that binds a directory inside one the running version can write to, or that can write to one that holds a directory the running version binds, is refused until a `down`. A version that keeps the directories of the last one isn't;
 - hold a registered input, of this project or another, unless it is read-only (`mount_covers_input`). `up` is refused with the same reason while a container of another project or of an earlier version of this one, running or stopped, can write to one of this project's inputs;
@@ -169,7 +169,7 @@ The look at every file (`mount_changeable_by_run_user`, `mount_special_file`, `m
 
 Before every action, and as a call of its own with `--recheck`, the helper looks at every generation that has containers, of every project. It removes the containers, running or stopped, of each one that would now be refused because
 
-- a protected path is now in, above or under one of its bind sources, or
+- a protected path, or what a link in one leads to, is now in, above or under one of its bind sources (so don't protect a path in a directory where someone you don't trust can make a link), or
 - the source of one of its writable binds, a mount under it, or another name of its files, is no longer `nosuid`, or
 - a bind source, or a directory above it, is a link now (`mount_source_unsafe`), or someone other than root can change a directory above it (`mount_parent_not_root`). Each source is walked to again without following a link. One that is gone is left alone, since only root could put something in its place, or
 - a file it was made from has become protected since, or is protected and no longer one that Ferrowarden wrote. This is judged by the host and port that the generation's own `up` or `pull` ticket named, which the generation records, and not by those of the ticket of the call that rechecks: one machine listed under two host names would otherwise lose a generation to a recheck made through the other name. A generation record without a host (made by a build from before this field) cannot be read, and is treated as any unreadable record is: nothing is removed by it, the call ends with the fault once the others are checked.

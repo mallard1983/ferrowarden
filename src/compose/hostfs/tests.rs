@@ -130,6 +130,41 @@ fn a_directory_of_the_project_passes() {
 }
 
 #[test]
+fn what_is_kept_is_kept_where_a_link_leads_too() {
+    let mut t = Tree::new();
+    t.dir("/srv/app/homes/ann");
+    t.dir("/srv/app/keys/deep");
+    let sources = ["/srv/app/homes", "/srv/app/homes/ann"];
+    let keys = ["/srv/app/keys", "/srv/app/keys/deep"];
+    for source in sources.iter().chain(&keys) {
+        assert!(t.bind(source, true).is_ok(), "{source}");
+    }
+    // A system directory that is a link, as `/home` is on some hosts.
+    symlink(t.at("/srv/app/homes"), t.at("/home")).unwrap();
+    // A protected path through one, and one that nobody has made yet.
+    symlink(t.at("/srv/app/keys"), t.at("/keys")).unwrap();
+    for running in [false, true] {
+        t.running = running;
+        for source in sources {
+            t.refused(source, reason::MOUNT_SYSTEM);
+        }
+        for path in ["/keys", "/keys/deep/later"] {
+            let text = format!(r#"{{"protected":["{path}"]}}"#);
+            t.lists = vec![ProtectedList::parse(text.as_bytes()).unwrap()];
+            for source in keys {
+                t.refused(source, reason::MOUNT_PROTECTED);
+            }
+        }
+        t.lists.clear();
+        t.written.push("/keys/deep/file".into());
+        t.refused(keys[1], reason::MOUNT_PROTECTED);
+        t.written.pop();
+        assert!(t.bind(keys[1], true).is_ok());
+        assert!(t.bind("/srv/app/data", true).is_ok());
+    }
+}
+
+#[test]
 fn a_writable_bind_must_be_nosuid_and_so_must_every_mount_under_it() {
     let mut t = Tree::new();
     t.dir("/srv/app/data/disk");
