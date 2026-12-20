@@ -48,6 +48,51 @@ fn compiled_patterns() -> &'static [(Regex, &'static str)] {
     })
 }
 
+/// Where a credential shape begins that the end of `bytes` cuts off. Three of
+/// [`SCRUB_PATTERNS`] match only when their end is there: the closing quote of
+/// a member's value, the `@` of a URL and the last line of a private key. Text
+/// that stops before that holds the front of the value, and none of them finds
+/// it. The others match a value that is cut off too.
+pub(crate) fn cut_off_at(bytes: &[u8]) -> Option<usize> {
+    static OPEN: OnceLock<regex::bytes::Regex> = OnceLock::new();
+    OPEN.get_or_init(|| {
+        // `(?-u)`: a cut can also leave half a character.
+        regex::bytes::Regex::new(concat!(
+            r#"(?is-u)(?:"#,
+            r#""(?:api_?key|api_?token|secret|password|passwd|access_token|auth_token|private_key)""#,
+            // An escaped quote does not end the value.
+            r#"\s*:\s*"(?:\\.|[^"\\])*\\?"#,
+            r#"|https?://[^:@/\s]+:[^@/\s]*"#,
+            r#")\z"#,
+        ))
+        .expect("the pattern compiles")
+    })
+    .find(bytes)
+    .map(|m| m.start())
+    .into_iter()
+    .chain(open_private_key(bytes))
+    .min()
+}
+
+/// Where the last private key block of `bytes` begins, when it has no end.
+fn open_private_key(bytes: &[u8]) -> Option<usize> {
+    static EDGE: OnceLock<regex::bytes::Regex> = OnceLock::new();
+    let edge = EDGE.get_or_init(|| {
+        regex::bytes::Regex::new(r"(?-u)-----(BEGIN|END) [A-Z ]*PRIVATE KEY-----")
+            .expect("the pattern compiles")
+    });
+    let mut open = None;
+    for found in edge.captures_iter(bytes) {
+        let begins = found.get(1).is_some_and(|m| m.as_bytes() == b"BEGIN");
+        open = match (begins, open) {
+            (true, None) => found.get(0).map(|m| m.start()),
+            (true, already) => already,
+            (false, _) => None,
+        };
+    }
+    open
+}
+
 /// `s` with the hex digits of every `%XX` escape in lower case (`%2F` ->
 /// `%2f`): servers are not bound to the upper case `urlencoding` writes.
 fn lower_percent_hex(s: &str) -> String {

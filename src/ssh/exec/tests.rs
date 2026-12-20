@@ -1119,6 +1119,47 @@ async fn a_run_that_used_a_card_has_card_shapes_scrubbed_from_its_output() {
     assert!(outcome.stdout.body.contains("cvv=123"));
 }
 
+/// A credential nobody told Ferrowarden of, cut off before the mark that its
+/// shape ends with, is held back like the front of a known one.
+#[test]
+fn a_credential_shape_that_is_cut_off_is_held_back() {
+    let value = crate::test_values::random_secret();
+    let half = &value[..value.len() / 2];
+    for front in [
+        format!(r#"{{"user":"me","api_key":"{half}"#),
+        format!(r#"{{"Password" : "{half}"#),
+        // The escaped quote is not the end of it, nor is a lone backslash.
+        format!(r#"{{"secret":"a-longer-start\"{half}"#),
+        format!(r#"{{"secret":"{half}\"#),
+        format!("fetching https://me:{half}"),
+        format!("-----BEGIN EC PRIVATE KEY-----\n{half}"),
+        format!("-----BEGIN PRIVATE KEY-----\n{half}\n-----END PRIV"),
+    ] {
+        let text = format!("a line before\n{front}");
+        let (stream, cut) = render_cut_short(text.as_bytes(), true, &[], &cut_opts(false));
+        assert!(!stream.body.contains(half), "{}", front.len());
+        assert!(
+            stream.body.starts_with("a line before\n"),
+            "{}",
+            front.len()
+        );
+        assert!(cut);
+    }
+    // Half a character at the cut changes nothing.
+    let mut bytes = format!(r#"{{"api_key":"{half}"#).into_bytes();
+    bytes.push(0xc3);
+    assert_eq!(cut_off_at(&bytes), Some(1));
+    // What is whole stays, and the scrubber sees to it.
+    for whole in [
+        r#"{"api_key":"0123456789", "n": 1"#,
+        r#"{"user":"someone"#,
+        "see https://example.com/a:b",
+        "-----BEGIN PRIVATE KEY-----\nx\n-----END PRIVATE KEY-----\nafter",
+    ] {
+        assert_eq!(cut_off_at(whole.as_bytes()), None, "{whole}");
+    }
+}
+
 #[test]
 fn a_card_run_cut_short_by_its_time_limit_is_withheld() {
     let (stream, cut) = render_cut_short(b"exp_month=07 cvv=12", true, &[], &cut_opts(true));

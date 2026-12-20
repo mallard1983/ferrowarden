@@ -55,7 +55,7 @@ use super::targets::Target;
 use super::{connect, Negotiated, Params, SshError, TargetClass};
 use crate::error::FerroError;
 use crate::proxy::scrub::{
-    cards, scrub_bytes_with, scrub_json_body, scrub_response_with, variants, Secret,
+    cards, cut_off_at, scrub_bytes_with, scrub_json_body, scrub_response_with, variants, Secret,
 };
 use crate::proxy::substitute::{substitute_str, Budget, ResolvedValues, SessionValues};
 use crate::redact::RedactSet;
@@ -839,10 +839,11 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 const ROLLBACK_BUDGET: usize = 1 << 20;
 
 /// How much of a stream that the time limit cut off can be given out: all of
-/// it but what might be the beginning of a secret, and but any secret that
-/// runs across the end of what would be given out.
+/// it but what might be the beginning of a secret or of a credential shape
+/// ([`cut_off_at`]), and but any secret that runs across the end of what would
+/// be given out.
 ///
-/// Both are decided on the same uncut stream. Taken apart they leak: for the
+/// The first and the last are decided on the same uncut stream. Taken apart they leak: for the
 /// secret `abcdabcd`, a stream that ends with all of it also ends with its own
 /// first half, the tail is cut there, and what is left ends in half a secret
 /// that the scrubber cannot match. So where a whole secret starts before the
@@ -857,6 +858,9 @@ fn releasable_len(bytes: &[u8], secrets: &[Secret<'_>]) -> Option<usize> {
     let forms: Vec<Zeroizing<String>> = secrets.iter().flat_map(|s| variants(s.value)).collect();
     let mut budget = ROLLBACK_BUDGET;
     let mut cut = bytes.len() - partial_secret_tail(bytes, secrets);
+    if let Some(start) = cut_off_at(bytes) {
+        cut = cut.min(start);
+    }
     loop {
         let mut earliest = cut;
         for form in &forms {
