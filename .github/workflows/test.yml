@@ -48,10 +48,10 @@ jobs:
         run: cargo fmt --check
 
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Run unit tests
-        run: cargo test --bins
+        run: cargo test --locked --bins
 
       # The whole `ferrowarden-compose` helper, as root, with the real Docker
       # Compose and a Docker daemon of its own, in a throwaway container. A
@@ -260,14 +260,14 @@ jobs:
           rm -f target/integration-secrets.txt
           set -a; source .env.test; set +a
           export FERROWARDEN_KEEP_GATE_SECRETS=1
-          cargo test --test integration -- --nocapture --test-threads=1
+          cargo test --locked --test integration -- --nocapture --test-threads=1
 
       # ferrowarden-mcp (docs/mcp.md): the real binary over stdio against the
       # same stack.
       - name: Run MCP integration tests
         run: |
           set -a; source .env.test; set +a
-          cargo test --test mcp -- --nocapture --test-threads=1
+          cargo test --locked --test mcp -- --nocapture --test-threads=1
 
       # The SSH end-to-end suite (docs/cicd.md, "The SSH target and its
       # end-to-end suite"): the real Ferrowarden, a real sshd and the real
@@ -276,7 +276,7 @@ jobs:
       - name: Run SSH end-to-end tests
         run: |
           set -a; source .env.test; set +a
-          cargo test --test ssh -- --nocapture --test-threads=1
+          cargo test --locked --test ssh -- --nocapture --test-threads=1
 
       # Secret gate: no seeded secret value, agent key, admin key, master
       # password, Vaultwarden API key, session token or generated password
@@ -420,12 +420,12 @@ jobs:
           rm -f target/integration-secrets.txt
           set -a; source .env.test; set +a
           export FERROWARDEN_KEEP_GATE_SECRETS=1
-          cargo test --test integration -- --nocapture --test-threads=1
+          cargo test --locked --test integration -- --nocapture --test-threads=1
 
       - name: Run MCP integration tests
         run: |
           set -a; source .env.test; set +a
-          cargo test --test mcp -- --nocapture --test-threads=1
+          cargo test --locked --test mcp -- --nocapture --test-threads=1
 
       # The SSH end-to-end suite (docs/cicd.md): the same tests as the native
       # job runs, through ferrowarden-kv and the KV secrets that hold the two
@@ -433,7 +433,7 @@ jobs:
       - name: Run SSH end-to-end tests
         run: |
           set -a; source .env.test; set +a
-          cargo test --test ssh -- --nocapture --test-threads=1
+          cargo test --locked --test ssh -- --nocapture --test-threads=1
 
       # The KV instance's log, event file and metrics, searched for the root
       # token, the unseal key, the role ID and secret ID, the agent key and

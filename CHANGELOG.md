@@ -21,6 +21,7 @@ All notable changes to this project are documented here. The format is based on 
 - **Blocked requests or failed sign-ins could silence the vault and system alerts.** They shared the hourly notification limit with everything else, so an agent, or somebody guessing keys from many addresses, could use it up. Blocked forwards and failed sign-ins now have an hourly budget of their own each, as refused SSH commands had: a quarter of `notify.max_per_hour` ([notifications.md](docs/notifications.md#rate-limiting)).
 - **The event after a cut-off line was lost.** After a crash or a full disk the events file could end in the middle of a line, and the next event was joined to it. The line is ended first now.
 - **Syslog over TCP and TLS lost events with no error after the collector closed the connection**, as it does when it restarts. Ferrowarden now looks for a close before each event and reconnects. What can still be lost uncounted is in [events.md](docs/events.md#how-events-travel).
+- **The release checks had gaps.** A release is refused when its tag doesn't point at the commit that is built. The weekly audit reads cargo-audit's count instead of looking for a word that is in every run's output, so a failed run no longer opens an issue. The tests and the `Dockerfile` build with `--locked`. `THIRD-PARTY-LICENSES` has the notices of Rust's standard library and of musl, which are linked into the programs. [verifying-releases.md](docs/verifying-releases.md) says that the provenance alone doesn't show that the maintainer signed a release.
 
 ### Upgrading
 

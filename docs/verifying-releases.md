@@ -2,7 +2,7 @@
 
 Ferrowarden sits between your agents and your credentials, so you should not have to take a release on trust. This page is for anyone who installs it. It shows how to check, with public tools, that a release is what it says it is: the source was tagged by the maintainer, and the binaries were built from that tag by this repository's release workflow, from the dependencies the SBOM lists.
 
-Each check is independent. Do the ones that match how you install:
+The checks show different things, and one doesn't stand in for another: the tag's signature shows that the maintainer released this source, the provenance shows that an archive was built from a tag. Do the ones that match how you install:
 
 | You install by | Check |
 |---|---|
@@ -16,8 +16,8 @@ What these checks prove, and what they do not, is at the [end of the page](#what
 
 A release `vX.Y.Z` is:
 
-- **A signed, annotated git tag** `vX.Y.Z` on the commit it was built from. The release workflow refuses to build from a tag that is not signed by one of the maintainer's signing keys on GitHub (`verify-tag` in `.github/workflows/release.yml`).
-- **Archives** `ferrowarden-X.Y.Z-<target>.tar.gz` (`.zip` on Windows) for Linux x86_64 and aarch64, macOS on Apple silicon and Windows x86_64. Each holds `ferrowarden`, `ferrowarden-mcp`, `LICENSE`, `THIRD-PARTY-LICENSES` and `README.md`. `LICENSE` is Ferrowarden's own; `THIRD-PARTY-LICENSES` is the notice of every crate the programs are built from (their MIT, Apache-2.0, BSD and other permissive licences ask for it to travel with the binaries), written for that archive's target by [`cargo about`](https://github.com/EmbarkStudios/cargo-about) from `Cargo.lock` with the accepted list of `about.toml`, which is the list of `deny.toml`.
+- **A signed, annotated git tag** `vX.Y.Z` on the commit it was built from. The release workflow refuses to build from a tag that is not signed by one of the maintainer's signing keys on GitHub (`verify-tag` in `.github/workflows/release.yml`), or whose commit isn't the one the run was started for.
+- **Archives** `ferrowarden-X.Y.Z-<target>.tar.gz` (`.zip` on Windows) for Linux x86_64 and aarch64, macOS on Apple silicon and Windows x86_64. Each holds `ferrowarden`, `ferrowarden-mcp`, `LICENSE`, `THIRD-PARTY-LICENSES` and `README.md`. `LICENSE` is Ferrowarden's own; `THIRD-PARTY-LICENSES` is the notice of every crate the programs are built from (their MIT, Apache-2.0, BSD and other permissive licences ask for it to travel with the binaries), written for that archive's target by [`cargo about`](https://github.com/EmbarkStudios/cargo-about) from `Cargo.lock` with the accepted list of `about.toml`, which is the list of `deny.toml`. It ends with the notices of what the compiler links in besides the crates: Rust's standard library and, in the Linux host programs, the musl C library.
 - **Host archives** `ferrowarden-host-X.Y.Z-<target>.tar.gz` for Linux x86_64 and aarch64 (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`): the programs an SSH target runs, `ferrowarden-exec`, `ferrowarden-install`, `ferrowarden-compose` and, from v0.6.0, `ferrowarden-read`, statically linked, with `LICENSE`, `THIRD-PARTY-LICENSES` (for the host target) and `README.md` (the host requirements, Linux 6.12 or later with Landlock, are in [ferrowarden-exec.md](ferrowarden-exec.md)). They are checked exactly as the other archives are.
 - **Host packages** `ferrowarden-host_X.Y.Z_<arch>.deb` for `amd64` and `arm64`: the same programs as the host archive, in the places and with the modes [ferrowarden-exec.md](ferrowarden-exec.md#installing-the-host-programs-the-deb) lists, and the directories they keep their state in, and the third-party notices at the end of the package's `copyright` file, `/usr/share/doc/ferrowarden-host/copyright` (the one file of `/usr/share/doc` that minimal images keep). The package makes no user and writes no sudoers entry. They are checked exactly as the archives are.
 - **`SHA256SUMS`**: the SHA-256 of each archive and package.
@@ -87,6 +87,8 @@ gh attestation verify ferrowarden-X.Y.Z-<target>.tar.gz \
 
 This checks a Sigstore signature that GitHub Actions made when the release workflow ran: the archive was built by `release.yml` in this repository, from the tag `vX.Y.Z`. An archive built anywhere else, or by another workflow, or from another ref, fails. The output names the commit; it should be the one the tag points at (`git rev-parse vX.Y.Z^{commit}`).
 
+**This alone does not show that the maintainer signed the release.** The workflow checks the tag's signature before it builds, but the workflow is itself a file in the tagged commit. Somebody who can push a tag to the repository could push one whose `release.yml` leaves that check out, and the provenance of what it builds would verify. So check [the tag's signature](#1-the-tag-is-signed-by-the-maintainer) too, against the fingerprint on this page, and that the commit in the provenance is the one that tag points at.
+
 A `.deb` is checked the same way: `sha256sum --check` as above, and `gh attestation verify ferrowarden-host_X.Y.Z_<arch>.deb` with the same options. To look inside a package before you install it, `dpkg-deb -I ferrowarden-host_X.Y.Z_<arch>.deb` shows its control data (and the `postinst` script is listed there), and `dpkg-deb -c` lists every file with its owner and mode.
 
 ## 3. The SBOM lists what the release is built from
@@ -115,6 +117,7 @@ Feed it to the scanner you use (for example `grype sbom:verified-sbom.cdx.json`,
 
 **It does not prove:**
 
+- **That the maintainer signed the release, if you checked only the provenance.** See [above](#2-the-archive-matches-the-release-and-was-built-by-the-workflow): only the tag's signature shows that.
 - **That the code is free of bugs or safe.** The checks show where the code came from, not what it does. That is what the source, the tests, the reviews and the [security documentation](security.md) are for.
 - **That GitHub is honest.** The provenance is signed by GitHub Actions' identity; you trust GitHub's runners and its Sigstore signing as you trust any CI. The tag signature does not depend on GitHub: it is checked against the maintainer's key, and GitHub only publishes that key.
 - **That the build is reproducible.** Rebuilding the same tag yourself gives working binaries, but not yet byte-for-byte the same ones (timestamps and paths differ). A reproducible build is a goal, not a feature.

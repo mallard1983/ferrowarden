@@ -30,7 +30,7 @@ COPY Cargo.toml Cargo.lock ./
 # The manifest also declares the ferrowarden-mcp binary (docs/mcp.md), so a
 # stub for it must exist; only the proxy binary is built and shipped here.
 RUN mkdir -p src/bin && echo "fn main() {}" > src/main.rs && echo "fn main() {}" > src/bin/ferrowarden-mcp.rs
-RUN cargo build --release --bin ferrowarden
+RUN cargo build --release --locked --bin ferrowarden
 RUN rm -r src
 
 # Build the actual application
@@ -42,7 +42,7 @@ COPY templates ./templates
 COPY docs/openapi.yaml ./docs/openapi.yaml
 # Touch main.rs so cargo knows to recompile (the dummy above changed mtime)
 RUN touch src/main.rs
-RUN cargo build --release --bin ferrowarden
+RUN cargo build --release --locked --bin ferrowarden
 
 # The few files the runtime image needs besides the binary. UID/GID are pinned
 # to 999 (what --system assigned in earlier images, so existing volumes stay

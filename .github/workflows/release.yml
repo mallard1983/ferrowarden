@@ -9,7 +9,8 @@
 #
 #   push of a tag v*     the tag's signature is checked against the signing
 #                        keys on the repository owner's GitHub profile (an
-#                        unsigned tag, or one signed by another key, stops the
+#                        unsigned tag, one signed by another key, or one that
+#                        doesn't point at the commit this run builds, stops the
 #                        release); a dependency audit of Cargo.lock (a known
 #                        vulnerability stops the release); then build, checksums, an SBOM, provenance
 #                        and SBOM attestations, and an upload to a draft
@@ -82,7 +83,16 @@ jobs:
           printf '%s\n' "$keys" | sed 's/^/* /' > "$RUNNER_TEMP/allowed_signers"
           git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile="$RUNNER_TEMP/allowed_signers" \
             verify-tag "refs/tags/${TAG}"
-          echo "${TAG} is signed by a signing key of ${OWNER}"
+          # The other jobs build $GITHUB_SHA, the commit this run was started
+          # for. A tag that was moved after the push (or another signed tag
+          # put in its place) is not the one they build from.
+          commit="$(git rev-parse --verify "refs/tags/${TAG}^{commit}")"
+          built="$(git rev-parse --verify "${GITHUB_SHA}^{commit}")"
+          if [ "$commit" != "$built" ]; then
+            echo "::error::${TAG} points at ${commit}, but this run builds ${built}"
+            exit 1
+          fi
+          echo "${TAG} (${commit}) is signed by a signing key of ${OWNER}"
 
   # ── Dependency audit ─────────────────────────────────────────────────────────
   # `cargo audit` checks Cargo.lock against the RustSec advisory database. A
@@ -207,6 +217,8 @@ jobs:
           cargo about generate --locked --fail --config about.toml --target "$TARGET" \
             --output-file THIRD-PARTY-LICENSES packaging/third-party-licenses.hbs
           test -s THIRD-PARTY-LICENSES
+          # What Cargo.lock doesn't name: the standard library and musl.
+          scripts/append-runtime-notices.sh "$TARGET" THIRD-PARTY-LICENSES
 
       # The crates this build uses, for the SBOM job: `cargo tree` applies
       # features (the build's own: the defaults) and resolves the target's
@@ -378,6 +390,8 @@ jobs:
           cargo about generate --locked --fail --config about.toml --target "$TARGET" \
             --output-file THIRD-PARTY-LICENSES packaging/third-party-licenses.hbs
           test -s THIRD-PARTY-LICENSES
+          # What Cargo.lock doesn't name: the standard library and musl.
+          scripts/append-runtime-notices.sh "$TARGET" THIRD-PARTY-LICENSES
 
       - name: List the crates this build uses
         shell: bash

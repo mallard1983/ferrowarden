@@ -99,8 +99,8 @@ install -d -m 0755 "${pkg}/usr/share/doc/ferrowarden-host"
   echo
   cat "${root}/LICENSE"
   echo
-  echo "The programs are statically linked and include the crates below,"
-  echo "under their own licences:"
+  echo "The programs are statically linked and include the crates and"
+  echo "libraries below, under their own licences:"
   echo
   cat "$notices"
 } > "${pkg}/usr/share/doc/ferrowarden-host/copyright"
