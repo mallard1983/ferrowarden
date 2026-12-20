@@ -352,6 +352,17 @@ fn a_writable_mount_holds_nothing_the_system_runs() {
         Some(reason::MOUNT_RUN_BY_SYSTEM)
     );
     assert!(t.bind("/srv/app/data", true).is_ok());
+    // A unit that leads to a file of the kernel's is not read.
+    std::fs::remove_file(&unit).unwrap();
+    symlink("/proc/version", &unit).unwrap();
+    assert_eq!(
+        t.bind("/srv/app/data", false).err(),
+        Some(reason::HOST_UNREADABLE)
+    );
+    // A masked one says nothing.
+    std::fs::remove_file(&unit).unwrap();
+    symlink("/dev/null", &unit).unwrap();
+    assert!(t.bind("/srv/app/data", false).is_ok());
 }
 
 #[test]

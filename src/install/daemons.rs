@@ -14,6 +14,12 @@
 //! * `fd://` is a socket handed over by systemd. The running `dockerd`'s own
 //!   descriptors say which: the listening, path-bound unix sockets among them
 //!   (their inodes looked up in `/proc/net/unix`). None found is "unknown".
+//! * Any program can call itself `dockerd` and have any command line, so a
+//!   `--config-file` is opened only for a daemon of the host: one whose every
+//!   uid is root's and that is in this program's mount namespace, where the
+//!   path means the same file. Of any other process (a rootless daemon, one in
+//!   a container, a program that only has the name) it is "unknown", and the
+//!   file is not touched.
 //! * `tcp://` and anything else that is not a unix socket cannot be asked
 //!   here, and neither can a configuration file that cannot be read: "unknown".
 //!
@@ -83,6 +89,36 @@ fn args_of(cmdline: &[u8]) -> Vec<&[u8]> {
     args
 }
 
+/// Whether the process of the `/proc` directory `dir` is a daemon of the host
+/// itself (see the module comment). What cannot be read is an error: without
+/// root, another user's namespaces cannot.
+fn is_of_the_host(fs: &Fs, proc_root: &Path, dir: &Path) -> Result<bool, Incomplete> {
+    let status = fs
+        .read_plain(&dir.join("status"), FILE_MAX)
+        .map_err(|_| Incomplete)?
+        .ok_or(Incomplete)?;
+    // Real, effective, saved and file system uid. The line has only ASCII,
+    // whatever the name of the process is.
+    let uids = status
+        .split(|b| *b == b'\n')
+        .find_map(|l| l.strip_prefix(b"Uid:"))
+        .and_then(|v| std::str::from_utf8(v).ok())
+        .ok_or(Incomplete)?;
+    let uids: Vec<u32> = uids
+        .split_whitespace()
+        .map(|u| u.parse().map_err(|_| Incomplete))
+        .collect::<Result<_, _>>()?;
+    if uids.len() != 4 || uids.iter().any(|u| *u != fs.trusted_uid()) {
+        return Ok(false);
+    }
+    let namespace = |dir: &Path| {
+        fs.read_link_plain(&dir.join("ns/mnt"))
+            .map_err(|_| Incomplete)?
+            .ok_or(Incomplete)
+    };
+    Ok(namespace(dir)? == namespace(&proc_root.join("self"))?)
+}
+
 /// Every unix socket the daemons name. `net_unix` is the text of
 /// `/proc/net/unix`. Anything that cannot be read or judged is "unknown".
 pub(super) fn find(
@@ -97,7 +133,7 @@ pub(super) fn find(
 
     // The default configuration file.
     let mut default_fd = false;
-    match fs.read_plain(daemon_json, FILE_MAX) {
+    match fs.read_config(daemon_json, FILE_MAX) {
         Ok(None) => {}
         Ok(Some(data)) => {
             for e in json_endpoints(&data).map_err(|_| unknown)? {
@@ -161,7 +197,7 @@ pub(super) fn find(
                 }
                 DockerdArg::ConfigFile(c) => {
                     config_named = true;
-                    if c.first() != Some(&b'/') {
+                    if c.first() != Some(&b'/') || !is_of_the_host(fs, proc_root, &dir)? {
                         return Err(Incomplete);
                     }
                     let path = Path::new(std::ffi::OsStr::new(
@@ -169,7 +205,7 @@ pub(super) fn find(
                     ));
                     // The daemon read its hosts from it: it must be there.
                     let data = fs
-                        .read_plain(path, FILE_MAX)
+                        .read_config(path, FILE_MAX)
                         .map_err(|_| Incomplete)?
                         .ok_or(Incomplete)?;
                     for e in json_endpoints(&data)? {
@@ -265,6 +301,23 @@ mod tests {
                 line.push(0);
             }
             std::fs::write(dir.join("cmdline"), line).unwrap();
+            // A daemon of the host: the trusted user's, in the mount
+            // namespace of this program.
+            self.identity(pid, [self.fs.trusted_uid(); 4], "mnt:[1]");
+            if pid != "self" {
+                self.process("self", "ferrowarden-ins", &[]);
+            }
+        }
+
+        fn identity(&self, pid: &str, uids: [u32; 4], namespace: &str) {
+            let dir = self.root.join("proc").join(pid);
+            let [real, effective, saved, file] = uids;
+            let status = format!("Name:\tx\nUid:\t{real}\t{effective}\t{saved}\t{file}\nGid:\t0\n");
+            std::fs::write(dir.join("status"), status).unwrap();
+            std::fs::create_dir_all(dir.join("ns")).unwrap();
+            let link = dir.join("ns/mnt");
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(namespace, link).unwrap();
         }
 
         fn json(&self, text: &str) {
@@ -407,6 +460,44 @@ mod tests {
         assert_eq!(paths(t.find(HEADER)), [("/e/f.sock".to_owned(), true)]);
         std::fs::write(t.root.join("etc/other.json"), r#"{"hosts": ["tcp://x:1"]}"#).unwrap();
         assert_eq!(t.find(HEADER), Err(reason::MOUNTS_UNKNOWN));
+    }
+
+    /// The file would say where the daemon listens; that it is "unknown"
+    /// shows that it was not read.
+    #[test]
+    fn a_config_file_is_opened_only_for_a_daemon_of_the_host() {
+        let t = tree();
+        std::fs::write(
+            t.root.join("etc/other.json"),
+            r#"{"hosts": ["unix:///e/f.sock"]}"#,
+        )
+        .unwrap();
+        t.process("14", "dockerd", &["--config-file", "/etc/other.json"]);
+        let own = t.fs.trusted_uid();
+        let other = own + 1;
+        let read = [("/e/f.sock".to_owned(), true)];
+        for (uids, namespace, ours) in [
+            ([own; 4], "mnt:[1]", true),
+            // Someone else's, and a set-user-ID program someone else started.
+            ([other; 4], "mnt:[1]", false),
+            ([other, own, own, own], "mnt:[1]", false),
+            // In a container.
+            ([own; 4], "mnt:[2]", false),
+        ] {
+            t.identity("14", uids, namespace);
+            match ours {
+                true => assert_eq!(paths(t.find(HEADER)), read),
+                false => assert_eq!(t.find(HEADER), Err(reason::MOUNTS_UNKNOWN)),
+            }
+        }
+        // What cannot be told is no daemon of the host.
+        for gone in ["14/status", "14/ns/mnt", "self/ns/mnt"] {
+            t.identity("14", [own; 4], "mnt:[1]");
+            t.identity("self", [own; 4], "mnt:[1]");
+            assert_eq!(paths(t.find(HEADER)), read);
+            std::fs::remove_file(t.root.join("proc").join(gone)).unwrap();
+            assert_eq!(t.find(HEADER), Err(reason::MOUNTS_UNKNOWN), "{gone}");
+        }
     }
 
     fn table_line(inode: u64, path: &str) -> String {

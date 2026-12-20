@@ -33,7 +33,7 @@ use super::mountinfo::{at_or_under, Mounts};
 use super::policy::{BindFacts, Host};
 use super::Refusal;
 use crate::install::accounts::RunIds;
-use crate::install::fsx::{acl_grants_write, cstring, errno, fstat, openat};
+use crate::install::fsx::{acl_grants_write, cstring, errno, fstat, openat, read_regular};
 use crate::install::hostconf::FORBIDDEN_ROOTS;
 
 /// The most bytes of one input file: what `write-file` can write.
@@ -43,7 +43,7 @@ const MAX_ENTRIES: usize = 200_000;
 /// The deepest a tree may go.
 const MAX_DEPTH: usize = 64;
 /// The most bytes read of one unit, cron or sudoers file.
-const MAX_SYSTEM_FILE: u64 = 1024 * 1024;
+const MAX_SYSTEM_FILE: usize = 1024 * 1024;
 /// The most unit, cron and sudoers files looked at.
 const MAX_SYSTEM_FILES: usize = 20_000;
 
@@ -467,11 +467,11 @@ impl HostFs<'_> {
         if !md.is_file() {
             return Ok(false);
         }
-        if md.len() > MAX_SYSTEM_FILE {
-            return Err(failed());
-        }
-        let data = std::fs::read(path).map_err(|_| failed())?;
-        Ok(mentions(&data, source))
+        // A unit can be a link into a directory of someone else's, who could
+        // have put another link there: only a file that is kept is opened.
+        Ok(read_regular(path, MAX_SYSTEM_FILE, true)
+            .map_err(|_| failed())?
+            .is_some_and(|data| mentions(&data, source)))
     }
 }
 
