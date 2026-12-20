@@ -128,6 +128,18 @@ fn join(dir: &str, name: &str) -> String {
     format!("{}/{name}", dir.trim_end_matches('/'))
 }
 
+/// Whether looking for `path` failed because nothing is there, so nothing can
+/// be another name of it.
+fn is_nowhere(e: &std::io::Error, path: &str) -> bool {
+    match e.raw_os_error() {
+        Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP) => true,
+        // Nor can there be a file whose name is longer than names can be. One
+        // such line must not stop every read of the host.
+        Some(libc::ENAMETOOLONG) => path.split('/').any(|name| name.len() > MAX_NAME),
+        _ => false,
+    }
+}
+
 /// What no read may show, under any name.
 pub(crate) struct Guard<'a> {
     lists: &'a [ProtectedList],
@@ -152,37 +164,32 @@ impl<'a> Guard<'a> {
     ) -> Result<Self, Refusal> {
         use std::os::unix::fs::MetadataExt as _;
 
+        // Each place is followed once, so what is kept by name and what is
+        // kept by its inode are the same, whatever becomes of a link.
+        let mut kept: BTreeSet<String> = places.iter().cloned().collect();
+        let mut real = Vec::new();
+        for path in places {
+            match std::fs::canonicalize(path) {
+                Ok(p) => real.push(p.into_os_string().into_string().map_err(unreadable)?),
+                Err(e) if is_nowhere(&e, path) => {}
+                Err(e) => return Err(unreadable(e)),
+            }
+        }
+        kept.extend(real.iter().cloned());
+
         let mut inodes = HashSet::new();
         let literal = lists.iter().flat_map(ProtectedList::literal_paths);
         let all = literal
             .chain(written.iter().cloned())
-            .chain(places.iter().cloned())
+            .chain(real)
             .chain(NEVER.iter().map(|n| (*n).to_owned()));
         for path in all {
             match std::fs::metadata(&path) {
                 Ok(md) => {
                     inodes.insert((md.dev(), md.ino()));
                 }
-                // Not there, so nothing can be another name of it.
-                Err(e)
-                    if matches!(
-                        e.raw_os_error(),
-                        Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP)
-                    ) => {}
-                // Nor can there be a file whose name is longer than names can
-                // be. One such line must not stop every read of the host.
-                Err(e)
-                    if e.raw_os_error() == Some(libc::ENAMETOOLONG)
-                        && path.split('/').any(|name| name.len() > MAX_NAME) => {}
+                Err(e) if is_nowhere(&e, &path) => {}
                 Err(e) => return Err(unreadable(e)),
-            }
-        }
-        let mut kept: BTreeSet<String> = places.iter().cloned().collect();
-        for path in places {
-            // What is not there leads nowhere. Anything else that is wrong
-            // with it has been refused above.
-            if let Ok(real) = std::fs::canonicalize(path) {
-                kept.insert(real.into_os_string().into_string().map_err(unreadable)?);
             }
         }
         Ok(Self {

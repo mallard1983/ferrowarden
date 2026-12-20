@@ -63,15 +63,14 @@ chmod 0440 /etc/sudoers.d/read
 run() {
   cargo test --locked --bin ferrowarden-read -- --ignored --test-threads=1 --show-output "$@"
 }
-plain=() with_docker=()
-for filter in "${@:-e2e_}"; do
-  case "$filter" in
-    docker_*) with_docker+=("$filter") ;;
-    *) plain+=("$filter") ;;
-  esac
-done
-[ $# -gt 0 ] || with_docker=(docker_)
-[ ${#plain[@]} -eq 0 ] || run "${plain[@]}" --skip docker_
+tests=$(cargo test --locked -q --bin ferrowarden-read -- --ignored --list "${@:-e2e}" | sed -n 's/: test$//p')
+mapfile -t plain < <(grep -v '::docker_' <<<"$tests")
+mapfile -t with_docker < <(grep '::docker_' <<<"$tests")
+if [ -z "$tests" ]; then
+  echo "no test has such a name" >&2
+  exit 1
+fi
+[ ${#plain[@]} -eq 0 ] || run --exact "${plain[@]}"
 [ ${#with_docker[@]} -gt 0 ] || exit 0
 
 # Last, because a daemon changes the host's firewall and network.
@@ -90,4 +89,4 @@ cp "$image/program" "$image/vault"
 for name in vaultwarden/server:test lab/app:test; do
   tar -C "$image" -c . | docker import - "$name" >/dev/null
 done
-run "${with_docker[@]}"
+run --exact "${with_docker[@]}"

@@ -106,17 +106,29 @@ impl HostReads {
         Ok(out)
     }
 
-    /// How many services of `program` have a line whose directory is there,
-    /// each directory counted once whatever it is called.
+    /// How many services of `program` have a line whose directory is there. One
+    /// that is another line's directory under a second name, or lies inside
+    /// it, is not counted again.
     fn named(&self, program: &str) -> usize {
-        self.services
+        let dirs: Vec<(&str, PathBuf, (u64, u64))> = self
+            .services
             .iter()
-            .filter(|(p, _)| p == program)
-            .filter_map(|(_, dir)| std::fs::metadata(dir).ok())
-            .filter(std::fs::Metadata::is_dir)
-            .map(|md| (md.dev(), md.ino()))
-            .collect::<HashSet<_>>()
-            .len()
+            .filter_map(|(program, dir)| {
+                let real = std::fs::canonicalize(dir).ok()?;
+                let md = std::fs::metadata(&real).ok().filter(|md| md.is_dir())?;
+                Some((program.as_str(), real, (md.dev(), md.ino())))
+            })
+            .collect();
+        dirs.iter()
+            .enumerate()
+            .filter(|(n, (p, real, inode))| {
+                *p == program
+                    && !dirs[..*n].iter().any(|(_, _, i)| i == inode)
+                    && !dirs
+                        .iter()
+                        .any(|(_, r, _)| real != r && real.starts_with(r))
+            })
+            .count()
     }
 }
 
@@ -603,7 +615,8 @@ pub(crate) fn places(
     Ok(places)
 }
 
-/// Adds the other names each place, or a part of it, has now. A volume can be unmounted before
+/// Adds the other names each place, what is mounted below it, and their parts
+/// have now. A volume can be unmounted before
 /// the files are looked at, and then nothing tells any more that another
 /// mount shows the same files.
 fn with_other_names(mut places: Vec<String>, mounts: &Mounts) -> Result<Vec<String>, Refusal> {
@@ -611,7 +624,7 @@ fn with_other_names(mut places: Vec<String>, mounts: &Mounts) -> Result<Vec<Stri
     for place in &places {
         names.extend(
             mounts
-                .elsewhere(place)
+                .names(place)
                 .ok_or(Refusal(reason::HOST_UNREADABLE))?,
         );
     }

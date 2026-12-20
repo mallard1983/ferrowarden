@@ -53,6 +53,9 @@ fn a_directory_is_counted_when_it_is_there() {
     assert_eq!(named(&["a", "b"]), 2);
     assert_eq!(named(&["a", "missing", "file", "link"]), 1);
     assert_eq!(named(&["b", "link"]), 2);
+    // Inside another line's directory, which a link hides from the parser.
+    std::fs::create_dir(format!("{top}/a/in")).unwrap();
+    assert_eq!(named(&["link", "a/in"]), 1);
     let one = HostReads::parse(&format!("service vault {top}/a")).unwrap();
     assert_eq!(one.named("bao"), 0);
 }
@@ -154,12 +157,21 @@ fn where_a_volume_is() {
 fn a_place_keeps_the_names_it_had() {
     let mounts = Mounts::parse(
         b"1 0 8:1 / / rw - ext4 x rw\n2 1 0:50 / /d/nas rw - nfs4 x rw\n\
-          3 1 0:50 / /srv/mirror rw - nfs4 x rw\n4 1 0:50 /sub /srv/part rw - nfs4 x rw\n",
+          3 1 0:50 / /srv/mirror rw - nfs4 x rw\n4 1 0:50 /sub /srv/part rw - nfs4 x rw\n\
+          5 1 8:2 / /srv/a/disk rw - ext4 y rw\n6 1 8:2 /sub /srv/read rw - ext4 y rw\n\
+          7 1 8:3 / /srv/other rw - ext4 z rw\n",
     )
     .unwrap();
     assert_eq!(
         with_other_names(vec!["/d/nas".into(), "/srv/a".into()], &mounts).unwrap(),
-        ["/d/nas", "/srv/a", "/srv/mirror", "/srv/part"]
+        [
+            "/d/nas",
+            "/srv/a",
+            "/srv/a/disk",
+            "/srv/mirror",
+            "/srv/part",
+            "/srv/read"
+        ]
     );
 }
 
