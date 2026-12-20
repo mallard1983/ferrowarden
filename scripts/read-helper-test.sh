@@ -61,13 +61,16 @@ chmod 0440 /etc/sudoers.d/read
 run() {
   cargo test --locked --bin ferrowarden-read -- --ignored --test-threads=1 --show-output "$@"
 }
-case "${1:-}" in
-  docker_*) ;;
-  *) run "${@:-e2e_}" ;;
-esac
-if [ $# -gt 0 ] && [[ "$1" != docker_* ]]; then
-  exit 0
-fi
+plain=() with_docker=()
+for filter in "${@:-e2e_}"; do
+  case "$filter" in
+    docker_*) with_docker+=("$filter") ;;
+    *) plain+=("$filter") ;;
+  esac
+done
+[ $# -gt 0 ] || with_docker=(docker_)
+[ ${#plain[@]} -eq 0 ] || run "${plain[@]}" --skip docker_
+[ ${#with_docker[@]} -gt 0 ] || exit 0
 
 # Last, because a daemon changes the host's firewall and network.
 socket=/run/docker.sock
@@ -85,4 +88,4 @@ cp "$image/program" "$image/vault"
 for name in vaultwarden/server:test lab/app:test; do
   tar -C "$image" -c . | docker import - "$name" >/dev/null
 done
-run "${@:-docker_}"
+run "${with_docker[@]}"

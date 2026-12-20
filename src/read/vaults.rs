@@ -541,6 +541,24 @@ pub(crate) fn places(
     places.retain(|p| !is_time_zone(p));
     places.extend(conf.services.iter().map(|(_, dir)| dir.clone()));
     places.extend(conf.never.iter().cloned());
+    with_other_names(places, mounts)
+}
+
+/// Adds the other names each place has now. A volume can be unmounted before
+/// the files are looked at, and then nothing tells any more that another
+/// mount shows the same files.
+fn with_other_names(mut places: Vec<String>, mounts: &Mounts) -> Result<Vec<String>, Refusal> {
+    let mut names = Vec::new();
+    for place in &places {
+        names.extend(
+            mounts
+                .aliases(place)
+                .ok_or(Refusal(reason::HOST_UNREADABLE))?,
+        );
+    }
+    places.append(&mut names);
+    places.sort_unstable();
+    places.dedup();
     Ok(places)
 }
 

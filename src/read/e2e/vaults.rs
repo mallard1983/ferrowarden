@@ -498,8 +498,10 @@ fn docker_the_data_of_a_vault_in_a_container() {
     let judge = |allow: &str| {
         define_read_of(&lab, allow, &format!("{allow}/key"));
         let a = lab.without(&[]);
-        assert!(a.ran() || a.out.is_empty());
-        a.refused().map(str::to_owned)
+        let refused = a.refused().map(str::to_owned);
+        // It was read, or nothing of it was.
+        assert_eq!(a.status == 0 && !a.out.is_empty(), refused.is_none());
+        refused
     };
     let protected = Some(reason::FILE_PROTECTED.to_owned());
     sh("mkdir -p /srv/app/data /srv/side && echo x > /srv/app/data/key && cp /srv/app/data/key /srv/side/");

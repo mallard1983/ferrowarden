@@ -151,6 +151,19 @@ fn where_a_volume_is() {
 }
 
 #[test]
+fn a_place_keeps_the_names_it_had() {
+    let mounts = Mounts::parse(
+        b"1 0 8:1 / / rw - ext4 x rw\n2 1 0:50 / /d/nas rw - nfs4 x rw\n\
+          3 1 0:50 / /srv/mirror rw - nfs4 x rw\n",
+    )
+    .unwrap();
+    assert_eq!(
+        with_other_names(vec!["/d/nas".into(), "/srv/a".into()], &mounts).unwrap(),
+        ["/d/nas", "/srv/a", "/srv/mirror"]
+    );
+}
+
+#[test]
 fn an_answer_without_its_list_is_none() {
     assert!(serde_json::from_str::<Inspected>("{}").is_err());
     assert!(serde_json::from_str::<Volumes>("{}").is_err());
