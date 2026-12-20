@@ -1131,6 +1131,9 @@ fn a_credential_shape_that_is_cut_off_is_held_back() {
         // The escaped quote is not the end of it, nor is a lone backslash.
         format!(r#"{{"secret":"a-longer-start\"{half}"#),
         format!(r#"{{"secret":"{half}\"#),
+        // The spaces and letters that the patterns take for the usual ones.
+        format!("{{\"password\"\u{a0}:\u{2003}\"{half}"),
+        format!("{{\"pa\u{17f}\u{17f}word\":\"{half}"),
         format!("fetching https://me:{half}"),
         format!("-----BEGIN EC PRIVATE KEY-----\n{half}"),
         format!("-----BEGIN PRIVATE KEY-----\n{half}\n-----END PRIV"),
@@ -1150,6 +1153,13 @@ fn a_credential_shape_that_is_cut_off_is_held_back() {
     let (stream, cut) = render_cut_short(text.as_bytes(), true, &[], &cut_opts(false));
     assert!(cut && !stream.body.contains(half));
     assert_eq!(stream.body, "log: {");
+    // The same with a byte in it that is not text.
+    let mut bytes = format!(r#"{{"password":"{half}"#).into_bytes();
+    bytes.push(0xff);
+    bytes.extend(format!(r#"https://me:{half}"}}"#).bytes());
+    let (stream, cut) = render_cut_short(&bytes, true, &[], &cut_opts(false));
+    assert!(cut);
+    assert_eq!(stream.body, CUT_OUTPUT_WITHHELD);
     // Half a character at the cut changes nothing.
     let mut bytes = format!(r#"{{"api_key":"{half}"#).into_bytes();
     bytes.push(0xc3);

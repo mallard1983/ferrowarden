@@ -819,7 +819,11 @@ fn render_cut_short(
     if len == bytes.len() {
         return render(bytes, secrets, cap, card, &opts.redact);
     }
-    if scrub_path(bytes) != scrub_path(&bytes[..len]) {
+    // The patterns do not read across bytes that are not text, so a whole
+    // shape with such bytes in it is not known to end before the cut. Half a
+    // character at the very end is only the cut's doing.
+    let not_text = std::str::from_utf8(bytes).is_err_and(|e| e.error_len().is_some());
+    if not_text || scrub_path(bytes) != scrub_path(&bytes[..len]) {
         return withheld();
     }
     let (stream, _) = render(&bytes[..len], secrets, cap, card, &opts.redact);

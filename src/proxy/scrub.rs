@@ -56,13 +56,14 @@ fn compiled_patterns() -> &'static [(Regex, &'static str)] {
 pub(crate) fn cut_off_at(bytes: &[u8]) -> Option<usize> {
     static OPEN: OnceLock<regex::bytes::Regex> = OnceLock::new();
     OPEN.get_or_init(|| {
-        // `(?-u)`: a cut can also leave half a character.
+        // `(?-u:)`, for the value alone: a cut can also leave half a
+        // character. The rest reads as in the patterns, Unicode spaces too.
         regex::bytes::Regex::new(concat!(
-            r#"(?is-u)(?:"#,
+            r#"(?is)(?:"#,
             r#""(?:api_?key|api_?token|secret|password|passwd|access_token|auth_token|private_key)""#,
             // An escaped quote does not end the value.
-            r#"\s*:\s*"(?:\\.|[^"\\])*\\?"#,
-            r#"|https?://[^:@/\s]+:[^@/\s]*"#,
+            r#"\s*:\s*"(?-u:(?:\\.|[^"\\])*\\?)"#,
+            r#"|https?://(?-u:[^:@/\s]+:[^@/\s]*)"#,
             r#")\z"#,
         ))
         .expect("the pattern compiles")
