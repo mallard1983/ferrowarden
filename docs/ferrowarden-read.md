@@ -65,7 +65,7 @@ allow  /var/log/nginx
 |---|---|---|
 | `target <name>` | 1 or more | A Ferrowarden target, by its **name** (not its `host`, which is what `install.conf` names), that may call this read |
 | `run <program> [argument]...` | 1 | The command: the program's absolute path and its arguments, split on spaces. No shell reads it, and there are no quotes. At most 64 words and 4096 bytes |
-| `choice <name> <value>...` | 0 to 16 | The only values `{name}` may take, at most 64. A name is a lower-case letter, then lower-case letters, digits and `_`. A value is at most 128 characters of printable ASCII, without spaces, `{`, `}`, `#` or `*`. Every choice must be used in `run` |
+| `choice <name> <value>...` | 0 to 16 | The only values `{name}` may take, at most 64. A name is a lower-case letter, then lower-case letters, digits and `_`, at most 32 characters. A value is at most 128 characters of printable ASCII, without spaces, `{`, `}`, `#` or `*`. Every choice must be used in `run` |
 | `allow <path>` | 0 to 64 | A file or directory the command may read |
 | `power <name>` | 0 or 1 | One of [the powers](#powers) |
 
@@ -168,7 +168,7 @@ The agent sends the same words:
 { "target": "web1-ro", "argv": ["ferrowarden-read", "nginx-log", "200", "error.log"] }
 ```
 
-- **Approval** is decided as for any read rule: free on a read target, held for a person on a write target, or when the agent key's `approval` patterns match the target's key item.
+- **Approval** is decided as for any read rule: free on a read target, held for a person on a write target, or when the agent key's `approval` patterns match the target's key item. **An approval is a grant, not for one call:** until it ends, the agent may make any root read the target's rules allow. To be asked every time, set the key item's `ferrowarden_approval_max_minutes` to `0`.
 - **Every call has a signed ticket**, held or not. Ferrowarden signs it for that target, that read and those choices, and the helper takes it once. A program in an ordinary run can't use `sudo` at all; the ticket also stops one that found a way around that.
 - **The answer** has the `stdout`, `stderr` and `exit_code` of the command.
 - **The `ssh_exec` event** has the name (`read_name`), the result (`read_result`) and the SHA-384 of the definition (`read_definition_sha384`, when the answer came back whole). Ferrowarden doesn't know what a name stands for, so compare that hash with `sha384sum` of the file on the host to know what ran.

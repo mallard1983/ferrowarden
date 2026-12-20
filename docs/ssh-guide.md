@@ -557,14 +557,14 @@ allow = "ferrowarden-read nginx-log *"
 kind  = "read"
 ```
 
-The `*` is one word, and root's `choice` line says which ones it may be. The rule has no `reads` and no profile: the host's definition says what is read. On a read target nobody is asked. To have each call approved, use an `approval` pattern on the agent key, or put the rule on a write target. A write target also needs its own `target` line in the definition (`target app1-rw`) and a `sudo` entry for its run user ([3.6](#36-sudo-for-the-helpers)). A command that runs longer than 60 seconds is cut off.
+The `*` is one word, and root's `choice` line says which ones it may be. The rule has no `reads` and no profile: the host's definition says what is read. On a read target nobody is asked. To have a person approve it, use an `approval` pattern on the agent key, or put the rule on a write target. The approval is a grant: it covers every root read the target's rules allow until it ends. With `ferrowarden_approval_max_minutes` = `0` on the key's item, each call is asked. A write target also needs its own `target` line in the definition (`target app1-rw`) and a `sudo` entry for its run user ([3.6](#36-sudo-for-the-helpers)). A command that runs longer than 60 seconds is cut off.
 
-A target made through the admin API gets the rule with a `PATCH`. It replaces the whole list, so send the rules it already has too:
+A target made through the admin API gets the rule with a `PATCH`. It replaces the whole list, so read the target first (`GET /v1/admin/ssh/targets` lists them), send the rules it already has too, and give its `version` as `base`. If someone changed the target since, the answer is `409` `ssh_target_changed` and nothing is lost:
 
 ```sh
 curl -X PATCH https://<ferrowarden-host>:3000/v1/admin/ssh/targets/app1-ro \
   -H "X-Admin-Key: $ADMIN_KEY" -H "Content-Type: application/json" \
-  -d '{"rules": [
+  -d '{"base": "<version>", "rules": [
         { "allow": "ls **", "kind": "read", "profile": "inspect" },
         { "allow": "ferrowarden-read nginx-log *", "kind": "read" }
       ]}'

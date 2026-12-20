@@ -72,7 +72,9 @@ check_all() {
   want="$(printf "%s\n" "d /run/ferrowarden-exec 0755 root root -" "d /run/ferrowarden-exec/locks 0755 root root -")"
   [ "$entries" = "$want" ] || bad "the tmpfiles.d entries are not the two expected lines: $entries"
   # No conffile, no user, no sudoers entry, and no definition.
-  if dpkg -L ferrowarden-host | grep -q sudoers; then bad "a sudoers entry was written"; fi
+  if dpkg -L ferrowarden-host | grep -q sudoers; then bad "a sudoers entry was shipped"; fi
+  # One that a maintainer script wrote would not be in that list.
+  if ls /etc/sudoers.d 2>/dev/null | grep -q ferrowarden; then bad "a sudoers entry was written"; fi
   for dir in /etc/ferrowarden-exec/compose /etc/ferrowarden-exec/reads; do
     [ -z "$(ls -A "$dir")" ] || bad "$dir is not empty"
   done
