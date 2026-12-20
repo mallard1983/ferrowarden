@@ -191,6 +191,89 @@ async fn an_intent_with_no_outcome_is_closed_as_unknown_at_the_next_start() {
     assert_eq!(report.end, End::Open);
 }
 
+/// The note of an `event` record that stands for an outcome with no intent.
+fn no_intent(record: &Value) -> bool {
+    record["kind"] == "event" && record["note"]["intent"] == "not_written"
+}
+
+/// The records of `dir`'s segments, in order.
+fn local_records(dir: &Path) -> Vec<Value> {
+    segments(dir, 0)
+        .iter()
+        .flat_map(|s| s.data.split(|&b| b == b'\n'))
+        .filter(|l| !l.is_empty())
+        .map(|l| serde_json::from_slice(l).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn an_intent_that_failed_outright_leaves_a_journal_that_verifies() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = {
+        let j = open(dir.path());
+        j.fail_writes(true);
+        let op = j
+            .intent(Effect::Reduces, &event(Action::KeyRevoke))
+            .await
+            .unwrap();
+        // The disk works again before the change is recorded as made.
+        j.fail_writes(false);
+        j.outcome(op, &event(Action::KeyRevoke)).await;
+        j.record(&event(Action::KeyCreate)).await.unwrap();
+        j.seal().await.unwrap();
+        j.id().to_string()
+    };
+    let all = local_records(dir.path());
+    let made = all.iter().find(|r| no_intent(r)).unwrap();
+    assert_eq!(made["event"]["event"]["action"], "key_revoke");
+    assert!(made.get("op").is_none());
+    assert!(all.iter().all(|r| r["kind"] != "outcome"));
+    let (report, records) = verify(&id, segments(dir.path(), 1));
+    assert!(report.ok(), "{:?}", problems(&report));
+    assert!(report.unknown.is_empty() && report.open_at_end.is_empty());
+    assert!(records.iter().all(|r| r.verified));
+}
+
+#[tokio::test]
+async fn an_outcome_closes_its_intent_across_a_segment_and_one_of_an_earlier_run_is_an_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let (id, earlier) = {
+        let j = open(dir.path());
+        let op = j
+            .intent(Effect::Widens, &event(Action::KeyCreate))
+            .await
+            .unwrap();
+        j.rotate().await.unwrap();
+        j.outcome(op, &event(Action::KeyCreate)).await;
+        // This one is open when the process stops.
+        let earlier = j
+            .intent(Effect::Widens, &event(Action::KeyCreate))
+            .await
+            .unwrap();
+        (j.id().to_string(), earlier)
+    };
+    let kinds: Vec<String> = local_records(dir.path())
+        .iter()
+        .map(|r| r["kind"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        kinds,
+        ["open", "intent", "seal", "open", "outcome", "intent"]
+    );
+    {
+        // The next start closes it as unknown: an outcome that came now
+        // would close nothing.
+        let j = open(dir.path());
+        j.outcome(earlier, &event(Action::KeyCreate)).await;
+        j.seal().await.unwrap();
+    }
+    let all = local_records(dir.path());
+    assert_eq!(all.iter().filter(|r| no_intent(r)).count(), 1);
+    let (report, _) = verify(&id, segments(dir.path(), 1));
+    assert!(report.ok(), "{:?}", problems(&report));
+    assert_eq!(report.unknown.len(), 1);
+}
+
 #[tokio::test]
 async fn a_cut_off_line_is_fine_when_the_next_start_reported_it() {
     let dir = tempfile::tempdir().unwrap();
