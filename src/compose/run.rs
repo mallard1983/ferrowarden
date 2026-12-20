@@ -1239,14 +1239,20 @@ impl<'a> Helper<'a> {
         Ok((out, all_known))
     }
 
-    /// Refuses what a root process in a container could turn against another
-    /// project or the host, through a directory it can write to.
+    /// Refuses what a root process in a container could turn against a project
+    /// or the host, through a directory it can write to.
     ///
     /// * A bind source inside that directory: the process could put a link in
     ///   its place, and Docker would follow it at the next start, to any file
     ///   of the host.
     /// * An input of any registered project in it: the process could change
-    ///   what that project runs. ([`policy`] sees to the project's own.)
+    ///   what that project runs.
+    ///
+    /// The containers that count are those of every generation that still has
+    /// some, this project's own included: those of the version that runs now
+    /// run on while the next one is checked and until Compose has replaced
+    /// them, and those of one whose `up` was cut short can still be there. A
+    /// version that keeps the directories of the last one passes.
     fn no_writable_mount_in_the_way(
         &self,
         host: &Host,
@@ -1259,18 +1265,16 @@ impl<'a> Helper<'a> {
             .iter()
             .filter_map(Container::generation)
             .collect();
-        let mut others: Vec<Verdict> = Vec::new();
+        let mut earlier: Vec<Verdict> = Vec::new();
         let base = self.base();
-        for other in generation::projects(&base)? {
-            if other != reg.project {
-                for g in generation::list(&base, &other)? {
-                    if used.contains(g.id.as_str()) {
-                        others.push(g.record()?.verdict);
-                    }
+        for project in generation::projects(&base)? {
+            for g in generation::list(&base, &project)? {
+                if used.contains(g.id.as_str()) {
+                    earlier.push(g.record()?.verdict);
                 }
             }
         }
-        let all: Vec<&policy::Bind> = others
+        let all: Vec<&policy::Bind> = earlier
             .iter()
             .chain([verdict])
             .flat_map(|v| v.binds.iter())
@@ -1281,7 +1285,7 @@ impl<'a> Helper<'a> {
                     .any(|(_, input)| host.mounts.shows(&b.source, input))
             })
         };
-        let ours_in_theirs = others.iter().any(|v| shows_input_of(&v.binds, reg));
+        let ours_in_theirs = earlier.iter().any(|v| shows_input_of(&v.binds, reg));
         // One that cannot be read may name any file, so it is not passed over.
         let registered = self.registrations().map_err(|r| match r {
             Refusal(reason::REGISTRATION_INVALID | reason::NOT_REGISTERED) => {

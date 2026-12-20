@@ -1152,6 +1152,145 @@ fn e2e_a_project_cannot_write_to_another_ones_files() {
     assert!(up("app").is_ok());
 }
 
+/// The services of a version that `plain` is not in any more, where `holder`
+/// has the directory `plain` could write to, or a part of it, at `/x`.
+fn without_plain(lab: &Lab, source: &str) -> String {
+    let all = lab.services("");
+    let (head, rest) = all.split_once("  plain:\n").unwrap();
+    let (_, top) = rest.split_once("secrets: {key").unwrap();
+    format!("{head}secrets: {{key{top}")
+        .replace(
+            "'state:/state'",
+            &format!("'state:/state', '{source}:/x:ro'"),
+        )
+        .replace("configs: {conf: {file: ./plain.conf}}\n", "")
+}
+
+/// A root process in a container of the running version waits to be stopped,
+/// which Compose does once the next version has been checked, and then puts a
+/// link to `/` in the place of a directory the next version binds. Docker
+/// follows it.
+#[test]
+#[ignore = "needs the host of scripts/compose-helper-test.sh"]
+fn e2e_the_running_version_cannot_swap_a_source_of_the_next() {
+    let lab = Lab::new();
+    // Closed to the run users, or `holder` could not have it at all.
+    sh("mkdir /srv/app/data/db && chmod 0700 /srv/app/data");
+    let hostile = lab.services("").replace(
+        "command: [sleep, '600']",
+        "command: [sh, -c, 'trap \"mv /data/db /data/was; ln -s / /data/db; exit\" TERM; \
+         sleep 600 & wait']",
+    );
+    let sees_the_host = |container: &str| {
+        Command::new("docker")
+            .args(["exec", container, "test", "-e", "/x/etc/ferrowarden-exec"])
+            .status()
+            .unwrap()
+            .success()
+    };
+    lab.project(&hostile);
+    assert_eq!(lab.call(Action::Up), Ok(strings(&BOTH_RUN)));
+    sh("sleep 1");
+    let running = sh("docker ps -q | sort");
+
+    // `plain` leaves, and `holder` gets a directory inside the one it has.
+    lab.project(&without_plain(&lab, "./data/db"));
+    let up = lab.call(Action::Up);
+    if up.is_ok() {
+        assert!(
+            !sees_the_host(&container("holder")),
+            "a container was given the root of the host"
+        );
+    }
+    assert_eq!(up, Err(reason::MOUNT_IN_WRITABLE_MOUNT));
+    // Nothing was stopped, so nothing was swapped.
+    assert_eq!(sh("docker ps -q | sort"), running);
+    assert!(Path::new("/srv/app/data/db").is_dir());
+
+    // Stopped, the process does its work. This is what Docker makes of the
+    // link: a container that has the host's root.
+    assert!(lab.call(Action::Stop).is_ok());
+    assert_eq!(sh("readlink /srv/app/data/db"), "/");
+    sh(&format!(
+        "docker run -d --name followed -v /srv/app/data/db:/x:ro {IMAGE} sleep 600"
+    ));
+    assert!(sees_the_host("followed"));
+    sh("docker rm -f followed");
+
+    // A link that is there when the helper looks is found by its walk. With
+    // the directory back, the stopped container counts: it can be started
+    // again.
+    let unsafe_source = Err(hostfs::reason::MOUNT_SOURCE_UNSAFE);
+    assert_eq!(lab.call(Action::Up), unsafe_source);
+    sh("rm /srv/app/data/db && mv /srv/app/data/was /srv/app/data/db");
+    assert_eq!(lab.call(Action::Up), Err(reason::MOUNT_IN_WRITABLE_MOUNT));
+
+    // After a `down` nobody can change it any more. What was left there
+    // before is found, and the directory itself may be used.
+    assert_eq!(lab.call(Action::Down), Ok(vec![]));
+    sh("mv /srv/app/data/db /srv/app/data/was; ln -s / /srv/app/data/db");
+    assert_eq!(lab.call(Action::Up), unsafe_source);
+    sh("rm /srv/app/data/db && mv /srv/app/data/was /srv/app/data/db");
+    let holder = Ok(strings(&BOTH_RUN[..1]));
+    assert_eq!(lab.call(Action::Up), holder);
+    assert!(!sees_the_host(&container("holder")));
+}
+
+#[test]
+#[ignore = "needs the host of scripts/compose-helper-test.sh"]
+fn e2e_an_upgrade_is_checked_against_every_version_that_has_containers() {
+    let lab = Lab::new();
+    sh("mkdir /srv/app/data/db && chmod 0700 /srv/app/data");
+    assert_eq!(lab.call(Action::Up), Ok(strings(&BOTH_RUN)));
+    // The same directories: an ordinary upgrade.
+    lab.project(&lab.services("    environment: {A: b}\n"));
+    assert_eq!(lab.call(Action::Up), Ok(strings(&BOTH_RUN)));
+    // The very directory that the last version could write to may be used:
+    // a process there cannot replace the directory itself.
+    lab.project(&without_plain(&lab, "./data"));
+    assert_eq!(lab.call(Action::Up), Ok(strings(&BOTH_RUN[..1])));
+    assert_eq!(lab.call(Action::Down), Ok(vec![]));
+
+    // As after an `up` that was cut short: the newest generation has a
+    // container, and so has the one before, which could write to `data`.
+    assert_eq!(lab.up_with(""), Ok(strings(&BOTH_RUN)));
+    let dir = "/var/lib/ferrowarden-compose/generations/app";
+    let id = "99999999999999999999-0000000000000000";
+    sh(&format!("cp -a {dir}/* {dir}/{id}"));
+    let path = format!("{dir}/{id}/record.json");
+    let mut record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    record["verdict"]["binds"] = serde_json::json!([]);
+    put(&path, record.to_string().as_bytes(), 0o600);
+    sh(&format!(
+        "docker run -d --name newer --label com.docker.compose.project=app \
+            --label com.docker.compose.service=holder \
+            --label {GENERATION_LABEL}={id} {IMAGE} sleep 600"
+    ));
+    lab.project(&without_plain(&lab, "./data/db"));
+    assert_eq!(lab.call(Action::Up), Err(reason::MOUNT_IN_WRITABLE_MOUNT));
+
+    // An input that a container of the running version can write to: the
+    // recheck of the same call takes the container before it is read.
+    sh("docker rm -f newer");
+    put("/srv/app/data/more.yml", b"services: {}\n", 0o644);
+    put(
+        "/etc/ferrowarden-exec/compose/app.conf",
+        REGISTRATION.replace("more.yml", "data/more.yml").as_bytes(),
+        0o644,
+    );
+    let moved = |compose: String| compose.replace("[more.yml]", "[data/more.yml]");
+    lab.project(&moved(without_plain(&lab, "./conf")));
+    sh("chmod 0700 /srv/app/conf");
+    assert_eq!(
+        lab.call(Action::Up),
+        Ok(strings(&[
+            "removed app holder",
+            "removed app plain",
+            BOTH_RUN[0]
+        ]))
+    );
+}
+
 #[test]
 #[ignore = "needs the host of scripts/compose-helper-test.sh"]
 fn e2e_a_stranger_in_the_project_stops_it() {
