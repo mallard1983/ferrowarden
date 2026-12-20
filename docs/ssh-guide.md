@@ -797,7 +797,7 @@ Delete the default key file (`install_key.pk8`, in the directory of `keys_file`)
 
 ### A run that did not end cleanly
 
-`failed_prepare` in an answer means that the rule's `prepare` command with that number (from 0) ended the run. The exit code and output are that command's, and the command of the request was never started.
+`failed_prepare` in an answer means that the rule's `prepare` command with that number (from 0) ended the run. The exit code is that command's, the output holds everything the `prepare` commands printed up to it, and the command of the request was never started. Without `failed_prepare` the answer doesn't say which command ran: a run cut off by the time limit during a `prepare` command has none either.
 
 `ended_cleanly: false` means processes of the run user were still alive after the sweep. The next run is refused `unsettled` (`409`) for as long as the sweep before it finds a leftover. The cause is almost always a second login of the run user, or a process that ignores `SIGKILL` (stuck in the kernel). `target_busy` (`409`) is another run holding the user's lock for longer than yours was willing to wait.
 

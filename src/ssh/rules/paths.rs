@@ -319,8 +319,12 @@ fn candidates(arg: &str) -> Option<Vec<&str>> {
         let file = c.find(['@', '<']).map(|at| &c[at + 1..]);
         all.extend(file);
         for c in [Some(c), file].into_iter().flatten() {
-            let bare = c.strip_prefix('"').unwrap_or(c);
-            let end = bare.find([';', '"']).unwrap_or(bare.len());
+            // A quoted name ends at its quote only: `;` is in it then.
+            let (bare, ends) = match c.strip_prefix('"') {
+                Some(quoted) => (quoted, &['"'][..]),
+                None => (c, &[';', '"'][..]),
+            };
+            let end = bare.find(ends).unwrap_or(bare.len());
             if end != c.len() {
                 all.push(&bare[..end]);
             }

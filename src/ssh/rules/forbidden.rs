@@ -594,6 +594,9 @@ pub fn check_request(argv: &[String], stdin: bool) -> Result<(), Reason> {
 /// neither [`check_rule`] nor [`check_request`] can tell: only `git`'s choice
 /// of a repository, [`GIT_REPOSITORY_OPTIONS`].
 ///
+/// A `*` that stands for an option taking a value makes the next word its
+/// value, also a word the rule writes out.
+///
 /// A wildcard after a subcommand the rule writes out is not looked at: there
 /// `-C` is an option of the subcommand (`git log -C`), and so is `--git-dir`
 /// (`git rev-parse --git-dir`). With no subcommand written out, one of them
@@ -629,8 +632,15 @@ pub fn check_filled(pattern: &[Tok], argv: &[String]) -> Result<(), Reason> {
             let name = arg.split('=').next().unwrap_or(arg);
             GIT_REPOSITORY_OPTIONS.contains(&name)
         };
-        if filled.unwrap_or_default().iter().any(chooses) {
+        let filled = filled.unwrap_or_default();
+        if filled.iter().any(chooses) {
             return Err(GIT_REPOSITORY);
+        }
+        // An option a `*` stands for can take the next word as its value, so
+        // a word the rule writes out after it is not the subcommand
+        // (`git * status **` with `git --namespace status -C /x status`).
+        if let [word] = filled {
+            value = GIT_VALUE_OPTIONS.contains(&word.as_str());
         }
     }
     Ok(())

@@ -871,6 +871,12 @@ fn a_wildcard_does_not_choose_the_repository_of_git() {
         assert!(ok(&[rule], &format!("{head}status -s")), "{rule}");
     }
     assert!(!ok(&["git * * status"], "git -C /tmp/x status"));
+    // A `*` that is an option with a value takes the word after it.
+    assert!(!ok(
+        &["git * status **"],
+        "git --namespace status -C /tmp/x status"
+    ));
+    assert!(ok(&["git * status **"], "git --no-pager status -s"));
     assert!(!ok(&["git -C /srv/a **"], "git -C /srv/a -C /tmp/x status"));
     // Written out it is the operator's, also next to a rule that does not
     // take it, and whichever comes first.
@@ -1394,6 +1400,7 @@ fn a_protected_path_curl_would_read_is_refused() {
         "f=@/opt/stacks/a/.env",
         "f=</opt/stacks/a/.env",
         "f=@/opt/stacks/a/.env;type=text/plain",
+        r#"f=@"/opt/stacks/a;b/.env";type=text/plain"#,
         "f=@\"/opt/stacks/a/.env\"",
         "f=@\"/opt/stacks/a/.env\";filename=x",
         "f=@/tmp/x,/opt/stacks/a/.env;type=text/plain",
