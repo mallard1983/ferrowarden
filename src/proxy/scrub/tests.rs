@@ -634,3 +634,58 @@ fn no_form_is_empty_or_shorter_than_the_limit() {
         }
     }
 }
+
+/// A value whose URL-decoded form is a word that a credential shape needs
+/// (`Bearer`) takes that shape apart when it is replaced: what the shape held
+/// is still removed.
+#[test]
+fn a_shape_that_replacing_a_value_takes_apart_is_still_removed() {
+    let token = crate::test_values::random_secret();
+    let out = scrub_response(
+        &format!("Authorization: Bearer {token}"),
+        &["%42%65%61%72%65%72"],
+    );
+    assert!(!out.contains(&token), "the token is left: {out}");
+    // A shape that no value touched is replaced as before.
+    let out = scrub_response(&format!("Authorization: Bearer {token}"), &["unrelated"]);
+    assert_eq!(out, "Authorization: Bearer [REDACTED]");
+}
+
+/// A value whose decoded form is `password` renames a member when it is
+/// replaced: the member's value is removed by the name it came with.
+#[test]
+fn a_member_that_a_replacement_renames_is_judged_by_its_own_name() {
+    let value = crate::test_values::random_secret();
+    let out = scrub_json_body(
+        &format!(r#"{{"password":"{value}"}}"#),
+        &[Secret::redacted("%70%61%73%73%77%6F%72%64")],
+    );
+    assert!(!out.contains(&value), "the value is left: {out}");
+}
+
+/// Two values where one is the other URL-encoded (a cookie that holds a
+/// ticket): the ticket is named as itself whatever their order.
+#[test]
+fn a_value_is_named_as_itself_before_another_value_whose_decoded_form_it_is() {
+    let ticket = format!(
+        "PVE:user@pam:{}",
+        crate::test_values::random_secret().to_uppercase()
+    );
+    let cookie: String = urlencoding::encode(&ticket).into_owned();
+    let body = format!(r#"{{"ticket":"{ticket}"}}"#);
+    for order in [[&cookie, &ticket], [&ticket, &cookie]] {
+        let secrets: Vec<Secret<'_>> = order
+            .iter()
+            .map(|v| Secret {
+                value: v,
+                replacement: if **v == ticket {
+                    "[CAPTURED:ticket]"
+                } else {
+                    "[CAPTURED:cookie]"
+                },
+            })
+            .collect();
+        let out = scrub_json_body(&body, &secrets);
+        assert_eq!(out, r#"{"ticket":"[CAPTURED:ticket]"}"#);
+    }
+}

@@ -242,9 +242,11 @@ pub fn scrub_response(body: &str, secrets: &[&str]) -> String {
 /// what takes its place. Made once for an answer, and used for every string
 /// in it.
 pub struct ScrubSet {
-    /// Longest form first across all values; ties keep the order of the
-    /// values given. Where forms overlap in a text the first one here says
-    /// what replaces them.
+    /// Longest form first across all values. Of forms of one length a value's
+    /// own text comes first (a session whose value is another one URL-encoded
+    /// has that one as a decoded form), then the order of the values given.
+    /// Where forms overlap in a text the first one here says what replaces
+    /// them.
     forms: Vec<(Zeroizing<String>, String)>,
 }
 
@@ -289,16 +291,19 @@ fn merge(a: Vec<Span>, b: Vec<Span>) -> Vec<Span> {
 
 impl ScrubSet {
     pub fn new(secrets: &[Secret<'_>]) -> Self {
-        let mut forms: Vec<(Zeroizing<String>, String)> = secrets
+        let mut forms: Vec<(Zeroizing<String>, String, bool)> = secrets
             .iter()
             .flat_map(|s| {
-                variants(s.value)
-                    .into_iter()
-                    .map(|v| (v, s.replacement.to_string()))
+                variants(s.value).into_iter().map(|v| {
+                    let own = v.as_str() == s.value;
+                    (v, s.replacement.to_string(), own)
+                })
             })
             .collect();
-        forms.sort_by_key(|(v, _)| std::cmp::Reverse(v.len()));
-        Self { forms }
+        forms.sort_by_key(|(v, _, own)| (std::cmp::Reverse(v.len()), !own));
+        Self {
+            forms: forms.into_iter().map(|(v, r, _)| (v, r)).collect(),
+        }
     }
 
     /// The forms, longest first.
@@ -320,6 +325,26 @@ impl ScrubSet {
     /// growing each time. Forms that overlap are removed together, so no part
     /// of one is left beside the other.
     fn replace(&self, text: &[u8]) -> Option<Vec<u8>> {
+        let spans = self.spans(text);
+        if spans.is_empty() {
+            return None;
+        }
+        // At its full size from the start, so that it is written once.
+        let grown: usize = spans.iter().map(|s| self.forms[s.form].1.len()).sum();
+        let gone: usize = spans.iter().map(|s| s.end - s.start).sum();
+        let mut out = Vec::with_capacity(text.len() - gone + grown);
+        let mut copied = 0;
+        for span in &spans {
+            out.extend_from_slice(&text[copied..span.start]);
+            out.extend_from_slice(self.forms[span.form].1.as_bytes());
+            copied = span.end;
+        }
+        out.extend_from_slice(&text[copied..]);
+        Some(out)
+    }
+
+    /// Where the forms are in `text`, in order and without overlaps.
+    fn spans(&self, text: &[u8]) -> Vec<Span> {
         let mut spans: Vec<Span> = Vec::new();
         for (form, (needle, _)) in self.forms.iter().enumerate() {
             if needle.len() > text.len() {
@@ -336,21 +361,7 @@ impl ScrubSet {
                 spans = merge(spans, found);
             }
         }
-        if spans.is_empty() {
-            return None;
-        }
-        // At its full size from the start, so that it is written once.
-        let grown: usize = spans.iter().map(|s| self.forms[s.form].1.len()).sum();
-        let gone: usize = spans.iter().map(|s| s.end - s.start).sum();
-        let mut out = Vec::with_capacity(text.len() - gone + grown);
-        let mut copied = 0;
-        for span in &spans {
-            out.extend_from_slice(&text[copied..span.start]);
-            out.extend_from_slice(self.forms[span.form].1.as_bytes());
-            copied = span.end;
-        }
-        out.extend_from_slice(&text[copied..]);
-        Some(out)
+        spans
     }
 
     /// [`replace`](Self::replace) for text.
@@ -378,6 +389,30 @@ pub fn scrub_response_with(body: &str, set: &ScrubSet) -> String {
     for (re, replacement) in compiled_patterns() {
         if re.is_match(&result) {
             result = re.replace_all(&result, *replacement).into_owned();
+        }
+    }
+
+    // A replaced value can be a part of a credential shape that the patterns
+    // need to find the rest (a value whose decoded form is `Bearer`, beside a
+    // token). What such a shape held in the text as it came is removed too.
+    let spans = set.spans(body.as_bytes());
+    if !spans.is_empty() {
+        for (re, _) in compiled_patterns() {
+            for found in re.captures_iter(body) {
+                let whole = found.get(0).expect("a match has its whole");
+                if !spans
+                    .iter()
+                    .any(|s| s.start < whole.end() && whole.start() < s.end)
+                {
+                    continue;
+                }
+                // What the pattern replaces: all but the prefix it keeps.
+                let from = found.get(1).map_or(whole.start(), |kept| kept.end());
+                let held = body[from..whole.end()].trim_end_matches('"');
+                if held.chars().count() >= MIN_SCRUB_LEN && result.contains(held) {
+                    result = result.replace(held, REDACTED);
+                }
+            }
         }
     }
 
@@ -610,7 +645,12 @@ pub fn scrub_json_body(body: &str, set: &ScrubSet) -> String {
             crate::proxy::substitute::zeroize_json(&mut doc);
             return body.to_string();
         }
-        Some(replaced) if !json_needs_scrub(&replaced, set, true) => {
+        // A replacement can rename a member (a value whose decoded form is
+        // `password`): the members are judged by the names they came with.
+        Some(replaced)
+            if !json_needs_scrub(&replaced, set, true)
+                && !json_needs_scrub(body, &ScrubSet::new(&[]), false) =>
+        {
             crate::proxy::substitute::zeroize_json(&mut doc);
             return replaced;
         }
