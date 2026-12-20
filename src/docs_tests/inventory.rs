@@ -62,6 +62,7 @@ const WRITE_HELPERS: &[&str] = &[
     "publish_server_pair",
     "remove_if_exists",
     "set_modes",
+    "make_mount_point",
 ];
 
 /// Names that are writes when imported bare (`use std::fs::write;`).

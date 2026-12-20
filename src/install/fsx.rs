@@ -27,6 +27,8 @@ pub(crate) enum WalkError {
     /// A component is a symlink or not a directory, or something on the way
     /// is not owned by the trusted user or can be changed by someone else.
     Unsafe,
+    /// The file is longer than its reader takes.
+    TooLong,
     /// Anything else (including an ACL that could not be read).
     Io,
 }
@@ -198,11 +200,21 @@ impl Fs {
     /// other, with no ACL that grants write to anyone else.
     fn check_dir(&self, fd: &OwnedFd) -> Result<(), WalkError> {
         let st = fstat(fd.as_raw_fd()).map_err(|_| WalkError::Io)?;
-        if st.st_mode & libc::S_IFMT != libc::S_IFDIR
-            || st.st_uid != self.trusted_uid
-            || st.st_mode & 0o022 != 0
-        {
+        if st.st_mode & libc::S_IFMT != libc::S_IFDIR || !self.only_trusted_writes(fd, &st)? {
             return Err(WalkError::Unsafe);
+        }
+        Ok(())
+    }
+
+    /// Whether the open file or directory is the trusted user's and nobody
+    /// else can write to it, by its mode or by an ACL. `st` is its `fstat`.
+    pub(crate) fn only_trusted_writes(
+        &self,
+        fd: &OwnedFd,
+        st: &libc::stat,
+    ) -> Result<bool, WalkError> {
+        if st.st_uid != self.trusted_uid || st.st_mode & 0o022 != 0 {
+            return Ok(false);
         }
         // `getxattr` takes a path: the descriptor's own, which names this
         // very inode whatever happens to the directories above it.
@@ -221,15 +233,13 @@ impl Fs {
         if n < 0 {
             return match errno() {
                 // No ACL, or a file system that has none.
-                libc::ENODATA | libc::ENOTSUP => Ok(()),
-                libc::ERANGE => Err(WalkError::Unsafe),
+                libc::ENODATA | libc::ENOTSUP => Ok(true),
+                // Longer than any ACL this host needs: not trusted.
+                libc::ERANGE => Ok(false),
                 _ => Err(WalkError::Io),
             };
         }
-        if acl_grants_write(&buf[..n as usize], self.trusted_uid) {
-            return Err(WalkError::Unsafe);
-        }
-        Ok(())
+        Ok(!acl_grants_write(&buf[..n as usize], self.trusted_uid))
     }
 
     /// Opens the directory at the absolute `path` (under the root), checking
@@ -272,7 +282,7 @@ impl Fs {
     pub(crate) fn open_private_dir(&self, dir: &Path, create: bool) -> Result<OwnedFd, DirError> {
         let walk = |e: WalkError| match e {
             WalkError::Missing => DirError::Missing,
-            WalkError::Unsafe => DirError::Unsafe,
+            WalkError::Unsafe | WalkError::TooLong => DirError::Unsafe,
             WalkError::Io => DirError::Io,
         };
         let fd = match self.open_dir(dir) {
@@ -336,7 +346,7 @@ impl Fs {
             .read_to_end(&mut out)
             .map_err(|_| WalkError::Io)?;
         if out.len() > max {
-            return Err(WalkError::Unsafe);
+            return Err(WalkError::TooLong);
         }
         Ok(out)
     }
@@ -493,7 +503,7 @@ impl Fs {
             .open_dir(path.parent().ok_or(reason::PARENT_UNSAFE)?)
             .map_err(|e| match e {
                 WalkError::Missing => reason::NO_PARENT,
-                WalkError::Unsafe | WalkError::Io => reason::PARENT_UNSAFE,
+                WalkError::Unsafe | WalkError::TooLong | WalkError::Io => reason::PARENT_UNSAFE,
             })?;
         let pfd = parent.as_raw_fd();
 
@@ -946,7 +956,7 @@ mod tests {
         assert_eq!(fs.read_file(Path::new("/etc/f"), 10).unwrap(), b"hello");
         assert_eq!(
             fs.read_file(Path::new("/etc/f"), 4).unwrap_err(),
-            WalkError::Unsafe
+            WalkError::TooLong
         );
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o664)).unwrap();
         assert_eq!(

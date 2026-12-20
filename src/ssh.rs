@@ -38,6 +38,7 @@ pub mod frame;
 pub mod install_key;
 pub mod plans;
 pub mod profiles;
+pub mod read_ticket;
 pub mod rules;
 pub mod run_request;
 pub mod targets;

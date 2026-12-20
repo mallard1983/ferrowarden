@@ -1,0 +1,119 @@
+//! The core of `ferrowarden-read`, the root helper that runs a read root
+//! defined on the host, in a view of its own (#106;
+//! docs/design/root-reads-v0.6.0.md). Only the `ferrowarden-read` binary
+//! compiles this directory; the Ferrowarden server does not.
+//!
+//! * [`run`]: one call, in order.
+//! * [`defn`]: the definition of a read.
+//! * [`files`]: which files of the host the view shows.
+//! * [`view`]: the view, and the command in it.
+//! * [`seccomp`]: the system calls the command may make.
+
+pub(crate) mod defn;
+pub(crate) mod files;
+pub(crate) mod run;
+pub(crate) mod seccomp;
+pub(crate) mod sys;
+pub(crate) mod view;
+
+#[cfg(test)]
+mod e2e;
+
+/// Why a call was refused: one fixed code, with nothing of the definition,
+/// its files or the host in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Refusal(pub &'static str);
+
+pub(crate) fn refuse<T>(code: &'static str) -> Result<T, Refusal> {
+    Err(Refusal(code))
+}
+
+/// The reasons of a refusal. Those of a ticket are beside the ticket, and
+/// `lock_busy` is the installer's.
+pub(crate) mod reason {
+    pub const USAGE: &str = "usage";
+    pub const NOT_ROOT: &str = "not_root";
+    /// The caller is not one of the host's run users.
+    pub const NOT_RUN_USER: &str = "not_run_user";
+    pub const HOST_NOT_PREPARED: &str = "host_not_prepared";
+    pub const BAD_INPUT: &str = "bad_input";
+    pub const LIST_MISMATCH: &str = "list_mismatch";
+    pub const WRONG_TARGET: &str = "wrong_target";
+    pub const NOT_DEFINED: &str = "not_defined";
+    pub const DEFINITION_INVALID: &str = "definition_invalid";
+    /// The ticket's choices are not ones the definition offers.
+    pub const CHOICE_NOT_OFFERED: &str = "choice_not_offered";
+    /// The definition asks for a power this version does not have.
+    pub const POWER_UNSUPPORTED: &str = "power_unsupported";
+    /// Ferrowarden or a vault runs on this host.
+    pub const VAULT_ON_HOST: &str = "vault_on_host";
+    pub const TICKET_EXPIRED: &str = "ticket_expired";
+    pub const TICKET_SPENT: &str = "ticket_spent";
+    pub const LIST_NOT_ADOPTED: &str = "list_not_adopted";
+    pub const STATE_FAILED: &str = "state_failed";
+    /// The program is missing, is not a plain file, or is not root's alone to
+    /// change.
+    pub const PROGRAM_UNSAFE: &str = "program_unsafe";
+    /// An `allow` line names a place no read may have.
+    pub const ALLOW_FORBIDDEN: &str = "allow_forbidden";
+    /// An `allow` path is missing, or a part of it is a link.
+    pub const ALLOW_UNUSABLE: &str = "allow_unusable";
+    /// A file the view would show is protected, under this name or another.
+    pub const FILE_PROTECTED: &str = "file_protected";
+    /// A file the view would show has another name somewhere.
+    pub const FILE_LINKED: &str = "file_linked";
+    pub const TREE_TOO_BIG: &str = "tree_too_big";
+    /// Something on the host could not be read or understood.
+    pub const HOST_UNREADABLE: &str = "host_unreadable";
+    /// A layer of the view could not be made.
+    pub const VIEW_FAILED: &str = "view_failed";
+    pub const COMMAND_NOT_STARTED: &str = "command_not_started";
+    pub const INTERNAL: &str = "internal";
+}
+
+/// One protection. The tests switch some off, to show that the attack each
+/// is there for works without it; the binary has no such switch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Layer {
+    /// The new root, with nothing in it but what was shown.
+    Root,
+    Pid,
+    Net,
+    Ipc,
+    Landlock,
+    Seccomp,
+    Capabilities,
+    Descriptors,
+    ReadOnly,
+    /// A file with a second name is refused.
+    Links,
+    /// The other names of a file are found in the mount table.
+    Aliases,
+    /// A file is compared with the protected ones by its inode.
+    Inodes,
+    /// What is mounted below an allowed directory is left out.
+    MountsBelow,
+    /// Program files are opened as the run user.
+    AsRunUser,
+    /// Program files that someone else can change are left out.
+    ProgramOwner,
+}
+
+/// Which layers are off: none, outside the tests.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Layers {
+    #[cfg(test)]
+    pub off: Vec<Layer>,
+}
+
+impl Layers {
+    #[cfg(not(test))]
+    pub(crate) fn on(&self, _: Layer) -> bool {
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn on(&self, layer: Layer) -> bool {
+        !self.off.contains(&layer)
+    }
+}

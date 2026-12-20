@@ -38,7 +38,7 @@ The data volume (`/data` in the Compose files) holds the files below that are in
 
 ## Files Ferrowarden writes
 
-Every file and directory the Ferrowarden binary writes, creates, renames, removes or changes the mode of. "Written by" is the process: the server (`ferrowarden`), or one of its commands (`ferrowarden approver`, `ferrowarden ui-account`, `ferrowarden internal-certs`), or `ferrowarden-exec`, the wrapper that runs on an SSH target as the run user and never on the host of Ferrowarden or the vault ([ferrowarden-exec.md](ferrowarden-exec.md)), or one of its two root helpers there, `ferrowarden-install` and `ferrowarden-compose` ([ferrowarden-compose.md](ferrowarden-compose.md), not released yet). Modes are those set on Unix (Linux, in the container); on Windows no mode is set.
+Every file and directory the Ferrowarden binary writes, creates, renames, removes or changes the mode of. "Written by" is the process: the server (`ferrowarden`), or one of its commands (`ferrowarden approver`, `ferrowarden ui-account`, `ferrowarden internal-certs`), or `ferrowarden-exec`, the wrapper that runs on an SSH target as the run user and never on the host of Ferrowarden or the vault ([ferrowarden-exec.md](ferrowarden-exec.md)), or one of its root helpers there: `ferrowarden-install`, `ferrowarden-compose` ([ferrowarden-compose.md](ferrowarden-compose.md)) and `ferrowarden-read` ([its design](design/root-reads-v0.6.0.md); not released yet, and nothing calls it). Modes are those set on Unix (Linux, in the container); on Windows no mode is set.
 
 "Encrypted" means encrypted by Ferrowarden, and no file here is. The volume may be encrypted by the host (full-disk encryption, an encrypted Docker volume driver), which Ferrowarden does not know about.
 
@@ -80,8 +80,16 @@ Every file and directory the Ferrowarden binary writes, creates, renames, remove
 | `compose-helper-list` | `/var/lib/ferrowarden-compose/lists/<64 hex>`, fixed in the binary | `ferrowarden-compose`, as root on an SSH target, when a ticket brings a newer list | A target's name, its protected paths and the list's revision | No | No | 0600, in a directory of 0700; root |
 | `compose-helper-volumes` | `/var/lib/ferrowarden-compose/volumes/<project>`, fixed in the binary | `ferrowarden-compose`, as root on an SSH target, at an `up` | The names of the project's volumes that a service holding a secret mounts or has mounted | No | No | 0600, in a directory of 0700; root |
 | `compose-helper-log` | `/var/lib/ferrowarden-compose/compose.log`, fixed in the binary | `ferrowarden-compose`, as root on an SSH target | What Docker Compose printed during the last call other than a `status` | Possibly: Compose can quote a value in an error | No | 0600; root |
+| `read-helper-list` | `/var/lib/ferrowarden-read/lists/<64 hex>`, fixed in the binary | `ferrowarden-read`, as root on an SSH target, when a ticket brings a newer list | As `compose-helper-list` | No | No | 0600, in a directory of 0700; root |
+| `read-helper-view` | Under `/var/lib/ferrowarden-read/view`, fixed in the binary, on a file system in memory that only this call sees | `ferrowarden-read`, as root on an SSH target, at each call | Empty files and directories, on which the files the command may read are mounted read-only. No file's content is copied | No | n/a | Directories 0755, files 0600, in a directory of 0700; root |
 
 The temporary files of a write and the helpers' own writes are in [Write helpers](#write-helpers) and below. `ferrowarden healthcheck` and `ferrowarden-mcp` (the agent-side bridge) write no files; `ferrowarden-mcp` logs to stderr. (Every `ferrowarden approver` and `ui-account` command, `list` included, opens the store and so creates its lock file.)
+
+Each root helper on an SSH target also keeps three small things in its own state directory (`/var/lib/ferrowarden-install`, `-compose` or `-read`; 0700, its files 0600, root), written by shared code that takes the directory as an argument, so they have no id of their own. None holds a secret:
+
+- **`spent/<32 hex>`**, the id of a ticket that was used, with its expiry. Made when the ticket is used, removed by a later call an hour or more after the expiry. If it is lost, a ticket that is still within its 15 minutes could be used again.
+- **`clock`**, the latest time the helper has seen, so a clock that is set back doesn't make an old ticket good again. It is replaced by a rename, from a temporary file beside it. If it is lost, only the system's clock counts until the next call.
+- **`lock`**, empty (the installer uses the host's shared lock instead).
 
 ## Lifecycle: when each file is made, changed and removed, and what loss or a copy means
 
@@ -123,6 +131,8 @@ The temporary files of a write and the helpers' own writes are in [Write helpers
 | `compose-helper-list` | When a ticket brings a target's first list | Replaced by a newer list of that target | Never | Until the next ticket brings one, the operator's paths of that target do not count | Which paths are protected |
 | `compose-helper-volumes` | At the first `up` with a service that holds a secret and mounts a volume | When another volume joins; a volume that Docker no longer has is left out then | Never | A later version of the project could hand what is in those volumes to a service that shares files with other users | The names of volumes |
 | `compose-helper-log` | At each call but a `status` | Compose's output is added during the call | Replaced at the next such call | Nothing but the explanation of the last refusal | Any value of the project that Compose printed |
+| `read-helper-list` | When a ticket brings a target's first list | Replaced by a newer list of that target | Never | Until the next ticket brings one, the operator's paths of that target do not count | Which paths are protected |
+| `read-helper-view` | At each call | Never: it is read-only once it is made | By the kernel, when the call's last process ends | Nothing: it is made again | Which paths a read may open. It is in memory only |
 
 **Temporary files.** A write goes to a temporary file in the same directory and is renamed over the target. The temporary file of `keys.rs` (agent keys, approvers, local accounts, reminders, the KV id key) is named `.<name>.<32 hex digits>.tmp`, is created exclusively and with mode 0600, is synced before the rename and is removed if the write fails. The `internal-certs` temporary file is `.<name>.tmp` in the same directory, removed before the write starts if a killed run left one, created exclusively with its final mode, and the directory is synced after the rename. A power cut can leave one temporary file behind. Ferrowarden does not read it.
 

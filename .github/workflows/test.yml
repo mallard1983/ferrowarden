@@ -60,6 +60,12 @@ jobs:
       - name: End-to-end test of the compose helper
         run: bash scripts/compose-helper-test.sh
 
+      # The whole `ferrowarden-read` helper, as root, against a program that
+      # attacks it, in a throwaway container. A step of this job for the same
+      # reason.
+      - name: End-to-end test of the read helper
+        run: bash scripts/read-helper-test.sh
+
       # The licence policy (deny.toml): every crate is under a permissive
       # licence, none is copyleft. cargo-deny is a tool of this job only, never
       # a dependency of Ferrowarden, installed at a pinned version with its
