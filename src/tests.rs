@@ -1,4 +1,5 @@
 use super::*;
+use std::time::Duration;
 
 fn parse(args: &[&str]) -> Cli {
     parse_args(args.iter().map(|a| a.to_string()))
@@ -73,6 +74,10 @@ const OTHER_CA: &str = concat!(
 const METRICS_TEST_TOKEN: &str = "tls-test-metrics-token-0123456789";
 
 /// A metrics router with a bearer token, over a minimal state.
+fn test_limits() -> listener::Limits {
+    listener::Limits::new(&config::ConnectionsConfig::default(), "")
+}
+
 fn metrics_router() -> axum::Router {
     let mut cfg: Config = ::config::Config::builder()
         .add_source(::config::File::from_str(
@@ -160,6 +165,7 @@ async fn the_metrics_listener_serves_tls_with_the_configured_certificate() {
         metrics_router(),
         addr,
         Some(tls),
+        test_limits(),
         stop_rx,
     ));
     wait_until_listening(addr).await;
@@ -226,6 +232,7 @@ async fn the_metrics_listener_without_tls_is_plain_http_and_stops_gracefully() {
         metrics_router(),
         addr,
         None,
+        test_limits(),
         stop_rx,
     ));
     wait_until_listening(addr).await;
@@ -283,7 +290,6 @@ fn kv_config(extra: serde_json::Value) -> Config {
         .extend(extra.as_object().unwrap().clone());
     serde_json::from_value(serde_json::json!({
         "unlock_mode": "file",
-        "admin_key": "a".repeat(32),
         "vault": { "backend": "kv", "kv": kv },
     }))
     .unwrap()
@@ -341,7 +347,7 @@ fn the_kv_flavour_is_added_when_the_server_has_said_it() {
 #[test]
 fn the_native_startup_event_has_no_kv_details_and_keeps_its_unlock_mode() {
     let config: Config = serde_json::from_value(serde_json::json!({
-        "unlock_mode": "manual", "admin_key": "a".repeat(32)
+        "unlock_mode": "manual"
     }))
     .unwrap();
     let v = serde_json::to_value(startup_event(&config, 0)).unwrap();
@@ -412,7 +418,7 @@ fn keys_is_a_subcommand_that_takes_the_rest_of_the_arguments() {
 fn the_startup_event_says_whether_local_accounts_are_on() {
     let build = |ui: serde_json::Value| -> Config {
         serde_json::from_value(serde_json::json!({
-            "unlock_mode": "manual", "admin_key": "a".repeat(32), "ui": ui
+            "unlock_mode": "manual", "ui": ui
         }))
         .unwrap()
     };

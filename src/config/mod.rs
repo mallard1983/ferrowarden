@@ -181,6 +181,12 @@ pub struct Config {
     #[serde(default)]
     pub trusted_proxies: String,
 
+    /// How many connections each listener holds open (src/listener.rs).
+    /// `[connections]` in the TOML file, `FERROWARDEN_CONNECTIONS__*` in the
+    /// environment.
+    #[serde(default)]
+    pub connections: ConnectionsConfig,
+
     /// Optional path prefix for every API route except `/health`, e.g.
     /// `/k7f3q9` serves the API at `/k7f3q9/v1/forward`. Empty (default)
     /// serves it at `/v1/...`. Use a hard-to-guess value to keep generic
@@ -276,6 +282,30 @@ pub struct Config {
     /// targets file is, and the targets the configuration file itself defines.
     #[serde(default)]
     pub ssh: SshConfig,
+}
+
+/// `[connections]`: the most connections each listener (the API, the admin
+/// UI, the metrics) has open at once. One over a limit is closed unread.
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ConnectionsConfig {
+    /// In all. `FERROWARDEN_CONNECTIONS__MAX`.
+    pub max: usize,
+    /// From one address (an IPv6 /64 counts as one). The addresses of
+    /// `trusted_proxies` have only the limit in all: what comes from one is
+    /// many clients. `FERROWARDEN_CONNECTIONS__MAX_PER_ADDRESS`.
+    pub max_per_address: usize,
+}
+
+impl Default for ConnectionsConfig {
+    fn default() -> Self {
+        Self {
+            max: 512,
+            // Not small: behind Docker's port mapping or a proxy that isn't
+            // configured, every client can have the same address.
+            max_per_address: 256,
+        }
+    }
 }
 
 /// `[ssh]`: the SSH targets agents can run commands on, through
@@ -2579,6 +2609,13 @@ impl Config {
         if self.forward_timeout_secs == 0 {
             return Err(FerroError::Config(
                 "forward_timeout_secs must be greater than 0".to_string(),
+            ));
+        }
+
+        if self.connections.max == 0 || self.connections.max_per_address == 0 {
+            return Err(FerroError::Config(
+                "connections.max and connections.max_per_address must be greater than 0"
+                    .to_string(),
             ));
         }
 

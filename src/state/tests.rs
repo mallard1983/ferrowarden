@@ -22,6 +22,7 @@ fn test_config() -> Config {
         forward_timeout_secs: 30,
         forward_ca_file: String::new(),
         trusted_proxies: String::new(),
+        connections: Default::default(),
         api_prefix: String::new(),
         agent_rate_limit_per_minute: 120,
         agent_rate_limit_burst: 20,

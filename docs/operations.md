@@ -486,6 +486,21 @@ curl -H "Authorization: Bearer $(cat secrets/metrics_token)" http://<ferrowarden
 
 Useful alerts: `ferrowarden_vault_unlocked == 0` (every proxy request is failing), `time() - ferrowarden_vault_last_sync_timestamp_seconds > 600` (the vault copy is stale), and a rising `ferrowarden_auth_failures_total`. To rotate the metrics token, write the new secret file, restart Ferrowarden and update the file Prometheus reads (`credentials_file`). Setup, every metric, TLS and the privacy rules are in [metrics.md](metrics.md); the dashboard is in [`examples/grafana`](../examples/grafana/README.md).
 
+### Connection limits
+
+Each listener (the API, the admin UI, the metrics) limits what a client can hold open before it has shown a key:
+
+- **The headers of a connection's first request have 15 seconds to arrive**, counted from the connect (with TLS, from the end of the handshake, which has 10 seconds of its own). After that the connection is closed.
+- **An HTTP/1 connection that has had a request may be idle for 150 seconds.** The headers of the next request have to arrive in that time. After that the connection is closed. These times aren't settings.
+- **An HTTP/2 connection** on which nothing arrives for 30 seconds is pinged, and closed if there's no answer within 15 seconds.
+- **At most `connections.max` connections** are open per listener (default 512), and at most `connections.max_per_address` from one address (default 256). One over a limit is closed before anything is read from it, and the log has a warning with the address, at most once a minute.
+
+There's no limit on how long a request takes once its headers are in: a request held for an approval and a slow upload go on until their own limits.
+
+**Behind a reverse proxy** every client comes from the proxy's address. List it in `trusted_proxies`: then only `connections.max` applies to it. The proxy has to close idle connections to Ferrowarden before Ferrowarden does, or it can send a request on a connection that is just being closed, and its client gets a 502. The defaults of nginx (60 s), Traefik (90 s) and Caddy (120 s) are below the 150 seconds, so there's nothing to set. If you raised your proxy's idle time, keep it below 150 seconds. Docker can have the same effect as a proxy: with its userland proxy or Docker Desktop, every client can appear as the bridge's gateway. That's why the limit per address is high. Lower it if your clients connect directly and you know how many connections one needs.
+
+**File descriptors.** Each connection uses one, and three listeners at 512 can use 1536. If the process may open fewer (`ulimit -n`, the container's `nofile`), raise that or lower `connections.max`. Out of descriptors, Ferrowarden accepts no new connection until some close.
+
 ### Push notifications
 
 Ferrowarden can push blocked requests, repeated authentication failures, vault lock and unlock failures, and (opt-in) admin changes to Gotify, ntfy or a generic webhook. Configure a sender (`[notify]`, `FERROWARDEN_NOTIFY__*`), put its token in a secret file (`FERROWARDEN_NOTIFY_*_TOKEN_FILE`), restart, then check it:

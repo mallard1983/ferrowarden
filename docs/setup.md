@@ -351,6 +351,8 @@ Environment variables mirror config file keys with the `FERROWARDEN_` prefix:
 | `admin_rate_limit_per_minute` | `FERROWARDEN_ADMIN_RATE_LIMIT_PER_MINUTE` | `30` — sustained admin requests per minute per client IP |
 | `admin_rate_limit_burst` | `FERROWARDEN_ADMIN_RATE_LIMIT_BURST` | `5` — keep low; slows admin key guessing |
 | `trusted_proxies` | `FERROWARDEN_TRUSTED_PROXIES` | *(empty)* — CIDRs/IPs of reverse proxies whose `X-Forwarded-For` is trusted for rate limiting |
+| `connections.max` | `FERROWARDEN_CONNECTIONS__MAX` | `512` — the most connections each listener (the API, the admin UI, the metrics) has open at once. One more is closed unread ([operations.md](operations.md#connection-limits)) |
+| `connections.max_per_address` | `FERROWARDEN_CONNECTIONS__MAX_PER_ADDRESS` | `256` — the most of them from one address; an IPv6 /64 counts as one. Doesn't apply to the addresses in `trusted_proxies` |
 | `ui.bind` | `FERROWARDEN_UI__BIND` | *(empty: admin web UI disabled)* — e.g. `0.0.0.0:3001`; see [admin-ui.md](admin-ui.md) |
 | `ui.vaultwarden_url`, `ui.vaultwarden_ca_file` | `FERROWARDEN_UI__VAULTWARDEN_URL`, `FERROWARDEN_UI__VAULTWARDEN_CA_FILE` | **deprecated aliases** of `vault.url` and `vault.ca_file` (a warning is logged) |
 | `ui.insecure_http` | `FERROWARDEN_UI__INSECURE_HTTP` | `false` — serve the sign-in form over plain HTTP (local testing only) |

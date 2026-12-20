@@ -334,7 +334,7 @@ Environment variables: `FERROWARDEN_APPROVAL__WAIT_SECS` and so on, and `FERROWA
 
 ## Reverse proxies and timeouts
 
-A held request lasts up to `approval.wait_secs` and then the forward itself (`forward_timeout_secs`, 30 by default). Ferrowarden does not cut it off earlier: the server has no request timeout of its own. **A reverse proxy in front of the API port needs a read timeout above `wait_secs`**, 300 seconds at most, plus the forward time. Without that, the proxy gives up first and the agent sees a gateway error, not `approval_pending`.
+A held request lasts up to `approval.wait_secs` and then the forward itself (`forward_timeout_secs`, 30 by default). Ferrowarden does not cut it off earlier: the server has no request timeout of its own (only the headers have to arrive [in time](operations.md#connection-limits)). **A reverse proxy in front of the API port needs a read timeout above `wait_secs`**, 300 seconds at most, plus the forward time. Without that, the proxy gives up first and the agent sees a gateway error, not `approval_pending`.
 
 The MCP server's default timeout is 400 seconds so that it never gives up before Ferrowarden answers. If you set `FERROWARDEN_MCP_TIMEOUT_SECS` yourself, keep it above `approval.wait_secs` plus `forward_timeout_secs`. Agents that call the API directly need the same.
 

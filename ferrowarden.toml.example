@@ -177,6 +177,16 @@ tls_key_file = "/run/certs/server.key"
 # here, and nothing above is affected. Keep any root setting you add above this
 # line.
 
+# ── Connection limits ───────────────────────────────────────────────────────
+
+# The most connections each listener has open at once, in all and from one
+# address. The addresses in trusted_proxies have only the limit in all.
+# See docs/operations.md, "Connection limits".
+# [connections]
+# max = 512
+# max_per_address = 256
+
+
 # ── Vault ────────────────────────────────────────────────────────────────────
 
 # The vault backend is "native" (the default): Ferrowarden speaks the Bitwarden

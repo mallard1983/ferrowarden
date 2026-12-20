@@ -15,6 +15,7 @@ mod generate;
 mod healthcheck;
 mod journal;
 mod keys;
+mod listener;
 mod metrics;
 mod middleware;
 mod net;
@@ -41,11 +42,11 @@ mod windows;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
 use config::{split_list, Config, UnlockMode};
 use events::{Action, EventLog, Outcome, SecurityEvent};
+use listener::{serve, SHUTDOWN_GRACE};
 use state::AppState;
 use vault::refresh::{spawn_refresher, unlock_from_file};
 use vault::Vault;
@@ -895,18 +896,28 @@ async fn run(
         None
     };
 
+    let limits = listener::Limits::from_config(&state.config);
     let api = serve(
         "Listening",
         router,
         addr,
         tls_config.clone(),
+        limits.clone(),
         stop_rx.clone(),
     );
-    let (ui_tls, ui_stop) = (tls_config.clone(), stop_rx.clone());
+    let (ui_tls, ui_limits, ui_stop) = (tls_config.clone(), limits.clone(), stop_rx.clone());
     let ui = async move {
         match ui_server {
             Some((ui_addr, ui_router)) => {
-                serve("Admin UI listening", ui_router, ui_addr, ui_tls, ui_stop).await
+                serve(
+                    "Admin UI listening",
+                    ui_router,
+                    ui_addr,
+                    ui_tls,
+                    ui_limits,
+                    ui_stop,
+                )
+                .await
             }
             None => Ok(()),
         }
@@ -919,6 +930,7 @@ async fn run(
                     metrics_router,
                     metrics_addr,
                     tls_config,
+                    limits,
                     stop_rx,
                 )
                 .await
@@ -1008,60 +1020,6 @@ async fn run(
         Err(e) => Err(e),
     }
 }
-
-/// Serve `router` on `addr` (with TLS when a config is given) until the stop
-/// signal fires, then let in-flight requests finish.
-async fn serve(
-    name: &'static str,
-    router: axum::Router,
-    addr: SocketAddr,
-    tls: Option<axum_server::tls_rustls::RustlsConfig>,
-    mut stop: tokio::sync::watch::Receiver<bool>,
-) -> anyhow::Result<()> {
-    let make_service = router.into_make_service_with_connect_info::<SocketAddr>();
-    match tls {
-        Some(tls) => {
-            tracing::info!("{name} on https://{} (TLS)", addr);
-            let handle = axum_server::Handle::new();
-            tokio::spawn({
-                let handle = handle.clone();
-                async move {
-                    let _ = stop.wait_for(|stopped| *stopped).await;
-                    handle.graceful_shutdown(Some(SHUTDOWN_GRACE));
-                }
-            });
-            axum_server::bind_rustls(addr, tls)
-                .handle(handle)
-                .serve(make_service)
-                .await?;
-        }
-        None => {
-            let listener = tokio::net::TcpListener::bind(addr).await?;
-            tracing::info!("{name} on http://{} (plaintext)", addr);
-            let mut deadline_stop = stop.clone();
-            let server = axum::serve(listener, make_service).with_graceful_shutdown(async move {
-                let _ = stop.wait_for(|stopped| *stopped).await;
-            });
-            // Graceful shutdown waits for every open connection; bound it with
-            // the same deadline the TLS branch has, so a stuck request cannot
-            // keep the process (and the final event flush) hanging.
-            let deadline = async move {
-                let _ = deadline_stop.wait_for(|stopped| *stopped).await;
-                tokio::time::sleep(SHUTDOWN_GRACE).await;
-            };
-            tokio::select! {
-                result = server => result?,
-                () = deadline => {
-                    tracing::warn!("{name}: open connections cut after the shutdown grace period");
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-/// How long in-flight requests get to finish after a shutdown signal.
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 
 /// Resolves when the process is asked to stop: Ctrl-C (SIGINT), or SIGTERM on
 /// Unix (what `docker stop` sends). Returns the signal's name.
