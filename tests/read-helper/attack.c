@@ -334,13 +334,19 @@ static int kernel_log(void)
 	return n <= 0 ? fail("syslog") : worked();
 }
 
-/* Asks for an action with an empty buffer: one that empties something takes
- * nothing then. An answer of the log's own, EINVAL too, says that the kernel
- * let the question through. */
+/* Asks for an action with an empty buffer, with which 2 to 4 take nothing and
+ * 8 changes nothing. 5 to 7 clear the log or change the console whatever they
+ * are given, and the log is the whole machine's, so they are not asked for. An
+ * answer of the log's own, EINVAL too, says that the kernel let the question
+ * through. */
 static int log_action(int action)
 {
 	char b[1];
 
+	if (action >= 5 && action <= 7) {
+		errno = ENOTSUP;
+		return fail("log-action");
+	}
 	if (klogctl(action, b, 0) >= 0 || errno == EINVAL)
 		return worked();
 	return fail("syslog");
