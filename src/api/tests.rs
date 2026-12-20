@@ -2958,6 +2958,7 @@ mod session_approvals;
 mod ssh_compose;
 mod ssh_exec;
 mod ssh_keys;
+mod ssh_read;
 mod ssh_targets;
 mod ssh_write_file;
 

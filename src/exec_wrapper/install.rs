@@ -17,6 +17,7 @@
 //! until `sudo`, and with it the installer, is gone: see [`helper::end`]. The
 //! parts every helper call has in common are in `helper.rs`.
 
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use zeroize::Zeroizing;
@@ -62,7 +63,7 @@ pub fn run(cfg: &Config, install: &Install, timeout: Duration) -> Outcome {
     input.extend_from_slice(&install.ticket);
     input.extend_from_slice(&install.content);
 
-    let Some(mut child) = helper::spawn(&cfg.sudo, &cfg.installer, &[]) else {
+    let Some(mut child) = helper::spawn(&cfg.sudo, &cfg.installer, &[], Stdio::null()) else {
         return Outcome::Unavailable;
     };
     match helper::converse(&mut child, &input, deadline, MAX_ANSWER) {

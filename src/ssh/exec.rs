@@ -129,11 +129,30 @@ pub struct ExecRequest {
     /// A call of the host's `ferrowarden-compose` instead of a program to
     /// run: as for `install`, nothing else goes with it.
     pub compose: Option<super::frame::Compose>,
+    /// A call of the host's `ferrowarden-read` instead of a program to run:
+    /// as for `install`, nothing else goes with it.
+    pub root_read: Option<super::frame::RootRead>,
 }
 
 impl ExecRequest {
     /// The request for one call of the host's `ferrowarden-compose`.
     pub fn compose(call: super::frame::Compose) -> Self {
+        Self {
+            compose: Some(call),
+            ..Self::no_program()
+        }
+    }
+
+    /// The request for one call of the host's `ferrowarden-read`.
+    pub fn root_read(call: super::frame::RootRead) -> Self {
+        Self {
+            root_read: Some(call),
+            ..Self::no_program()
+        }
+    }
+
+    /// A request with nothing in it, for a call of a root helper.
+    fn no_program() -> Self {
         Self {
             argv: Vec::new(),
             cwd: None,
@@ -145,7 +164,8 @@ impl ExecRequest {
             makes_bind_file: None,
             git_key: None,
             install: None,
-            compose: Some(call),
+            compose: None,
+            root_read: None,
         }
     }
 }
@@ -247,6 +267,9 @@ pub struct ExecOutcome {
     /// The SHA-384 of the file the main command wrote, when the request had a
     /// `makes_bind_file` and the wrapper hashed it.
     pub bind_file_sha384: Option<[u8; super::frame::SHA384_LEN]>,
+    /// The SHA-384 of the definition a root read ran, as the host's helper
+    /// gave it.
+    pub definition_sha384: Option<[u8; super::frame::SHA384_LEN]>,
     pub duration: Duration,
     /// Bytes of the request sent to the wrapper.
     pub bytes_in: u64,
@@ -375,6 +398,7 @@ struct End {
     timed_out: bool,
     ended_cleanly: bool,
     bind_file_sha384: Option<[u8; super::frame::SHA384_LEN]>,
+    definition_sha384: Option<[u8; super::frame::SHA384_LEN]>,
 }
 
 /// The run's limit as the wrapper takes it: milliseconds, within what the
@@ -477,6 +501,7 @@ pub async fn run_guarded(
         git_key: request.git_key,
         install: request.install.map(|i| i.install),
         compose: request.compose,
+        root_read: request.root_read,
     }
     .encode()
     .map_err(ExecError::Request)?;
@@ -548,6 +573,7 @@ pub async fn run_guarded(
         timed_out,
         ended_cleanly,
         bind_file_sha384,
+        definition_sha384: raw.end.as_ref().and_then(|end| end.definition_sha384),
         duration: started.elapsed(),
         bytes_in: raw.bytes_sent,
         bytes_out,
@@ -908,6 +934,7 @@ fn take(frame: ResponseFrame, raw: &mut Raw, secrets: &[Secret<'_>]) {
             timed_out,
             ended_cleanly,
             bind_file_sha384,
+            definition_sha384,
             ..
         } => {
             raw.end = Some(End {
@@ -915,6 +942,7 @@ fn take(frame: ResponseFrame, raw: &mut Raw, secrets: &[Secret<'_>]) {
                 timed_out,
                 ended_cleanly,
                 bind_file_sha384,
+                definition_sha384,
             })
         }
         ResponseFrame::Refused { reason, message } => {

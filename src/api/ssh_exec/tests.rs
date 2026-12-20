@@ -22,6 +22,7 @@ fn outcome() -> ExecOutcome {
         timed_out: false,
         ended_cleanly: true,
         bind_file_sha384: None,
+        definition_sha384: None,
         duration: Duration::from_millis(1234),
         bytes_in: 99,
         bytes_out: 7,

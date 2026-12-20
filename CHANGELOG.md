@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format is based on 
 
 ## [Unreleased]
 
+### Added
+
+- **Named root reads over SSH, in part** (#106; [the design](docs/design/root-reads-v0.6.0.md)). Root defines a read on the host by name: one command, the choices a caller has and the paths it may open. A rule `ferrowarden-read NAME ...` on a read target lets an agent call it through `POST /v1/ssh/exec`. Ferrowarden signs a single-use ticket for that read and those choices, held for approval as any read rule's call is, and the new root helper `ferrowarden-read` runs the command where it can open nothing else. New codes: `ssh_read_refused` and `ssh_read_unavailable`; new event details: `read_name`, `read_result` and `read_definition_sha384`. Sockets, kernel messages and firewall rules, hosts that run a vault, and the packages are still to come, so the release archives don't hold the helper yet.
+
 ### Fixed
 
 - **The text of a GitHub release is made from the release notes by a script.** Pasting it left relative links and the banner broken on the release page. `scripts/release-notes.py` writes the notes of a tag with full URLs at that tag, and stops if, as GitHub renders them, a link is still relative or names a file the tag does not hold ([verifying-releases.md](docs/verifying-releases.md#for-maintainers-cutting-a-release)). The banner path in the 0.5.0 notes is corrected, and the documentation test now checks the links and images of every page in `docs/`, not only those of the index.

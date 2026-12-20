@@ -422,9 +422,11 @@ impl Target {
             }
             // A read rule's run is checked against what it reads: its
             // `reads`, or else the working directory of its profile. (The
-            // state of a Compose project is not read from paths.)
+            // state of a Compose project is not read from paths, and what
+            // a root read may show is the helper's to check.)
             if rule.kind == rules::Kind::Read
                 && rule.compose.is_none()
+                && rule.root_read.is_none()
                 && rule.reads.is_none()
                 && !rule
                     .profile

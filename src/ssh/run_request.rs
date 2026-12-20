@@ -167,6 +167,7 @@ pub fn build(inputs: RunInputs<'_>) -> Result<(ExecRequest, Vec<Zeroizing<String
         git_key,
         install: None,
         compose: None,
+        root_read: None,
     };
     Ok((request, scrub))
 }

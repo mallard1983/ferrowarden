@@ -1,5 +1,6 @@
 //! What the wrapper's calls of the host's root helpers have in common: the
-//! installer (`install.rs`) and `ferrowarden-compose` (`compose.rs`).
+//! installer (`install.rs`), `ferrowarden-compose` (`compose.rs`) and
+//! `ferrowarden-read` (`root_read.rs`, which relays its output itself).
 //!
 //! Each is started through `sudo -n`, gets its input on stdin and answers on
 //! stdout; the wrapper reads the answer to the end, judges it itself, and
@@ -7,7 +8,7 @@
 //! is no private directory and no confinement: the helper is not a child that
 //! has to be held in, and it must be able to become root through `sudo`,
 //! which a `no_new_privs` process cannot. The environment is only `PATH`;
-//! stderr is discarded.
+//! stderr is discarded, except a root read's.
 
 use std::ffi::OsStr;
 use std::io;
@@ -28,7 +29,7 @@ const READ_SIZE: usize = 16 * 1024;
 /// Starts `sudo -n <program> <args>` with a pipe for stdin and one for
 /// stdout, in `/`, with nothing in its environment but `PATH`. None when it
 /// could not be started.
-pub fn spawn(sudo: &Path, program: &Path, args: &[&OsStr]) -> Option<Child> {
+pub fn spawn(sudo: &Path, program: &Path, args: &[&OsStr], stderr: Stdio) -> Option<Child> {
     Command::new(sudo)
         .arg("-n")
         .arg(program)
@@ -38,7 +39,7 @@ pub fn spawn(sudo: &Path, program: &Path, args: &[&OsStr]) -> Option<Child> {
         .current_dir("/")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(stderr)
         .spawn()
         .ok()
 }

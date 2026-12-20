@@ -84,6 +84,7 @@ fn command(args: &[&str], stdin: &[u8]) -> ExecRequest {
         git_key: None,
         install: None,
         compose: None,
+        root_read: None,
     }
 }
 
@@ -131,6 +132,7 @@ async fn the_bind_fields_and_the_git_key_reach_the_wrapper_and_the_hash_comes_ba
             timed_out: false,
             ended_cleanly: true,
             bind_file_sha384: Some(hash),
+            definition_sha384: None,
             failed_prepare: None,
         }])
     })
@@ -283,6 +285,7 @@ async fn argv_and_stdin_arrive_intact_and_the_answer_is_read_in_small_pieces() {
         git_key: None,
         install: None,
         compose: None,
+        root_read: None,
     }
     .encode()
     .unwrap()
@@ -299,6 +302,7 @@ async fn a_signal_is_reported_as_a_signal_and_the_target_class_follows_the_key()
             timed_out: false,
             ended_cleanly: false,
             bind_file_sha384: None,
+            definition_sha384: None,
             failed_prepare: None,
         }])
     })
@@ -389,6 +393,7 @@ async fn a_secret_reaches_the_program_and_is_scrubbed_from_what_it_prints_back()
             git_key: None,
             install: None,
             compose: None,
+            root_read: None,
         },
         &secrets,
         &opts(1 << 16),
@@ -583,6 +588,7 @@ async fn a_partial_secret_is_held_back_when_the_wrapper_reports_the_timeout() {
                 timed_out: true,
                 ended_cleanly: true,
                 bind_file_sha384: None,
+                definition_sha384: None,
                 failed_prepare: None,
             },
         ])
@@ -1015,6 +1021,7 @@ async fn a_request_the_wire_cannot_carry_is_refused_before_any_connection() {
             git_key: None,
             install: None,
             compose: None,
+            root_read: None,
         },
     ] {
         let err = run_on(&server, request, &[], &opts(100)).await.unwrap_err();

@@ -1,6 +1,6 @@
 # Named root reads over SSH: design for v0.6.0
 
-**Status: being built.** The helper and the plain view are in the source (`src/read/`), but nothing calls them and no release has them. [Slices](#slices) says what is left. The owner made the four scope decisions below on 2026-12-19. This page is for [#106](https://github.com/mallard1983/ferrowarden/issues/106). It builds on the [SSH design](ssh-v0.5.0.md) and the [SSH security model](../ssh-security.md), which say what exists today: v0.5.0 has no `sudo` rules.
+**Status: being built.** The helper, the plain view and the call from Ferrowarden are in the source, but no release has them. [Slices](#slices) says what is left. The owner made the four scope decisions below on 2026-12-19. This page is for [#106](https://github.com/mallard1983/ferrowarden/issues/106). It builds on the [SSH design](ssh-v0.5.0.md) and the [SSH security model](../ssh-security.md), which say what exists today: v0.5.0 has no `sudo` rules.
 
 ## Goal
 
@@ -172,6 +172,8 @@ On 2026-12-19, in a throwaway container (x86_64, kernel 6.18 on WSL2, Landlock A
 
 **The copy of the firewall rules** was tried with three rulesets: a hand-written one (sets, maps, a named counter, limits, NAT, 34 objects), one like Docker's made with `iptables-nft`, and a set of 20,000 addresses. In each, `nft list ruleset` gave the same text for the copy as for the original, and the original was unchanged. The copy was made and listed in one step there, not yet inside the whole view.
 
+**What slice 2 tests.** `tests/ssh.rs` makes real calls through Ferrowarden, `sshd`, the wrapper, `sudo` and the helper ([cicd.md](../cicd.md#the-ssh-target-and-its-end-to-end-suite)). During one, a process of the same run user tries to open the descriptors and the environment of every process of the call, and gets none. The wrapper's own tests cover a helper that says something else, says nothing, never reads, never stops, or runs past its time.
+
 **What slice 1 tests.** `scripts/read-helper-test.sh` runs the real helper in a throwaway container, in CI too. Each attack there is run with every layer that should stop it switched off, where it must work, then with all layers on, and then with each of those layers alone. That showed one thing the table above doesn't: Landlock doesn't stop a process with `CAP_PERFMON` from reading another's environment, so there it is the empty root and the dropped capabilities that each do. On a Debian system with 836 libraries, finding them took 0.16 seconds and showing them 0.03.
 
 An earlier experiment (2026-12-16, in a comment on #106) covered file names on stdin, archives of a parent directory, bind aliases and hard links.
@@ -191,7 +193,7 @@ An earlier experiment (2026-12-16, in a comment on #106) covered file names on s
 Each is a pull request of its own.
 
 1. **The helper and the plain view** (built)**:** the definition, the ticket, the view and the attack suite, in a throwaway container in CI. No way to call it yet.
-2. **The call:** the wrapper's request, the rule, the event and the approval path in Ferrowarden.
+2. **The call** (built)**:** the wrapper's request, the rule, the event and the approval path in Ferrowarden.
 3. **The powers,** one at a time, each with its attack tests.
 4. **The vault's host:** the container checks, the `service` and `never` lines and the stand-in vault in the suite. Until this is in, the helper refuses a host that runs Ferrowarden or a vault, in a container or outside one.
 5. **Packaging and documents:** the `.deb`, the archive, the guide and the security model.

@@ -1424,6 +1424,150 @@ async fn the_compose_helper_gets_the_protected_paths_and_an_approved_call() {
     );
 }
 
+// ── ferrowarden-read (#106) ───────────────────────────────────────────────────
+
+/// The target the reads on the host name (docker/ssh-target.Dockerfile).
+const ROOT_READ_TARGET: &str = "e2e-root-read";
+/// Where the files are that only root can read.
+const ROOT_READ_LOGS: &str = "/var/log/fw-root-read";
+
+impl Env {
+    async fn root_read_target(&self) {
+        self.target(
+            ROOT_READ_TARGET,
+            false,
+            json!([
+                { "allow": "ferrowarden-read app-log *", "kind": "read" },
+                { "allow": "ferrowarden-read kept-log", "kind": "read" },
+                { "allow": "ferrowarden-read slow", "kind": "read" },
+                { "allow": "ferrowarden-read nowhere", "kind": "read" },
+            ]),
+            json!({ "protected_paths": [format!("{ROOT_READ_LOGS}/kept.log")] }),
+        )
+        .await;
+    }
+}
+
+/// What a shell script of the read user prints on the host.
+fn as_read_user(script: &str) -> String {
+    let (_, out) = on_host(&[
+        "setpriv",
+        "--reuid",
+        READ_USER,
+        "--regid",
+        READ_USER,
+        "--init-groups",
+        "bash",
+        "-c",
+        script,
+    ]);
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The whole way of a root read, with the real wrapper, `sudo` and helper: a
+/// log that the run user cannot open is read by the name root gave it, with a
+/// choice root offers, and nothing else is.
+#[tokio::test]
+async fn a_root_read_gives_the_log_root_named_and_nothing_else() {
+    let Some(env) = Env::load().await else { return };
+    env.root_read_target().await;
+    let own = as_read_user(&format!("cat {ROOT_READ_LOGS}/app.log; echo $?"));
+    assert_eq!(own, "1\n", "the run user can read the log by itself");
+
+    let argv = json!(["ferrowarden-read", "app-log", "2"]);
+    let (status, j, id) = env
+        .exec(&json!({ "target": ROOT_READ_TARGET, "argv": argv }))
+        .await;
+    assert_eq!(status, 200, "{j}");
+    assert_eq!(j["stdout"], "root-log-line-2\nroot-log-line-3\n", "{j}");
+    assert_eq!((&j["exit_code"], &j["stderr"]), (&json!(0), &json!("")));
+    let e = env.ssh_event(&id).await;
+    let d = &e["ferrowarden"]["details"];
+    assert_eq!(d["read_name"], "app-log");
+    assert_eq!(d["read_result"], "ok");
+    let (ok, hash) = on_host(&["sha384sum", "/etc/ferrowarden-exec/reads/app-log.conf"]);
+    assert!(ok);
+    let hash = String::from_utf8_lossy(&hash);
+    assert_eq!(
+        d["read_definition_sha384"].as_str(),
+        hash.split_whitespace().next(),
+        "the event names the definition that ran"
+    );
+
+    for (words, reason) in [
+        // A choice root does not offer, a file the operator protects, and a
+        // read root has not defined.
+        (&["app-log", "3"][..], "choice_not_offered"),
+        (&["kept-log"], "file_protected"),
+        (&["nowhere"], "not_defined"),
+    ] {
+        let argv: Vec<&str> = [&["ferrowarden-read"], words].concat();
+        let (status, j, id) = env
+            .exec(&json!({ "target": ROOT_READ_TARGET, "argv": argv }))
+            .await;
+        assert_eq!(
+            (status, j["code"].as_str()),
+            (409, Some("ssh_read_refused")),
+            "{words:?}: {j}"
+        );
+        let e = env.ssh_event(&id).await;
+        assert_eq!(e["ferrowarden"]["details"]["read_result"], reason);
+    }
+}
+
+/// During a call, the wrapper holds the ticket and the output of the command.
+/// A process of the same run user can see neither: it cannot look at the
+/// descriptors or the environment of any process of the call.
+#[tokio::test]
+async fn a_process_of_the_run_user_cannot_look_into_a_root_read() {
+    let Some(env) = Env::load().await else { return };
+    env.root_read_target().await;
+    let call = json!({
+        "target": ROOT_READ_TARGET,
+        "argv": ["ferrowarden-read", "slow"],
+        "timeout_secs": 8,
+    });
+    let look = async {
+        let names = "for p in /proc/[0-9]*; do cat $p/comm 2>/dev/null; done";
+        let mut seen = String::new();
+        for _ in 0..60 {
+            let (_, out) = on_host(&["bash", "-c", names]);
+            seen = String::from_utf8_lossy(&out).into_owned();
+            if seen.lines().any(|l| l == "sleep") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // Every process whose descriptors or environment this user can read,
+        // beside one of its own to show that it would see them.
+        let open = as_read_user(
+            "sleep 5 & own=$!; for p in /proc/[0-9]*; do \
+             if ls $p/fd/0 >/dev/null 2>&1 || head -c 1 $p/environ >/dev/null 2>&1; then \
+             [ ${p#/proc/} = $own ] && echo own || cat $p/comm; fi; done; kill $own",
+        );
+        (seen, open)
+    };
+    let ((status, j, _), (seen, open)) = tokio::join!(env.exec(&call), look);
+    for process in ["ferrowarden-exe", "sudo", "ferrowarden-rea", "sleep"] {
+        assert!(
+            seen.lines().any(|l| l == process),
+            "{process} was not running: {seen}"
+        );
+        assert!(
+            !open.lines().any(|l| l == process),
+            "{process} is open to its user: {open}"
+        );
+    }
+    assert!(open.lines().any(|l| l == "own"), "nothing was seen: {open}");
+
+    // Its time was up: the call says so, and nothing of it is left.
+    assert_eq!(status, 200, "{j}");
+    assert_eq!(j["timed_out"], true, "{j}");
+    let (_, left) = on_host(&["bash", "-c", "cat /proc/[0-9]*/comm"]);
+    let left = String::from_utf8_lossy(&left).into_owned();
+    assert!(!left.contains("ferrowarden-rea"), "{left}");
+}
+
 /// An argument is an argument: shell syntax in it is text. `echo` prints it
 /// back verbatim on a read target and on a write target, and the files its
 /// redirections name were never made.

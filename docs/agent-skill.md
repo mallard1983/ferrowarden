@@ -420,6 +420,19 @@ Each service line is: the service, its state, its health, its exit code. `refuse
 - `503` `ssh_compose_unavailable`: Ferrowarden cannot sign the request (no install key, or too many protected paths on the host). Nothing was sent. Tell the operator.
 - `502` `ssh_compose_unknown`: no answer arrived (a timeout, a lost connection, the helper missing or its answer invalid), so **the project may have changed**. Ask for its `status` first. Do not repeat an `up` or `down` on a guess.
 
+### Read what only root can read
+
+Not in a release yet. A host's operator can define reads by name, such as a log that only root can open. If the user tells you one exists, call it by its name and its choices, in the order the user gives:
+
+```json
+{ "target": "web1-ro", "argv": ["ferrowarden-read", "nginx-log", "200", "error.log"] }
+```
+
+`stdout`, `stderr` and `exit_code` are those of the command root wrote. You can't add an argument, a path or an option.
+
+- `409` `ssh_read_refused`: nothing ran. The message has the reason. `choice_not_offered` means root doesn't offer that value: ask the user which ones there are, and do not guess. `list_not_adopted` and `lock_busy` are worth one more try. Anything else is for the operator.
+- `503` `ssh_read_unavailable`: Ferrowarden cannot sign the request. Nothing was sent. Tell the operator.
+
 ### Write a file
 
 ```
@@ -481,6 +494,8 @@ Every refusal is an answer, not a fault to route round. Find the code in the tab
 | `503` `{"error":"Vault is locked"}` | The vault is locked | Tell the user; do not retry automatically |
 | `502` `ssh_compose_unknown` | The result of a `ferrowarden-compose` call is not known | Ask for `status` before doing anything else |
 | `503` `ssh_compose_unavailable` | Ferrowarden cannot call `ferrowarden-compose` | Tell the operator |
+| `409` `ssh_read_refused` | `ferrowarden-read` refused the read. Nothing ran | See its reason in the message; do not guess other choices |
+| `503` `ssh_read_unavailable` | Ferrowarden cannot call `ferrowarden-read` | Tell the operator |
 
 The `400` and `401` answers are the same as for a forward. A message from a refusal never repeats your argv, so you cannot learn from it what a rule looks like.
 

@@ -492,6 +492,8 @@ fn reason_codes_are_the_documented_snake_case_list() {
         (Reason::SshWriteUnknown, "ssh_write_unknown"),
         (Reason::SshComposeUnavailable, "ssh_compose_unavailable"),
         (Reason::SshComposeUnknown, "ssh_compose_unknown"),
+        (Reason::SshReadUnavailable, "ssh_read_unavailable"),
+        (Reason::SshReadRefused, "ssh_read_refused"),
     ];
     assert_eq!(all.len(), Reason::ALL.len());
     for ((reason, code), listed) in all.into_iter().zip(Reason::ALL) {
