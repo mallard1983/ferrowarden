@@ -689,3 +689,16 @@ fn a_value_is_named_as_itself_before_another_value_whose_decoded_form_it_is() {
         assert_eq!(out, r#"{"ticket":"[CAPTURED:ticket]"}"#);
     }
 }
+
+/// A value whose decoded form is the front of a credential shape (`Bearer
+/// abcd` of `Bearer abcdLONGTOKEN`): the whole of what the shape holds goes.
+#[test]
+fn a_value_that_covers_the_front_of_a_shape_takes_all_of_it() {
+    let token = crate::test_values::random_secret();
+    let secret = format!("Bearer%20{}", &token[..8]);
+    let out = scrub_response(&format!("Authorization: Bearer {token}"), &[&secret]);
+    assert!(!out.contains(&token[8..]), "the rest is left: {out}");
+    // A token that is a value itself keeps the word before it.
+    let out = scrub_response(&format!("Authorization: Bearer {token}"), &[&token]);
+    assert_eq!(out, "Authorization: Bearer [REDACTED]");
+}

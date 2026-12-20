@@ -1132,3 +1132,29 @@ fn the_basic_token_of_a_url_holds_its_user_and_password_decoded() {
     }
     assert!(basic_token(&Url::parse("http://h/").unwrap()).is_none());
 }
+
+/// A redaction pattern that the values of a repeated header match only when
+/// they are joined, as they are returned.
+#[test]
+fn a_pattern_that_the_joined_values_of_a_header_match_is_applied() {
+    let redact = crate::redact::RedactSpec {
+        json_fields: vec![],
+        patterns: vec!["BEGIN, [A-Z]+, END".to_string()],
+    }
+    .compile()
+    .unwrap();
+    let mut headers = HeaderMap::new();
+    for value in ["BEGIN", "CONFIDENTIAL", "END"] {
+        headers.append("x-result", value.parse().unwrap());
+    }
+    headers.append("x-other", "BEGIN".parse().unwrap());
+    let up = UpstreamResponse {
+        status: 200,
+        headers,
+        body: b"{}".to_vec().into(),
+        tls: None,
+    };
+    let out = render_response(&up, &[], false, &redact);
+    assert!(!out.headers["x-result"].contains("CONFIDENTIAL"));
+    assert_eq!(out.headers["x-other"], "BEGIN");
+}

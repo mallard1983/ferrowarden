@@ -620,7 +620,19 @@ pub fn render_response(
             .iter()
             .filter_map(|v| v.to_str().ok())
             .collect();
-        if sent.len() > 1 && secrets.is_made_by_joining(&sent, repeated_separator(name)) {
+        if sent.len() < 2 {
+            continue;
+        }
+        // Each value was checked on its own; joined, they can make a secret
+        // or a shape that a pattern finds and that no one of them holds.
+        let between = repeated_separator(name);
+        let checked = |text: &str| redact.redact_patterns(&scrub_response_with(text, secrets));
+        let alone: Option<Vec<String>> = sent.iter().map(|v| checked(v)).collect();
+        let joined = checked(&sent.join(between));
+        if secrets.is_made_by_joining(&sent, between)
+            || alone.is_none()
+            || joined != alone.map(|a| a.join(between))
+        {
             *shown = crate::proxy::scrub::REDACTED.to_string();
         }
     }

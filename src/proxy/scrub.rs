@@ -384,7 +384,7 @@ impl ScrubSet {
 /// substituted into this request (and of the captured sessions), then the
 /// generic credential patterns.
 pub fn scrub_response_with(body: &str, set: &ScrubSet) -> String {
-    let mut result = set.replace_str(body).unwrap_or_else(|| body.to_string());
+    let mut result = replace_with_shapes(body, set);
 
     for (re, replacement) in compiled_patterns() {
         if re.is_match(&result) {
@@ -392,31 +392,70 @@ pub fn scrub_response_with(body: &str, set: &ScrubSet) -> String {
         }
     }
 
-    // A replaced value can be a part of a credential shape that the patterns
-    // need to find the rest (a value whose decoded form is `Bearer`, beside a
-    // token). What such a shape held in the text as it came is removed too.
-    let spans = set.spans(body.as_bytes());
-    if !spans.is_empty() {
-        for (re, _) in compiled_patterns() {
-            for found in re.captures_iter(body) {
-                let whole = found.get(0).expect("a match has its whole");
-                if !spans
-                    .iter()
-                    .any(|s| s.start < whole.end() && whole.start() < s.end)
-                {
-                    continue;
-                }
-                // What the pattern replaces: all but the prefix it keeps.
+    result
+}
+
+/// `body` with every form of `set` replaced, where a form that overlaps a
+/// credential shape ([`SCRUB_PATTERNS`]) is replaced together with what the
+/// shape holds. Replacing the form alone could take the shape apart (a value
+/// whose decoded form is `Bearer`, or `Bearer abcd` beside `abcdLONGTOKEN`),
+/// and the patterns would no longer find the rest. A shape no form touches is
+/// left to the patterns.
+fn replace_with_shapes(body: &str, set: &ScrubSet) -> String {
+    let exact = set.spans(body.as_bytes());
+    if exact.is_empty() {
+        return body.to_string();
+    }
+    // Each stretch to replace, and with what: `None` for what a shape holds.
+    let mut parts: Vec<(usize, usize, Option<usize>)> = exact
+        .iter()
+        .map(|s| (s.start, s.end, Some(s.form)))
+        .collect();
+    for (re, _) in compiled_patterns() {
+        for found in re.captures_iter(body) {
+            let whole = found.get(0).expect("a match has its whole");
+            if exact
+                .iter()
+                .any(|s| s.start < whole.end() && whole.start() < s.end)
+            {
+                // What the pattern replaces: all but the prefix it keeps, and
+                // the closing quote of a member's value.
                 let from = found.get(1).map_or(whole.start(), |kept| kept.end());
                 let held = body[from..whole.end()].trim_end_matches('"');
-                if held.chars().count() >= MIN_SCRUB_LEN && result.contains(held) {
-                    result = result.replace(held, REDACTED);
+                let to = from + held.len();
+                // Held within one form, it goes with that form's text.
+                if !exact.iter().any(|s| s.start <= from && to <= s.end) {
+                    parts.push((from, to, None));
                 }
             }
         }
     }
-
-    result
+    parts.sort_by_key(|&(start, end, _)| (start, std::cmp::Reverse(end)));
+    let mut merged: Vec<(usize, usize, Option<usize>)> = Vec::with_capacity(parts.len());
+    for (start, end, form) in parts {
+        match merged.last_mut() {
+            Some(last) if start < last.1 => {
+                last.1 = last.1.max(end);
+                last.2 = match (last.2, form) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    _ => None,
+                };
+            }
+            _ => merged.push((start, end, form)),
+        }
+    }
+    let mut out = String::with_capacity(body.len());
+    let mut copied = 0;
+    for (start, end, form) in merged {
+        if start < copied || start == end {
+            continue;
+        }
+        out.push_str(&body[copied..start]);
+        out.push_str(form.map_or(REDACTED, |f| set.forms[f].1.as_str()));
+        copied = end;
+    }
+    out.push_str(&body[copied..]);
+    out
 }
 
 /// JSON member names whose string values are always removed from a JSON
