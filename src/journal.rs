@@ -1180,9 +1180,7 @@ impl Writer {
             if self.fail {
                 return Err(io::Error::other("a test made this write fail"));
             }
-            // data-inventory: audit-journal
-            self.file.set_len(self.segment_bytes)?;
-            self.file.sync_data()?;
+            self.cut_back()?;
         }
         let total = list_segments(&self.dir)
             .and_then(|s| segments_bytes(&s))
@@ -1194,6 +1192,26 @@ impl Writer {
         let note = json!({ "previous_segment": self.segment, "previous_end": end });
         *self = next;
         self.write_open(note)
+    }
+
+    /// Cut the segment back to its last synced record.
+    #[cfg(not(windows))]
+    fn cut_back(&self) -> io::Result<()> {
+        // data-inventory: audit-journal
+        self.file.set_len(self.segment_bytes)?;
+        self.file.sync_data()
+    }
+
+    /// Cut the segment back to its last synced record. Windows lets a handle
+    /// that may only append do nothing but append ("Access is denied" for a
+    /// change of the length), so the cut is made through a handle of its own.
+    #[cfg(windows)]
+    fn cut_back(&self) -> io::Result<()> {
+        let path = self.dir.join(&self.segment);
+        // data-inventory: audit-journal
+        let file = std::fs::OpenOptions::new().write(true).open(path)?;
+        file.set_len(self.segment_bytes)?;
+        file.sync_data()
     }
 
     /// Append `batch` with one sync: all of it is on the disk, or none of it
