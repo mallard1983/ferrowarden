@@ -17,10 +17,10 @@ use crate::middleware::request_context::RequestContext;
 use crate::policy::KeyPolicy;
 use crate::proxy::forward::{ProxyRequest, ProxyResponse, ZeroizingHeaders};
 use crate::proxy::placeholder::{self, Collected, Placeholder};
-use crate::proxy::scrub::{cards, Secret};
+use crate::proxy::scrub::{cards, ScrubSet, Secret};
 use crate::proxy::substitute::HostRules as SessionHostRules;
 use crate::proxy::{
-    check_credentials, fetch_credentials, render_response, send_request, substitute_json,
+    check_credentials, fetch_credentials, render_response_bounded, send_request, substitute_json,
     substitute_str, zeroize_json, Budget, CredentialPlan, ForwardLimits, HostRules,
     FORWARD_SUBSTITUTED_MAX,
 };
@@ -988,6 +988,7 @@ async fn run_forward(
         key_name: &agent.name,
         origin: &origin,
         generation,
+        key_generation: agent.session_generation,
         sources: &new_sources,
         bound: &bound,
     };
@@ -1052,7 +1053,11 @@ async fn run_forward(
         .collect();
     secrets.extend(card_forms.iter().map(|v| Secret::redacted(v.as_str())));
 
-    let mut response = render_response(&up, &secrets, card_forward, &redact);
+    let basic = crate::proxy::forward::basic_token(&subst_target);
+    secrets.extend(basic.iter().map(|v| Secret::redacted(v.as_str())));
+
+    let set = ScrubSet::new(&secrets);
+    let mut response = render_response_bounded(up, set, card_forward, redact).await;
     if !captures.is_empty() {
         response.captures = Some(results);
     }

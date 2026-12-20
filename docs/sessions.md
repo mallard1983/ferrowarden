@@ -191,7 +191,7 @@ This is the same idea as the host binding on vault credentials ([security.md](se
 
 Every session value of the calling key is removed from every response of that key, whether or not the request used it. The exact value, in its raw, JSON-escaped, URL-encoded and four base64 forms, is replaced with `[CAPTURED:name]`. This covers the body, the header values (including `Set-Cookie`) and error bodies. A target that echoes the token back, or an error page that quotes it, does not leak it.
 
-A value that was **found** at a capture source but could not be stored is removed too, as `[REDACTED]`: it was `too_long`, `expired`, a `card_number`, the vault was locked meanwhile (`vault_locked`), or the key was at its `limit_reached`.
+A value that was **found** at a capture source but could not be stored is removed too, as `[REDACTED]`: it was `too_long`, `expired`, a `card_number`, the vault was locked meanwhile (`vault_locked`), the key's policy was changed meanwhile (`key_changed`), or the key was at its `limit_reached`.
 
 Some cases cannot be hidden:
 
@@ -215,6 +215,7 @@ Scrubbing is exact-value matching, plus a structural pass for JSON bodies that e
 | `limit_reached` | The key holds `sessions.max_per_key` live sessions already. Replacing a name it already has does not count as new. | no | `[REDACTED]` |
 | `card_number` | The value holds a card number. A session is sent later without any card approval, so a card number is never stored as one. | no | `[REDACTED]` |
 | `vault_locked` | The vault was locked while the login request was out. Locking clears every session, and a capture from before the lock is not stored into the next unlock. | no | `[REDACTED]` |
+| `key_changed` | The key's policy was changed, or the key was revoked, while the login request was out. Either clears the key's sessions, and a capture made under the old policy is not stored under the new one. Log in again. | no | `[REDACTED]` |
 
 ## Listing and deleting
 
@@ -248,7 +249,7 @@ There is no key-policy field for captured sessions in this release. The reasonin
 
 - Capturing only ever **removes** values from what the agent sees. A key that may call a login endpoint can already send the password and read the answer; capture hides the answer.
 - A session can only be sent back to the origin the same key logged in to, under the key's method policy and the outbound target policy.
-- Every policy change clears the key's sessions, so what was captured under one policy is not carried into another.
+- Every policy change clears the key's sessions, and a login that was still out when the policy changed stores nothing (`key_changed`), so what was captured under one policy is not carried into another.
 
 The operator can switch the feature off with `sessions.enabled = false`. Then any `capture` member or `{{session:` placeholder is a `400` (`sessions_disabled`).
 

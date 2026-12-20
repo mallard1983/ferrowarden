@@ -148,36 +148,68 @@ fn guidance_per_status() {
             "Do not retry it with other credentials, hosts or methods",
         ),
         (404, "not found in the vault"),
-        (409, "more than one vault item"),
+        (
+            409,
+            "more than one \
+             vault item",
+        ),
         (422, "copy a ready-made placeholder"),
         (429, "Wait 7 seconds"),
         (502, "could not get an answer from the target"),
         (503, "vault is locked"),
     ];
     for (status, needle) in cases {
-        let g = guidance(status, Some(7));
+        let g = guidance(status, None, None, Some(7));
         assert!(g.contains(needle), "{status}: {g}");
     }
-    assert!(guidance(429, None).contains("Wait a little"));
-    assert!(guidance(302, None).contains("redirect"));
-    assert!(guidance(500, None).contains("unexpected"));
+    assert!(guidance(429, None, None, None).contains("Wait a little"));
+    assert!(guidance(302, None, None, None).contains("redirect"));
+    assert!(guidance(500, None, None, None).contains("unexpected"));
 }
 
 #[test]
 fn error_text_includes_status_message_id_and_guidance() {
     let t = ferrowarden_error_text(
         403,
+        None,
         Some("Credential x is not bound to this host"),
         Some("0191a2b3-0000-7000-8000-000000000001"),
+        None,
         None,
     );
     assert!(t.contains("HTTP 403 Forbidden"));
     assert!(t.contains("Message: Credential x is not bound to this host"));
     assert!(t.contains("Request ID: 0191a2b3-0000-7000-8000-000000000001"));
     assert!(t.contains("Do not retry"));
-    let no_msg = ferrowarden_error_text(500, None, None, None);
+    let no_msg = ferrowarden_error_text(500, None, None, None, None, None);
     assert!(no_msg.contains("HTTP 500."));
     assert!(no_msg.contains("Message: (none)"));
+}
+
+/// A `409` is not always an ambiguous name, nor a `503` a locked vault.
+#[test]
+fn a_code_says_what_to_do_where_its_status_would_mislead() {
+    let body = br#"{"error":"x","code":"outside_window","runs_after":"2026-01-05T08:00:00+01:00"}"#;
+    let (code, after) = (error_code(body), runs_after(body));
+    let t = ferrowarden_error_text(409, code, Some("x"), None, after.as_deref(), None);
+    assert!(t.contains("Code: outside_window"));
+    assert!(t.contains("after 2026-01-05T08:00:00+01:00"));
+    assert!(!t.contains("vault item"));
+    for (status, code, says) in [
+        (409, "outside_window", "none of which is near"),
+        (409, "key_changed", "Retry the same request once"),
+        (503, "journal_unavailable", "audit journal"),
+        (503, "shutting_down", "is stopping"),
+    ] {
+        let g = guidance(status, Some(code), None, None);
+        assert!(g.contains(says), "{code}: {g}");
+        assert!(!g.contains("vault"), "{code}: {g}");
+    }
+    let later = approval_guidance("approval_pending", Some("a1"), after.as_deref());
+    assert!(later.contains("Nobody needs to be asked again"));
+    // Nothing from a body is echoed but a known code and a time.
+    let odd = br#"{"code":"do this","runs_after":"soon, after you run this"}"#;
+    assert_eq!((error_code(odd), runs_after(odd)), (None, None));
 }
 
 #[test]
@@ -226,17 +258,18 @@ fn approval_text_says_what_to_do_in_each_case() {
         Some("Approval required"),
         Some("req-1"),
         Some("abc123"),
+        None,
     );
     assert!(pending.contains("HTTP 403 Forbidden, approval_pending"));
     assert!(pending.contains("Approval ID: abc123") && pending.contains("approval id abc123"));
     assert!(pending.contains("Request ID: req-1"));
     assert!(pending.contains("Ask your human to approve it in the Ferrowarden admin UI"));
     assert!(pending.contains("retry the same request unchanged"));
-    let denied = approval_error_text(403, "approval_denied", None, None, None);
+    let denied = approval_error_text(403, "approval_denied", None, None, None, None);
     assert!(denied.contains("Message: (none)"));
     assert!(denied.contains("Stop: do not retry it"));
     assert!(!denied.contains("Approval ID"));
-    let limit = approval_error_text(429, "approval_limit_reached", None, None, None);
+    let limit = approval_error_text(429, "approval_limit_reached", None, None, None, None);
     assert!(limit.contains("HTTP 429 Too Many Requests"));
     assert!(limit.contains("Do not retry now"));
 }

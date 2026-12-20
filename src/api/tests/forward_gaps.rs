@@ -200,3 +200,89 @@ async fn an_agent_key_header_that_is_not_text_is_an_invalid_key() {
     assert_eq!(events.len(), 1);
     assert_eq!(events[0]["event"]["reason"], "invalid_key");
 }
+
+/// A target that repeats the request line and the `Authorization` header: the
+/// value comes back as the URL parser wrote it, and as the token the HTTP
+/// client made of the URL's password.
+#[tokio::test]
+async fn a_value_echoed_in_the_form_it_was_sent_is_scrubbed() {
+    let up = upstream(|path, headers| {
+        let auth = headers.get("authorization").cloned().unwrap_or_default();
+        http(
+            200,
+            &[("X-Auth", &auth)],
+            &format!("you sent {path} {auth}"),
+        )
+    })
+    .await;
+    let (app, state) = local_app(|_| {}).await;
+    let value = format!("p!a \"s<{}>", crate::test_values::random_secret());
+    {
+        let mut creds = state.credentials.write().await;
+        creds.insert(
+            "odd".to_string(),
+            vec![CredentialEntry::login("id_odd", &[&up.base()])],
+        );
+        let crate::vault::ActiveVault::Fake(fake) = &*state.vault else {
+            unreachable!("the test state uses the fake vault")
+        };
+        fake.show(&creds);
+        fake.set_password("id_odd", &value);
+    }
+    let (_, token) = make_agent(&app, "agent-a").await;
+    let host = up.base().replace("http://", "");
+    for url in [
+        format!("http://{host}/q?k={{{{vault:odd}}}}&z=1"),
+        format!("http://{host}/a/{{{{vault:odd}}}}/b"),
+        format!("http://user:{{{{vault:odd}}}}@{host}/"),
+    ] {
+        let payload = json!({"request": {"method": "GET", "url": url}});
+        let (status, body) = fwd(&app, &token, payload).await;
+        assert_eq!(status, StatusCode::OK);
+        let text = body["body"].as_str().unwrap();
+        // The echo with the value gone, and nothing more taken out of it.
+        let expected = if url.contains("user:") {
+            "you sent / Basic [REDACTED]"
+        } else if url.contains("/q?") {
+            "you sent /q?k=[REDACTED]&z=1 "
+        } else {
+            "you sent /a/[REDACTED]/b "
+        };
+        assert!(text == expected, "the value or a form of it came back");
+        if url.contains("user:") {
+            assert!(body["headers"]["x-auth"] == "Basic [REDACTED]");
+        }
+    }
+}
+
+/// The key's policy changes while the login is at the target: the session the
+/// answer holds is not kept for the new policy.
+#[tokio::test]
+async fn a_login_that_was_out_during_a_policy_change_stores_no_session() {
+    let held: Arc<std::sync::OnceLock<(Arc<AppState>, String)>> = Arc::default();
+    let ticket = crate::test_values::random_secret();
+    let (during, sent) = (held.clone(), ticket.clone());
+    let up = upstream(move |_, _| {
+        if let Some((state, key_id)) = during.get() {
+            let cause = crate::sessions::DeleteCause::KeyPolicyChange;
+            crate::sessions::clear_key(state, key_id, cause);
+        }
+        http(200, &[], &format!(r#"{{"ticket":"{sent}"}}"#))
+    })
+    .await;
+    let (app, state) = local_app(|_| {}).await;
+    let (id, token) = make_agent(&app, "agent-a").await;
+    let login = json!({
+        "request": {"method": "POST", "url": format!("{}/login", up.base())},
+        "capture": [{"from": "json:/ticket", "as": "t"}]
+    });
+    let (_, body) = fwd(&app, &token, login.clone()).await;
+    assert_eq!(body["captures"][0]["status"], "captured");
+    // From now on the change happens while the request is out.
+    assert!(held.set((state.clone(), id.clone())).is_ok());
+    let (status, body) = fwd(&app, &token, login).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["captures"][0]["status"], "key_changed");
+    assert!(body["body"] == r#"{"ticket":"[REDACTED]"}"#);
+    assert!(state.sessions.values_for_key(&id).is_empty());
+}

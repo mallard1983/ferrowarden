@@ -12,6 +12,7 @@ fn ctx() -> RequestContext {
 fn agent() -> AgentKey {
     AgentKey {
         gens: Default::default(),
+        session_generation: 0,
         id: "11111111-1111-1111-1111-111111111111".into(),
         name: "monitoring-agent".into(),
         created_at: Utc::now(),
@@ -567,6 +568,7 @@ fn truncation_applies_to_agent_supplied_strings() {
         .method(&long)
         .key(&AgentKey {
             gens: Default::default(),
+            session_generation: 0,
             id: long.clone(),
             name: long.clone(),
             created_at: Utc::now(),

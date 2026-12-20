@@ -57,8 +57,8 @@ use super::targets::Target;
 use super::{connect, Negotiated, Params, SshError, TargetClass};
 use crate::error::FerroError;
 use crate::proxy::scrub::{
-    cards, cut_off_at, scrub_bytes_with, scrub_json_body, scrub_response_with, variants,
-    whole_shapes, Secret,
+    cards, cut_off_at, scrub_bytes_with, scrub_json_body, scrub_response_with, whole_shapes,
+    ScrubSet, Secret,
 };
 use crate::proxy::substitute::{substitute_str, Budget, ResolvedValues, SessionValues};
 use crate::redact::RedactSet;
@@ -99,6 +99,11 @@ pub const UNREADABLE_OUTPUT_WITHHELD: &str =
 /// search for a cut that splits no secret ran past its budget.
 pub const CUT_OUTPUT_WITHHELD: &str =
     "[WITHHELD: the run was cut off by its time limit, and what it had printed could not be checked for secrets after the cut]";
+
+/// Returned in place of both streams when they could not be checked in time
+/// ([`crate::proxy::scrub::pool`]).
+pub const UNCHECKED_OUTPUT_WITHHELD: &str =
+    "[WITHHELD: what the command printed could not be checked for secrets in time]";
 
 /// What to run: the command and what to feed it.
 pub struct ExecRequest {
@@ -479,7 +484,7 @@ pub async fn run_guarded(
     let key_texts = git_key_texts(request.git_key.as_deref().map(|k| &k[..]));
     let mut all: Vec<Secret<'_>> = secrets.to_vec();
     all.extend(key_texts.iter().map(|t| Secret::redacted(t)));
-    let secrets: &[Secret<'_>] = &all;
+    let secrets = ScrubSet::new(&all);
     let except = request.install.as_ref().map(|i| i.path.clone());
     let encoded = Request {
         argv: request.argv,
@@ -522,7 +527,7 @@ pub async fn run_guarded(
     })
     .await?;
 
-    let raw = exchange(&connected.handle, &encoded, opts, secrets, guard).await;
+    let raw = exchange(&connected.handle, &encoded, opts, &secrets, guard).await;
     // Bounded on its own: the library's disconnect waits for room in its
     // send queue, and a peer that stopped reading must not keep the caller
     // past the run's time limit. When the bound passes, the handle is dropped
@@ -543,26 +548,45 @@ pub async fn run_guarded(
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     connected.shutdown_socket();
-    let raw = raw?;
+    let mut raw = raw?;
 
     let bytes_out = (raw.stdout.len() + raw.stderr.len()) as u64;
     // One status for the whole run, whichever side noticed the limit: the
     // client's deadline, or the wrapper stopping the command and saying so.
     // Both cut the output at an arbitrary byte, and both are reported.
     let timed_out = raw.timed_out || raw.end.as_ref().is_some_and(|end| end.timed_out);
-    let (stdout, stderr, truncated, withheld) = if raw.over_ceiling {
+    // Both streams withheld, for the reason `why`.
+    let withheld = |why: &str| {
         let marker = || Stream {
-            body: OUTPUT_WITHHELD.to_string(),
+            body: why.to_string(),
             base64: false,
         };
         (marker(), marker(), true, true)
+    };
+    let (stdout, stderr, truncated, withheld) = if raw.over_ceiling {
+        withheld(OUTPUT_WITHHELD)
     } else {
         // When the time limit cut the run off, the last bytes read may be the
         // beginning of a secret whose rest never came; it would not match, so
         // those bytes are held back. Everything before them is returned.
-        let (stdout, cut_out) = render_cut_short(&raw.stdout, timed_out, secrets, opts);
-        let (stderr, cut_err) = render_cut_short(&raw.stderr, timed_out, secrets, opts);
-        (stdout, stderr, cut_out || cut_err, false)
+        let (out, err) = (
+            std::mem::take(&mut raw.stdout),
+            std::mem::take(&mut raw.stderr),
+        );
+        let opts = opts.clone();
+        let rendered = crate::proxy::scrub::pool::run(move || {
+            (
+                render_cut_short(&out, timed_out, &secrets, &opts),
+                render_cut_short(&err, timed_out, &secrets, &opts),
+            )
+        })
+        .await;
+        match rendered {
+            Some(((stdout, cut_out), (stderr, cut_err))) => {
+                (stdout, stderr, cut_out || cut_err, false)
+            }
+            None => withheld(UNCHECKED_OUTPUT_WITHHELD),
+        }
     };
     let (exit, ended_cleanly, bind_file_sha384) = match &raw.end {
         Some(end) => (Some(end.exit), end.ended_cleanly, end.bind_file_sha384),
@@ -612,7 +636,7 @@ async fn exchange(
     handle: &russh::client::Handle<super::Client>,
     encoded: &[u8],
     opts: &Options,
-    secrets: &[Secret<'_>],
+    secrets: &ScrubSet,
     guard: Guard<'_>,
 ) -> Result<Raw, ExecError> {
     let channel = tokio::time::timeout(opts.connect_timeout, handle.channel_open_session())
@@ -785,7 +809,7 @@ async fn close_bounded(writer: &russh::ChannelWriteHalf<russh::client::Msg>, opt
 fn render_cut_short(
     bytes: &[u8],
     timed_out: bool,
-    secrets: &[Secret<'_>],
+    secrets: &ScrubSet,
     opts: &Options,
 ) -> (Stream, bool) {
     let (cap, card) = (opts.cap, opts.card);
@@ -861,9 +885,7 @@ const ROLLBACK_BUDGET: usize = 1 << 20;
 /// long run of a secret's own repeating text can make the cut step back a few
 /// bytes at a time for the length of the stream, and a cut that was not fully
 /// checked is not given out.
-fn releasable_len(bytes: &[u8], secrets: &[Secret<'_>]) -> Option<usize> {
-    // Made once: they do not change from one pass to the next.
-    let forms: Vec<Zeroizing<String>> = secrets.iter().flat_map(|s| variants(s.value)).collect();
+fn releasable_len(bytes: &[u8], secrets: &ScrubSet) -> Option<usize> {
     let mut budget = ROLLBACK_BUDGET;
     let mut cut = bytes.len() - partial_secret_tail(bytes, secrets);
     if let Some(start) = cut_off_at(bytes) {
@@ -876,7 +898,7 @@ fn releasable_len(bytes: &[u8], secrets: &[Secret<'_>]) -> Option<usize> {
     let shapes = whole_shapes(bytes);
     loop {
         let mut earliest = cut;
-        for form in &forms {
+        for form in secrets.forms() {
             let needle = form.as_bytes();
             if needle.is_empty() {
                 continue;
@@ -908,47 +930,45 @@ fn releasable_len(bytes: &[u8], secrets: &[Secret<'_>]) -> Option<usize> {
 /// beginning, but not the whole, of one of the forms of a substituted value.
 /// A run that was cut off while a value was being written ends like this, and
 /// its front half would not match the value.
-fn partial_secret_tail(bytes: &[u8], secrets: &[Secret<'_>]) -> usize {
+fn partial_secret_tail(bytes: &[u8], secrets: &ScrubSet) -> usize {
     let mut longest = 0;
-    for secret in secrets {
-        for form in variants(secret.value) {
-            let needle = form.as_bytes();
-            if needle.len() < 2 {
-                continue;
-            }
-            // Only the last `len - 1` bytes can start a partial match.
-            let tail = &bytes[bytes.len().saturating_sub(needle.len() - 1)..];
-            // Knuth-Morris-Pratt: after the tail, `state` is the longest
-            // prefix of the needle that the tail ends with.
-            let mut fail = vec![0usize; needle.len()];
-            let mut k = 0;
-            for i in 1..needle.len() {
-                while k > 0 && needle[i] != needle[k] {
-                    k = fail[k - 1];
-                }
-                if needle[i] == needle[k] {
-                    k += 1;
-                }
-                fail[i] = k;
-            }
-            let mut state = 0;
-            for &b in tail {
-                while state > 0 && needle[state] != b {
-                    state = fail[state - 1];
-                }
-                if needle[state] == b {
-                    state += 1;
-                }
-            }
-            longest = longest.max(state);
+    for form in secrets.forms() {
+        let needle = form.as_bytes();
+        if needle.len() < 2 {
+            continue;
         }
+        // Only the last `len - 1` bytes can start a partial match.
+        let tail = &bytes[bytes.len().saturating_sub(needle.len() - 1)..];
+        // Knuth-Morris-Pratt: after the tail, `state` is the longest
+        // prefix of the needle that the tail ends with.
+        let mut fail = vec![0usize; needle.len()];
+        let mut k = 0;
+        for i in 1..needle.len() {
+            while k > 0 && needle[i] != needle[k] {
+                k = fail[k - 1];
+            }
+            if needle[i] == needle[k] {
+                k += 1;
+            }
+            fail[i] = k;
+        }
+        let mut state = 0;
+        for &b in tail {
+            while state > 0 && needle[state] != b {
+                state = fail[state - 1];
+            }
+            if needle[state] == b {
+                state += 1;
+            }
+        }
+        longest = longest.max(state);
     }
     longest
 }
 
 /// One frame of the answer into `raw`. A refusal is kept as the error it
 /// stands for, with its texts scrubbed: they come from the target.
-fn take(frame: ResponseFrame, raw: &mut Raw, secrets: &[Secret<'_>]) {
+fn take(frame: ResponseFrame, raw: &mut Raw, secrets: &ScrubSet) {
     match frame {
         ResponseFrame::Stdout(bytes) => raw.stdout.extend_from_slice(&bytes),
         ResponseFrame::Stderr(bytes) => raw.stderr.extend_from_slice(&bytes),
@@ -993,7 +1013,7 @@ fn take(frame: ResponseFrame, raw: &mut Raw, secrets: &[Secret<'_>]) {
 /// The flag says whether it was cut.
 fn render(
     raw: &[u8],
-    secrets: &[Secret<'_>],
+    secrets: &ScrubSet,
     cap: usize,
     card: bool,
     redact: &RedactSet,
@@ -1054,7 +1074,7 @@ fn render(
             // not touched by that); a stream that matches one is withheld,
             // since it cannot be edited in place and stay what it was.
             let text = Zeroizing::new(String::from_utf8_lossy(&scrubbed).into_owned());
-            let generic = Zeroizing::new(scrub_response_with(&text, &[]));
+            let generic = Zeroizing::new(scrub_response_with(&text, &ScrubSet::new(&[])));
             // A run that used a card: its code and expiry are scrubbed by
             // the shapes they come back in, which the text detector only
             // sees in text (a JSON member named `code` is not one it knows).

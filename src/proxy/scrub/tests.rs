@@ -1,5 +1,19 @@
 use super::*;
 
+// The functions under test, given the secrets themselves.
+fn scrub_response_with(body: &str, secrets: &[Secret<'_>]) -> String {
+    super::scrub_response_with(body, &ScrubSet::new(secrets))
+}
+fn scrub_json_body(body: &str, secrets: &[Secret<'_>]) -> String {
+    super::scrub_json_body(body, &ScrubSet::new(secrets))
+}
+fn scrub_bytes_with(body: &[u8], secrets: &[Secret<'_>]) -> Vec<u8> {
+    super::scrub_bytes_with(body, &ScrubSet::new(secrets))
+}
+fn name_holds_secret(name: &str, secrets: &[Secret<'_>]) -> bool {
+    super::name_holds_secret(name, &ScrubSet::new(secrets))
+}
+
 #[test]
 fn test_scrub_bearer() {
     let body = r#"{"token": "Bearer eyJhbGciOiJIUzI1NiJ9.test.sig"}"#;
@@ -489,10 +503,134 @@ fn a_secret_across_tokens_next_to_a_credential_member_is_replaced_in_a_body_that
 fn the_json_walker_names_what_it_expects() {
     // The text serde builds an error from.
     let walker = NeedsScrub {
-        needles: &[],
+        set: &ScrubSet::new(&[]),
         no_duplicates: false,
         under_credential: false,
     };
     let expected: &dyn serde::de::Expected = &walker;
     assert_eq!(expected.to_string(), "JSON");
+}
+
+// ── The cost and the size of a scrubbed answer ───────────────────────────────
+
+/// An object with many names that scrub to the same text, as the target or
+/// the agent may choose. Trying every number again for every member took time
+/// that grew with the square of their number: minutes for this one.
+#[test]
+fn many_names_that_scrub_alike_take_time_in_step_with_their_number() {
+    let secret = crate::test_values::random_secret();
+    let members: Vec<String> = (0..20_000)
+        // One value, escaped in a way the text match does not know and with
+        // the number where the scrubber removes it.
+        .map(|n| format!("\"Bearer {n:08}\":{n}"))
+        .chain([format!("\"x\":\"{}\"", uescape(&secret))])
+        .collect();
+    let body = format!("{{{}}}", members.join(","));
+    let started = std::time::Instant::now();
+    let out = scrub_json_body(&body, &[Secret::redacted(&secret)]);
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    let out: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&out).unwrap();
+    assert_eq!(out.len(), 20_001, "every member is kept");
+    assert!(out.contains_key("Bearer [REDACTED] (20000)"));
+
+    let cards: Vec<String> = (0..20_000)
+        .map(|n| format!("\"{}cvv={n}\":1", "4111111111111111 "))
+        .collect();
+    let started = std::time::Instant::now();
+    let out = cards::scrub_body(&format!("{{{}}}", cards.join(",")));
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    let out: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&out).unwrap();
+    assert_eq!(out.len(), 20_000);
+}
+
+/// A name that is taken by a member of the answer itself is not used twice.
+#[test]
+fn a_numbered_name_never_replaces_a_member_that_has_it() {
+    let mut map = serde_json::Map::new();
+    for name in ["a", "a (2)", "a (4)"] {
+        map.insert(name.to_string(), serde_json::Value::Null);
+    }
+    let mut names = FreeNames::default();
+    for expected in ["a (3)", "a (5)", "a (6)"] {
+        let name = names.take(&map, "a".to_string());
+        assert_eq!(name, expected);
+        map.insert(name, serde_json::Value::Null);
+    }
+}
+
+/// The agent chooses the names of its sessions, and a target it controls the
+/// values: values that are parts of the names were replaced again in every
+/// replacement, and the answer grew by a factor with each of them.
+#[test]
+fn what_replaced_a_value_is_not_replaced_again() {
+    let label = format!("[CAPTURED:{}]", "A".repeat(64));
+    let values: Vec<String> = (4..12).map(|n| "A".repeat(n)).collect();
+    let secrets: Vec<Secret<'_>> = values.iter().map(|v| captured(v, &label)).collect();
+    for body in ["AAAA", "AAAA and AAAAAAA"] {
+        let parts = body.split(" and ").count();
+        let expected = vec![label.as_str(); parts].join(" and ");
+        assert_eq!(scrub_response_with(body, &secrets), expected);
+        assert_eq!(
+            scrub_bytes_with(body.as_bytes(), &secrets),
+            expected.as_bytes()
+        );
+    }
+}
+
+/// Two values that overlap in the answer go together: whichever was replaced
+/// first left a part of the other.
+#[test]
+fn values_that_overlap_are_removed_whole() {
+    let secrets = [
+        captured("abcdefgh", "[CAPTURED:x]"),
+        Secret::redacted("ghij12"),
+        Secret::redacted("12klmn"),
+    ];
+    assert_eq!(
+        scrub_response_with("<abcdefghij12klmn> ghij12", &secrets),
+        "<[CAPTURED:x]> [REDACTED]"
+    );
+}
+
+// ── The forms a value is sent in ─────────────────────────────────────────────
+
+/// What the URL parser makes of a value is what the target sees, and not what
+/// escaping every reserved character makes of it.
+#[test]
+fn a_value_comes_out_in_the_form_the_url_parser_gave_it() {
+    let secret = "p\"a s{s}<w>'o`r&d|^%é=+1";
+    let url = reqwest::Url::parse(&format!("http://h/a/{secret}/b?k={secret}&z=1")).unwrap();
+    let path = url.path_segments().unwrap().nth(1).unwrap().to_string();
+    let query = url.query().unwrap().to_string();
+    let query = query[2..query.len() - 4].to_string();
+    assert_ne!(path, query);
+    let form: String = form_urlencoded::byte_serialize(secret.as_bytes()).collect();
+    for sent in [path, query, form] {
+        for echoed in [sent.clone(), lower_percent_hex(&sent)] {
+            let out = scrub_response(&format!("GET <{echoed}> HTTP/1.1"), &[secret]);
+            assert_eq!(out, format!("GET <{REDACTED}> HTTP/1.1"), "{echoed}");
+        }
+    }
+    // A value that holds an escape, as the target reads it.
+    let out = scrub_response("you sent ab/cd ef!", &["ab%2Fcd%20ef"]);
+    assert_eq!(out, format!("you sent {REDACTED}!"));
+}
+
+/// A part of a URL that a value would end, or that is nothing but dots, gives
+/// no short or empty form that would remove ordinary text.
+#[test]
+fn no_form_is_empty_or_shorter_than_the_limit() {
+    for value in [
+        "/../..",
+        "....",
+        "    ",
+        "%20%20%20%20",
+        "\t\n\t\n",
+        "?#?#",
+        "%41%41%41%41",
+    ] {
+        for form in variants(value) {
+            assert!(form.chars().count() >= MIN_SCRUB_LEN);
+        }
+    }
 }

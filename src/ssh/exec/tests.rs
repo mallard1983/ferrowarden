@@ -4,6 +4,34 @@
 
 use super::*;
 
+// The functions under test, given the secrets themselves.
+fn render_cut_short(
+    bytes: &[u8],
+    timed_out: bool,
+    secrets: &[Secret<'_>],
+    opts: &Options,
+) -> (Stream, bool) {
+    super::render_cut_short(bytes, timed_out, &ScrubSet::new(secrets), opts)
+}
+fn render(
+    raw: &[u8],
+    secrets: &[Secret<'_>],
+    cap: usize,
+    card: bool,
+    redact: &RedactSet,
+) -> (Stream, bool) {
+    super::render(raw, &ScrubSet::new(secrets), cap, card, redact)
+}
+fn releasable_len(bytes: &[u8], secrets: &[Secret<'_>]) -> Option<usize> {
+    super::releasable_len(bytes, &ScrubSet::new(secrets))
+}
+fn partial_secret_tail(bytes: &[u8], secrets: &[Secret<'_>]) -> usize {
+    super::partial_secret_tail(bytes, &ScrubSet::new(secrets))
+}
+fn take(frame: ResponseFrame, raw: &mut Raw, secrets: &[Secret<'_>]) {
+    super::take(frame, raw, &ScrubSet::new(secrets))
+}
+
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 

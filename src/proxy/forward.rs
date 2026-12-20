@@ -4,6 +4,7 @@ use reqwest::header::HeaderMap;
 use reqwest::{Method, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::error::Error as StdError;
 use std::io;
@@ -15,7 +16,7 @@ use crate::error::{FerroError, FerroResult};
 use crate::net::{BlockedTarget, TargetPolicy};
 use crate::proxy::placeholder::{collect_json, scan, Collected};
 use crate::proxy::scrub::{
-    cards, name_holds_secret, scrub_bytes_with, scrub_json_body, scrub_response_with, Secret,
+    cards, name_holds_secret, scrub_bytes_with, scrub_json_body, scrub_response_with, ScrubSet,
 };
 use crate::redact::RedactSet;
 
@@ -104,19 +105,36 @@ const ROUTING_HEADERS: [&str; 5] = [
     "x-rewrite-url",
 ];
 
+/// Header names that tell a target to treat the request as another method. The
+/// method comes from the request alone: it is what the key's policy and the
+/// approval looked at.
+const METHOD_HEADERS: [&str; 3] = [
+    "x-http-method-override",
+    "x-http-method",
+    "x-method-override",
+];
+
 impl ProxyRequest {
     /// Refuse a request that sets a header which could send it to another
     /// virtual host than the URL's: `Host`, `X-Forwarded-Host`, `Forwarded`,
-    /// `X-Original-URL` or `X-Rewrite-URL` (any case). Only the name goes into
-    /// the error.
+    /// `X-Original-URL` or `X-Rewrite-URL`; or one that names another method:
+    /// `X-HTTP-Method-Override`, `X-HTTP-Method` or `X-Method-Override`. Any
+    /// case, and with `_` for `-`, which many servers read as the same name.
+    /// Only the name goes into the error.
     pub fn check_no_routing_headers(&self) -> FerroResult<()> {
         for name in self.headers.keys() {
-            if ROUTING_HEADERS.contains(&name.to_ascii_lowercase().as_str()) {
-                return Err(FerroError::ForbiddenHeader(format!(
-                    "header {:?} is not allowed on a forwarded request: the host comes from the URL alone",
-                    name.chars().take(64).collect::<String>()
-                )));
-            }
+            let read_as = name.to_ascii_lowercase().replace('_', "-");
+            let why = if ROUTING_HEADERS.contains(&read_as.as_str()) {
+                "the host comes from the URL alone"
+            } else if METHOD_HEADERS.contains(&read_as.as_str()) {
+                "the method comes from the request's `method` alone"
+            } else {
+                continue;
+            };
+            return Err(FerroError::ForbiddenHeader(format!(
+                "header {:?} is not allowed on a forwarded request: {why}",
+                name.chars().take(64).collect::<String>()
+            )));
         }
         Ok(())
     }
@@ -460,6 +478,68 @@ pub const REDACT_UNREADABLE_WITHHELD: &str =
 pub const REDACT_BINARY_WITHHELD: &str =
     "[WITHHELD: the response is not text, and a redaction rule of a credential the request used matches it]";
 
+/// What joins the values of a header that was sent more than once: a comma,
+/// as RFC 9110 section 5.3 allows. A `Set-Cookie` can hold a comma itself
+/// (`Expires`), so its values are one to a line; no header value can hold a
+/// line break.
+fn repeated_separator(lower_name: &str) -> &'static str {
+    if lower_name == "set-cookie" {
+        "\n"
+    } else {
+        ", "
+    }
+}
+
+/// The token of the `Authorization: Basic` header that the HTTP client makes
+/// of the user and password in `url`, when it has either: the value goes out
+/// in that form, so it can come back in it.
+pub fn basic_token(url: &Url) -> Option<Zeroizing<String>> {
+    let decoded = |part: &str| {
+        urlencoding::decode(part)
+            .ok()
+            .map(|text| Zeroizing::new(text.into_owned()))
+    };
+    let user = decoded(url.username())?;
+    let password = url.password().and_then(decoded);
+    if user.is_empty() && password.is_none() {
+        return None;
+    }
+    let pair = Zeroizing::new(format!(
+        "{}:{}",
+        user.as_str(),
+        password.as_ref().map_or("", |p| p.as_str())
+    ));
+    Some(Zeroizing::new(STANDARD.encode(pair.as_bytes())))
+}
+
+/// The body returned in place of an answer that could not be checked in time
+/// ([`crate::proxy::scrub::pool`]).
+pub const UNCHECKED_WITHHELD: &str =
+    "[WITHHELD: the response could not be checked for credentials in time]";
+
+/// [`render_response`] away from the threads that serve requests, with a time
+/// limit. An answer that is not checked by then is withheld, headers too;
+/// its status is returned, since the request was sent.
+pub async fn render_response_bounded(
+    up: UpstreamResponse,
+    secrets: ScrubSet,
+    card: bool,
+    redact: RedactSet,
+) -> ProxyResponse {
+    let (status, upstream_bytes, tls) = (up.status, up.body.len(), up.tls);
+    crate::proxy::scrub::pool::run(move || render_response(&up, &secrets, card, &redact))
+        .await
+        .unwrap_or_else(|| ProxyResponse {
+            status,
+            headers: HashMap::new(),
+            body: UNCHECKED_WITHHELD.to_string(),
+            body_encoding: "utf8",
+            upstream_bytes,
+            captures: None,
+            tls,
+        })
+}
+
 /// [`render_response`] takes `redact`, the rules ([`crate::redact`]) of every
 /// credential the request used (a session's sources included) that remove
 /// what exact-value scrubbing cannot know: they run after it and the general
@@ -467,7 +547,7 @@ pub const REDACT_BINARY_WITHHELD: &str =
 /// matches is left out, as one whose name holds a secret is.
 pub fn render_response(
     up: &UpstreamResponse,
-    secrets: &[Secret<'_>],
+    secrets: &ScrubSet,
     card: bool,
     redact: &RedactSet,
 ) -> ProxyResponse {
@@ -483,7 +563,8 @@ pub fn render_response(
             .iter()
             .filter_map(|v| v.to_str().ok()),
     );
-    let resp_headers: HashMap<String, String> = up
+    let mut resp_headers: HashMap<String, String> = HashMap::new();
+    for (name, value) in up
         .headers
         .iter()
         .filter(|(name, _)| {
@@ -517,7 +598,20 @@ pub fn render_response(
                 )
             })
         })
-        .collect();
+    {
+        // A header the target sent more than once keeps every value.
+        match resp_headers.entry(name) {
+            Entry::Vacant(free) => {
+                free.insert(value);
+            }
+            Entry::Occupied(mut sent) => {
+                let between = repeated_separator(sent.key());
+                let all = sent.get_mut();
+                all.push_str(between);
+                all.push_str(&value);
+            }
+        }
+    }
 
     let (body, body_encoding) = match std::str::from_utf8(&up.body) {
         _ if encoded => (ENCODED_BODY_WITHHELD.to_string(), "utf8"),

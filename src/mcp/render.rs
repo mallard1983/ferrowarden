@@ -244,9 +244,70 @@ fn reason(status: u16) -> &'static str {
     }
 }
 
+/// The stable codes, besides those of an approval, that ask something else of
+/// the agent than their status does.
+const CODES: [&str; 4] = [
+    "outside_window",
+    "key_changed",
+    "journal_unavailable",
+    "shutting_down",
+];
+
+/// The code in Ferrowarden's error body when it is one of [`CODES`]. Any
+/// other is not returned, so nothing else from the body is echoed as a code.
+pub fn error_code(body: &[u8]) -> Option<&'static str> {
+    let value: Value = serde_json::from_slice(body).ok()?;
+    let code = value.get("code")?.as_str()?;
+    CODES.into_iter().find(|known| *known == code)
+}
+
+/// The `runs_after` of an error body: when the request may run. Only a time
+/// is returned, written again from what was read.
+pub fn runs_after(body: &[u8]) -> Option<String> {
+    let value: Value = serde_json::from_slice(body).ok()?;
+    let time = chrono::DateTime::parse_from_rfc3339(value.get("runs_after")?.as_str()?).ok()?;
+    Some(time.to_rfc3339_opts(chrono::SecondsFormat::Secs, false))
+}
+
 /// One line of guidance for an answer that came from Ferrowarden itself (not
-/// from the target the request was forwarded to).
-pub fn guidance(status: u16, retry_after_secs: Option<u64>) -> String {
+/// from the target the request was forwarded to). The code says more than the
+/// status, where there is one.
+pub fn guidance(
+    status: u16,
+    code: Option<&str>,
+    runs_after: Option<&str>,
+    retry_after_secs: Option<u64>,
+) -> String {
+    match code {
+        Some("outside_window") => {
+            return match runs_after {
+                Some(t) => format!(
+                    "This request may only run at certain times, and nothing was sent. Retry the \
+                     same request after {t}; until then, tell the user."
+                ),
+                None => "This request may only run at certain times, none of which is near. \
+                         Nothing was sent. Do not retry; tell the user."
+                    .to_string(),
+            }
+        }
+        Some("key_changed") => {
+            return "This agent key's policy was changed, or the key was revoked, while the \
+                    request was being handled, and nothing was sent. Retry the same request once; \
+                    if it is refused, tell the user."
+                .to_string()
+        }
+        Some("journal_unavailable") => {
+            return "Ferrowarden cannot write its audit journal, so it refuses requests. This is \
+                    for the operator to fix: tell the user, and do not keep retrying."
+                .to_string()
+        }
+        Some("shutting_down") => {
+            return "Ferrowarden is stopping, and nothing was sent. Retry the same request in a \
+                    minute or two; tell the user if it does not come back."
+                .to_string()
+        }
+        _ => {}
+    }
     match status {
         400 => "Ferrowarden rejected the request as malformed. Fix the request (method, url, \
                 headers, body) before trying again; do not resend it unchanged."
@@ -260,8 +321,9 @@ pub fn guidance(status: u16, retry_after_secs: Option<u64>) -> String {
         404 => "A credential that passed the earlier checks was not found in the vault. \
                 Call list_credentials, and tell the user if it is still missing."
             .to_string(),
-        409 => "A name matches more than one vault item or field. Tell the user; do not guess \
-                which one is meant."
+        409 => "The request conflicts with how things are now: a name matches more than one \
+                vault item or field, or something changed meanwhile. The message says which. \
+                Tell the user; do not guess which item is meant."
             .to_string(),
         422 => "A placeholder is malformed or names a credential or field that does not exist. \
                 Call list_credentials and copy a ready-made placeholder exactly."
@@ -274,9 +336,9 @@ pub fn guidance(status: u16, retry_after_secs: Option<u64>) -> String {
                 connection or sent more than the size limit). This is not a policy refusal; \
                 tell the user if it keeps happening."
             .to_string(),
-        503 => {
-            "The vault is locked. Tell the user; calls will fail until it is unlocked.".to_string()
-        }
+        503 => "Ferrowarden cannot serve requests now, most often because the vault is locked; \
+                the message says why. Tell the user; calls will fail until that is put right."
+            .to_string(),
         s if (300..400).contains(&s) => {
             "Ferrowarden answered with a redirect. FERROWARDEN_URL may point at the wrong \
              address (a reverse proxy, or a missing or wrong api_prefix); tell the user."
@@ -329,9 +391,17 @@ pub fn approval_id(body: &[u8]) -> Option<String> {
 }
 
 /// What the agent does about an approval answer.
-pub fn approval_guidance(code: &str, approval_id: Option<&str>) -> String {
-    match code {
-        "approval_pending" => {
+pub fn approval_guidance(
+    code: &str,
+    approval_id: Option<&str>,
+    runs_after: Option<&str>,
+) -> String {
+    match (code, runs_after) {
+        ("approval_pending", Some(t)) => format!(
+            "A human approved this request for a later time, and nothing was sent. Retry the same \
+             request unchanged after {t}. Nobody needs to be asked again."
+        ),
+        ("approval_pending", None) => {
             let which = match approval_id {
                 Some(id) => format!(" (approval id {id})"),
                 None => String::new(),
@@ -343,7 +413,7 @@ pub fn approval_guidance(code: &str, approval_id: Option<&str>) -> String {
                  methods to get around it."
             )
         }
-        "approval_denied" => "A human denied this request. Stop: do not retry it, and do not \
+        ("approval_denied", _) => "A human denied this request. Stop: do not retry it, and do not \
                               look for another way to use the credential. Tell the user what \
                               was refused."
             .to_string(),
@@ -361,6 +431,7 @@ pub fn approval_error_text(
     message: Option<&str>,
     request_id: Option<&str>,
     approval_id: Option<&str>,
+    runs_after: Option<&str>,
 ) -> String {
     let phrase = reason(status);
     let mut out = format!("Ferrowarden did not send the request: HTTP {status} {phrase}, {code}.");
@@ -376,15 +447,21 @@ pub fn approval_error_text(
     if let Some(id) = request_id {
         let _ = write!(out, "\nRequest ID: {id}");
     }
-    let _ = write!(out, "\n{}", approval_guidance(code, approval_id));
+    let _ = write!(
+        out,
+        "\n{}",
+        approval_guidance(code, approval_id, runs_after)
+    );
     out
 }
 
 /// The text of a tool error for an error answer from Ferrowarden.
 pub fn ferrowarden_error_text(
     status: u16,
+    code: Option<&str>,
     message: Option<&str>,
     request_id: Option<&str>,
+    runs_after: Option<&str>,
     retry_after_secs: Option<u64>,
 ) -> String {
     let phrase = reason(status);
@@ -393,6 +470,9 @@ pub fn ferrowarden_error_text(
     } else {
         format!("Ferrowarden refused or failed the call: HTTP {status} {phrase}.")
     };
+    if let Some(code) = code {
+        let _ = write!(out, "\nCode: {code}");
+    }
     match message {
         Some(m) => {
             let _ = write!(out, "\nMessage: {m}");
@@ -402,7 +482,11 @@ pub fn ferrowarden_error_text(
     if let Some(id) = request_id {
         let _ = write!(out, "\nRequest ID: {id}");
     }
-    let _ = write!(out, "\n{}", guidance(status, retry_after_secs));
+    let _ = write!(
+        out,
+        "\n{}",
+        guidance(status, code, runs_after, retry_after_secs)
+    );
     out
 }
 

@@ -366,6 +366,7 @@ async fn create_key_inner(
             created_at: now,
             policy: policy.clone(),
             gens: crate::approvals::Gens::default(),
+            session_generation: 0,
         },
     );
 

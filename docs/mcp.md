@@ -80,7 +80,7 @@ The tool descriptions carry the rules an agent has to follow: placeholder syntax
 
 ### Errors
 
-A target's own `404` or `500` is a normal result: Ferrowarden forwarded the request and the target answered, so the target's status is in the result. An answer from Ferrowarden itself that is not a success becomes a **tool error** (`isError: true`) with the HTTP status, Ferrowarden's message, the `X-Request-Id` and one line of guidance:
+A target's own `404` or `500` is a normal result: Ferrowarden forwarded the request and the target answered, so the target's status is in the result. An answer from Ferrowarden itself that is not a success becomes a **tool error** (`isError: true`) with the HTTP status, Ferrowarden's message, the `X-Request-Id` and one line of guidance. A `code` that the guidance goes by, and the time in `runs_after`, are in `structuredContent` too:
 
 | Status | Guidance given to the agent |
 |---|---|
@@ -88,14 +88,18 @@ A target's own `404` or `500` is a normal result: Ferrowarden forwarded the requ
 | 401 | The agent key is missing, invalid or revoked; tell the user. |
 | 403 | Not allowed for this key or target. Do not retry with other credentials, hosts or methods; tell the user. |
 | 404 | A credential was not found in the vault; call `list_credentials`, tell the user if it is still missing. |
-| 409 | A name matches more than one item or field; tell the user, do not guess. |
+| 409 | A name matches more than one item or field, or something changed meanwhile (the message says which); tell the user, do not guess. |
+| 409 with `code` `outside_window` | The request may only run at certain times. Retry the same request after the time in `runs_after`; without one, tell the user. |
+| 409 with `code` `key_changed` | The key's policy changed, or the key was revoked, while the request was being handled. Retry once; if it is refused, tell the user. |
 | 422 | A placeholder is malformed or unknown; call `list_credentials` and copy one. |
-| 403 with `code` `approval_pending` | A human has to approve this credential. The text says to ask the human to approve it (with the approval id), then **retry the same request unchanged**. `structuredContent` has `code` and `approval_id`. |
+| 403 with `code` `approval_pending` | A human has to approve this credential. The text says to ask the human to approve it (with the approval id), then **retry the same request unchanged**. `structuredContent` has `code` and `approval_id`. With `runs_after`, a human has approved it for a later time: retry after it, nobody needs to be asked again. |
 | 403 with `code` `approval_denied` | A human denied it. Stop and tell the user; do not retry. |
 | 429 with `code` `approval_limit_reached` | The key has too many open or recent approval requests; do not retry now. |
 | 429 | Wait `Retry-After` seconds. |
 | 502 | Ferrowarden could not get an answer from the target; not a policy refusal. |
-| 503 | The vault is locked; tell the user. |
+| 503 | Ferrowarden cannot serve requests, most often because the vault is locked (the message says why); tell the user. |
+| 503 with `code` `journal_unavailable` | The audit journal cannot be written; the operator has to fix it. Tell the user. |
+| 503 with `code` `shutting_down` | Ferrowarden is stopping. Retry in a minute or two. |
 | other, redirects | Unexpected; for a redirect, `FERROWARDEN_URL` may be wrong. Tell the user. |
 
 If Ferrowarden cannot be reached at all (connection, TLS or timeout), the tool error says "Could not reach Ferrowarden" and the kind of failure, without the URL. A response that is not what Ferrowarden sends (a proxy's HTML page, for example) is reported as such and not echoed.

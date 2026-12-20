@@ -113,26 +113,66 @@ fn open_private_key(bytes: &[u8]) -> Option<usize> {
 /// `s` with the hex digits of every `%XX` escape in lower case (`%2F` ->
 /// `%2f`): servers are not bound to the upper case `urlencoding` writes.
 fn lower_percent_hex(s: &str) -> String {
-    let b = s.as_bytes();
     let mut out = String::with_capacity(s.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            out.push('%');
-            out.push((b[i + 1] as char).to_ascii_lowercase());
-            out.push((b[i + 2] as char).to_ascii_lowercase());
-            i += 3;
+    // How many characters of an escape are still to come.
+    let mut escape = 0;
+    for c in s.chars() {
+        if escape > 0 {
+            out.push(c.to_ascii_lowercase());
+            escape -= 1;
         } else {
-            out.push(b[i] as char);
-            i += 1;
+            out.push(c);
+            escape = if c == '%' { 2 } else { 0 };
         }
     }
     out
 }
 
+/// The ways `secret` is written in a URL, besides the one that escapes every
+/// reserved character: as Ferrowarden sends it in a path and in a query (the
+/// URL parser escapes a few characters only, and not the same ones in both),
+/// as a form field, and what a target reads when the value itself holds an
+/// escape.
+fn url_forms(secret: &str) -> Vec<Zeroizing<String>> {
+    // Parsed as a part of a URL, as the substituted one is. An `x` on each
+    // side keeps a value of dots or with a space at its end as it is in the
+    // middle of one. A value with a character that ends the part is not sent
+    // there, and gives no form.
+    let sent = |before: &str, part: fn(&reqwest::Url) -> Option<&str>, ends: &[char]| {
+        if secret.contains(ends) {
+            return None;
+        }
+        let text = Zeroizing::new(format!("{before}x{secret}x"));
+        let url = reqwest::Url::parse(&text).ok()?;
+        let form = part(&url)
+            .and_then(|p| p.trim_start_matches('/').strip_prefix('x'))
+            .and_then(|p| p.strip_suffix('x'))
+            .map(|p| Zeroizing::new(p.to_string()));
+        drop(Zeroizing::new(String::from(url)));
+        form
+    };
+    let mut out: Vec<Zeroizing<String>> = Vec::new();
+    out.extend(sent(
+        "http://h/",
+        |u| Some(u.path()),
+        &['/', '\\', '?', '#'],
+    ));
+    out.extend(sent("http://h/?", |u| u.query(), &['#']));
+    out.push(Zeroizing::new(
+        form_urlencoded::byte_serialize(secret.as_bytes()).collect(),
+    ));
+    out.extend(
+        urlencoding::decode(secret)
+            .ok()
+            .map(|d| Zeroizing::new(d.into_owned())),
+    );
+    out
+}
+
 /// Every encoding of a secret that a target might plausibly echo back:
-/// raw, JSON-escaped, URL-encoded (upper and lower case hex), and the four
-/// common base64 forms.
+/// raw, JSON-escaped, URL-encoded in the ways of [`url_forms`] and with every
+/// reserved character escaped (upper and lower case hex), and the four common
+/// base64 forms.
 /// Longest first so a longer variant is replaced before a shorter one
 /// that it contains.
 pub(crate) fn variants(secret: &str) -> Vec<Zeroizing<String>> {
@@ -152,13 +192,21 @@ pub(crate) fn variants(secret: &str) -> Vec<Zeroizing<String>> {
         Zeroizing::new(secret.to_string()),
         Zeroizing::new(json_inner),
         Zeroizing::new(urlencoding::encode(secret).into_owned()),
-        Zeroizing::new(lower_percent_hex(&urlencoding::encode(secret))),
         Zeroizing::new(STANDARD.encode(secret)),
         Zeroizing::new(STANDARD_NO_PAD.encode(secret)),
         Zeroizing::new(URL_SAFE.encode(secret)),
         Zeroizing::new(URL_SAFE_NO_PAD.encode(secret)),
     ];
-    out.sort_by_key(|v| std::cmp::Reverse(v.len()));
+    out.extend(url_forms(secret));
+    let lower: Vec<Zeroizing<String>> = out
+        .iter()
+        .filter(|v| v.contains('%'))
+        .map(|v| Zeroizing::new(lower_percent_hex(v)))
+        .collect();
+    out.extend(lower);
+    // An unescaped form can be shorter than the value.
+    out.retain(|v| v.chars().count() >= MIN_SCRUB_LEN);
+    out.sort_by(|a, b| (b.len(), a.as_str()).cmp(&(a.len(), b.as_str())));
     out.dedup_by(|a, b| a.as_str() == b.as_str());
     out
 }
@@ -187,39 +235,137 @@ impl<'a> Secret<'a> {
 #[cfg(test)]
 pub fn scrub_response(body: &str, secrets: &[&str]) -> String {
     let secrets: Vec<Secret<'_>> = secrets.iter().map(|s| Secret::redacted(s)).collect();
-    scrub_response_with(body, &secrets)
+    scrub_response_with(body, &ScrubSet::new(&secrets))
 }
 
-/// Every (variant, replacement) pair of every secret, longest variant first
-/// across all secrets, so a shorter secret that sits inside a longer one
-/// cannot break the longer match. The sort is stable: ties keep the order of
-/// the secrets given.
-fn replacements<'a>(secrets: &[Secret<'a>]) -> Vec<(Zeroizing<String>, &'a str)> {
-    let mut pairs: Vec<(Zeroizing<String>, &'a str)> = secrets
-        .iter()
-        .flat_map(|s| {
-            variants(s.value)
-                .into_iter()
-                .map(move |v| (v, s.replacement))
-        })
-        .collect();
-    pairs.sort_by_key(|(v, _)| std::cmp::Reverse(v.len()));
-    pairs
+/// Every form ([`variants`]) of every value to remove from one answer, and
+/// what takes its place. Made once for an answer, and used for every string
+/// in it.
+pub struct ScrubSet {
+    /// Longest form first across all values; ties keep the order of the
+    /// values given. Where forms overlap in a text the first one here says
+    /// what replaces them.
+    forms: Vec<(Zeroizing<String>, String)>,
+}
+
+/// Never prints a value: the count only.
+impl std::fmt::Debug for ScrubSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScrubSet")
+            .field("forms", &self.forms.len())
+            .finish()
+    }
+}
+
+/// A stretch of a text to replace, and the form that says with what.
+#[derive(Clone, Copy)]
+struct Span {
+    start: usize,
+    end: usize,
+    form: usize,
+}
+
+/// Two lists of spans, each in order and without overlaps, as one such list:
+/// spans that overlap become one, under the earlier form.
+fn merge(a: Vec<Span>, b: Vec<Span>) -> Vec<Span> {
+    let mut out: Vec<Span> = Vec::with_capacity(a.len() + b.len());
+    let (mut a, mut b) = (a.into_iter().peekable(), b.into_iter().peekable());
+    loop {
+        let next = match (a.peek(), b.peek()) {
+            (Some(x), Some(y)) if y.start < x.start => b.next(),
+            (Some(_), _) => a.next(),
+            (None, _) => b.next(),
+        };
+        let Some(next) = next else { return out };
+        match out.last_mut() {
+            Some(last) if next.start < last.end => {
+                last.end = last.end.max(next.end);
+                last.form = last.form.min(next.form);
+            }
+            _ => out.push(next),
+        }
+    }
+}
+
+impl ScrubSet {
+    pub fn new(secrets: &[Secret<'_>]) -> Self {
+        let mut forms: Vec<(Zeroizing<String>, String)> = secrets
+            .iter()
+            .flat_map(|s| {
+                variants(s.value)
+                    .into_iter()
+                    .map(|v| (v, s.replacement.to_string()))
+            })
+            .collect();
+        forms.sort_by_key(|(v, _)| std::cmp::Reverse(v.len()));
+        Self { forms }
+    }
+
+    /// The forms, longest first.
+    pub(crate) fn forms(&self) -> impl Iterator<Item = &str> {
+        self.forms.iter().map(|(form, _)| form.as_str())
+    }
+
+    /// Is any form in `text`?
+    fn is_in(&self, text: &str) -> bool {
+        self.forms()
+            .any(|form| form.len() <= text.len() && text.contains(form))
+    }
+
+    /// `text` with every form replaced, or `None` when it holds none.
+    ///
+    /// Every form is looked for in the text **as it came**, never in what
+    /// replaced another: a replacement can hold a session's name, which the
+    /// agent chose, and would otherwise be replaced again and again, the text
+    /// growing each time. Forms that overlap are removed together, so no part
+    /// of one is left beside the other.
+    fn replace(&self, text: &[u8]) -> Option<Vec<u8>> {
+        let mut spans: Vec<Span> = Vec::new();
+        for (form, (needle, _)) in self.forms.iter().enumerate() {
+            if needle.len() > text.len() {
+                continue;
+            }
+            let found: Vec<Span> = memchr::memmem::find_iter(text, needle.as_bytes())
+                .map(|start| Span {
+                    start,
+                    end: start + needle.len(),
+                    form,
+                })
+                .collect();
+            if !found.is_empty() {
+                spans = merge(spans, found);
+            }
+        }
+        if spans.is_empty() {
+            return None;
+        }
+        // At its full size from the start, so that it is written once.
+        let grown: usize = spans.iter().map(|s| self.forms[s.form].1.len()).sum();
+        let gone: usize = spans.iter().map(|s| s.end - s.start).sum();
+        let mut out = Vec::with_capacity(text.len() - gone + grown);
+        let mut copied = 0;
+        for span in &spans {
+            out.extend_from_slice(&text[copied..span.start]);
+            out.extend_from_slice(self.forms[span.form].1.as_bytes());
+            copied = span.end;
+        }
+        out.extend_from_slice(&text[copied..]);
+        Some(out)
+    }
+
+    /// [`replace`](Self::replace) for text.
+    fn replace_str(&self, text: &str) -> Option<String> {
+        // A form is text, and is found in text between whole characters only.
+        self.replace(text.as_bytes())
+            .map(|out| String::from_utf8(out).unwrap_or_else(|_| REDACTED.to_string()))
+    }
 }
 
 /// Scrub a response string: first every encoding of the credential values
 /// substituted into this request (and of the captured sessions), then the
 /// generic credential patterns.
-pub fn scrub_response_with(body: &str, secrets: &[Secret<'_>]) -> String {
-    let mut result = body.to_string();
-
-    for (v, replacement) in replacements(secrets) {
-        if result.contains(v.as_str()) {
-            let replaced = result.replace(v.as_str(), replacement);
-            // Wipe the previous copy, which still contains the secret.
-            drop(Zeroizing::new(std::mem::replace(&mut result, replaced)));
-        }
-    }
+pub fn scrub_response_with(body: &str, set: &ScrubSet) -> String {
+    let mut result = set.replace_str(body).unwrap_or_else(|| body.to_string());
 
     for (re, replacement) in compiled_patterns() {
         if re.is_match(&result) {
@@ -266,16 +412,15 @@ fn holds_credential(name: &str, value: &Value) -> bool {
 
 /// Does one decoded text (a string, a member name, a number's digits) hold
 /// a secret or a credential shape?
-fn text_needs_scrub(text: &str, needles: &[Zeroizing<String>]) -> bool {
-    needles.iter().any(|n| text.contains(n.as_str()))
-        || compiled_patterns().iter().any(|(re, _)| re.is_match(text))
+fn text_needs_scrub(text: &str, set: &ScrubSet) -> bool {
+    set.is_in(text) || compiled_patterns().iter().any(|(re, _)| re.is_match(text))
 }
 
 /// Walks a JSON text member by member, **duplicates included** (a parsed
 /// `Value` keeps only the last of two members with one name), and says
 /// whether anything in it needs scrubbing.
 struct NeedsScrub<'a> {
-    needles: &'a [Zeroizing<String>],
+    set: &'a ScrubSet,
     /// Count two members with one name as needing it: a text replacement
     /// that made two names alike would otherwise lose a member.
     no_duplicates: bool,
@@ -288,7 +433,7 @@ impl NeedsScrub<'_> {
     /// The same walk for a value one level down.
     fn child(&self, under_credential: bool) -> Self {
         Self {
-            needles: self.needles,
+            set: self.set,
             no_duplicates: self.no_duplicates,
             under_credential,
         }
@@ -312,18 +457,18 @@ impl<'de> serde::de::Visitor<'de> for NeedsScrub<'_> {
         Ok(false)
     }
     fn visit_i64<E>(self, v: i64) -> Result<bool, E> {
-        Ok(text_needs_scrub(&v.to_string(), self.needles))
+        Ok(text_needs_scrub(&v.to_string(), self.set))
     }
     fn visit_u64<E>(self, v: u64) -> Result<bool, E> {
-        Ok(text_needs_scrub(&v.to_string(), self.needles))
+        Ok(text_needs_scrub(&v.to_string(), self.set))
     }
     fn visit_f64<E>(self, v: f64) -> Result<bool, E> {
-        Ok(text_needs_scrub(&v.to_string(), self.needles))
+        Ok(text_needs_scrub(&v.to_string(), self.set))
     }
     fn visit_str<E>(self, v: &str) -> Result<bool, E> {
         let credential =
             self.under_credential && v.chars().count() >= CREDENTIAL_MIN_CHARS && v != REDACTED;
-        Ok(credential || text_needs_scrub(v, self.needles))
+        Ok(credential || text_needs_scrub(v, self.set))
     }
     fn visit_unit<E>(self) -> Result<bool, E> {
         Ok(false)
@@ -339,7 +484,7 @@ impl<'de> serde::de::Visitor<'de> for NeedsScrub<'_> {
         let mut any = false;
         let mut names = std::collections::HashSet::new();
         while let Some(name) = map.next_key::<String>()? {
-            any |= text_needs_scrub(&name, self.needles);
+            any |= text_needs_scrub(&name, self.set);
             if self.no_duplicates && !names.insert(name.clone()) {
                 any = true;
             }
@@ -351,47 +496,64 @@ impl<'de> serde::de::Visitor<'de> for NeedsScrub<'_> {
     }
 }
 
-/// A member name that is not yet in `map`: `name`, or `name (2)`, `name (3)`
-/// and so on. Two names that scrub to the same text keep both members.
-fn free_name(map: &serde_json::Map<String, Value>, name: String) -> String {
-    if !map.contains_key(&name) {
-        return name;
+/// Names for the members of one object as it is written again: two names that
+/// scrub to the same text keep both members.
+#[derive(Default)]
+struct FreeNames {
+    /// The number to try next for a name that was taken. Without it every
+    /// member would try every number again, and an answer with many names that
+    /// scrub alike would take time that grows with their square.
+    next: std::collections::HashMap<String, usize>,
+}
+
+impl FreeNames {
+    /// A name that is not yet in `map`: `name`, or `name (2)`, `name (3)` and
+    /// so on.
+    fn take(&mut self, map: &serde_json::Map<String, Value>, name: String) -> String {
+        if !map.contains_key(&name) {
+            return name;
+        }
+        let next = self.next.entry(name.clone()).or_insert(2);
+        loop {
+            let candidate = format!("{name} ({next})");
+            *next += 1;
+            if !map.contains_key(&candidate) {
+                return candidate;
+            }
+        }
     }
-    (2..)
-        .map(|n| format!("{name} ({n})"))
-        .find(|candidate| !map.contains_key(candidate))
-        .unwrap_or(name)
 }
 
 /// Scrub a parsed JSON value in place: every string and member name (exact
 /// values and the generic patterns), every number whose digits hold a
 /// secret (it becomes a string), and every value under a credential-named
 /// member.
-fn scrub_json_value(value: &mut Value, secrets: &[Secret<'_>]) {
+fn scrub_json_value(value: &mut Value, set: &ScrubSet) {
     use zeroize::Zeroize;
     match value {
         Value::String(s) => {
-            let scrubbed = scrub_response_with(s, secrets);
+            let scrubbed = scrub_response_with(s, set);
             s.zeroize();
             *s = scrubbed;
         }
         Value::Number(n) => {
             let digits = n.to_string();
-            let scrubbed = scrub_response_with(&digits, secrets);
+            let scrubbed = scrub_response_with(&digits, set);
             if scrubbed != digits {
                 *value = Value::String(scrubbed);
             }
         }
-        Value::Array(items) => items.iter_mut().for_each(|v| scrub_json_value(v, secrets)),
+        Value::Array(items) => items.iter_mut().for_each(|v| scrub_json_value(v, set)),
         Value::Object(map) => {
+            let mut names = FreeNames::default();
             for (mut name, mut v) in std::mem::take(map) {
                 if holds_credential(&name, &v) {
                     crate::proxy::substitute::zeroize_json(&mut v);
                     v = Value::String(REDACTED.to_string());
                 } else {
-                    scrub_json_value(&mut v, secrets);
+                    scrub_json_value(&mut v, set);
                 }
-                let scrubbed = free_name(map, scrub_response_with(&name, secrets));
+                let scrubbed = names.take(map, scrub_response_with(&name, set));
                 name.zeroize();
                 map.insert(scrubbed, v);
             }
@@ -400,29 +562,12 @@ fn scrub_json_value(value: &mut Value, secrets: &[Secret<'_>]) {
     }
 }
 
-/// Every encoding of every secret replaced in `text`, and nothing else (no
-/// pattern): the last pass over a body about to be returned. `None` when
-/// nothing was found.
-fn exact_pass(text: &str, secrets: &[Secret<'_>]) -> Option<String> {
-    let mut out: Option<String> = None;
-    for (v, replacement) in replacements(secrets) {
-        let current = out.as_deref().unwrap_or(text);
-        if current.contains(v.as_str()) {
-            let replaced = current.replace(v.as_str(), replacement);
-            if let Some(old) = out.replace(replaced) {
-                drop(Zeroizing::new(old));
-            }
-        }
-    }
-    out
-}
-
 /// Does the JSON text need scrubbing anywhere, duplicate members included?
 /// Text that does not parse as JSON does.
-fn json_needs_scrub(text: &str, needles: &[Zeroizing<String>], no_duplicates: bool) -> bool {
+fn json_needs_scrub(text: &str, set: &ScrubSet, no_duplicates: bool) -> bool {
     let mut de = serde_json::Deserializer::from_str(text);
     let seed = NeedsScrub {
-        needles,
+        set,
         no_duplicates,
         under_credential: false,
     };
@@ -444,21 +589,20 @@ fn json_needs_scrub(text: &str, needles: &[Zeroizing<String>], no_duplicates: bo
 /// a number unquoted. Last, every encoding of every secret is looked for in
 /// the text that will be returned, so a value spread across JSON tokens is
 /// removed too. Anything that is not JSON is scrubbed as text.
-pub fn scrub_json_body(body: &str, secrets: &[Secret<'_>]) -> String {
+pub fn scrub_json_body(body: &str, set: &ScrubSet) -> String {
     let Ok(mut doc) = serde_json::from_str::<Value>(body) else {
-        return scrub_response_with(body, secrets);
+        return scrub_response_with(body, set);
     };
-    let needles: Vec<Zeroizing<String>> = secrets.iter().flat_map(|s| variants(s.value)).collect();
     // The exact-value replacement on the text keeps the body's bytes and
     // formatting, and also finds a value spread across JSON tokens. Its
     // result is kept only when it is still JSON with nothing left to remove
     // in any member, and no two members it made alike.
-    match exact_pass(body, secrets) {
-        None if !json_needs_scrub(body, &needles, false) => {
+    match set.replace_str(body) {
+        None if !json_needs_scrub(body, set, false) => {
             crate::proxy::substitute::zeroize_json(&mut doc);
             return body.to_string();
         }
-        Some(replaced) if !json_needs_scrub(&replaced, &needles, true) => {
+        Some(replaced) if !json_needs_scrub(&replaced, set, true) => {
             crate::proxy::substitute::zeroize_json(&mut doc);
             return replaced;
         }
@@ -466,11 +610,11 @@ pub fn scrub_json_body(body: &str, secrets: &[Secret<'_>]) -> String {
         None => {}
     }
     let out = {
-        scrub_json_value(&mut doc, secrets);
-        serde_json::to_string(&doc).unwrap_or_else(|_| scrub_response_with(body, secrets))
+        scrub_json_value(&mut doc, set);
+        serde_json::to_string(&doc).unwrap_or_else(|_| scrub_response_with(body, set))
     };
     crate::proxy::substitute::zeroize_json(&mut doc);
-    match exact_pass(&out, secrets) {
+    match set.replace_str(&out) {
         None => out,
         // A value spread across JSON tokens: removing it keeps the JSON
         // valid only by luck. When it doesn't, the body is withheld (as a
@@ -495,12 +639,11 @@ pub const JSON_WITHHELD: &str =
 /// Does a header name hold a secret? Compared without regard to case:
 /// header names are lower-cased in transit, so a secret echoed in one
 /// arrives lower-cased.
-pub fn name_holds_secret(name: &str, secrets: &[Secret<'_>]) -> bool {
+pub fn name_holds_secret(name: &str, set: &ScrubSet) -> bool {
     let name = name.to_ascii_lowercase();
-    secrets
-        .iter()
-        .flat_map(|s| variants(s.value))
-        .any(|v| name.contains(&v.to_ascii_lowercase()))
+    set.forms()
+        .filter(|form| form.len() <= name.len())
+        .any(|form| name.contains(&*Zeroizing::new(form.to_ascii_lowercase())))
 }
 
 /// [`scrub_bytes_with`] for secrets that are all replaced with [`REDACTED`]
@@ -508,38 +651,17 @@ pub fn name_holds_secret(name: &str, secrets: &[Secret<'_>]) -> bool {
 #[cfg(test)]
 pub fn scrub_bytes(body: &[u8], secrets: &[&str]) -> Vec<u8> {
     let secrets: Vec<Secret<'_>> = secrets.iter().map(|s| Secret::redacted(s)).collect();
-    scrub_bytes_with(body, &secrets)
+    scrub_bytes_with(body, &ScrubSet::new(&secrets))
 }
 
 /// Scrub a non-UTF-8 (binary) body: exact-match replacement of every
 /// encoding of each substituted value.
-pub fn scrub_bytes_with(body: &[u8], secrets: &[Secret<'_>]) -> Vec<u8> {
-    let mut result = body.to_vec();
-    for (v, replacement) in replacements(secrets) {
-        result = replace_bytes(&result, v.as_bytes(), replacement.as_bytes());
-    }
-    result
-}
-
-fn replace_bytes(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return haystack.to_vec();
-    }
-    let mut out = Vec::with_capacity(haystack.len());
-    let mut i = 0;
-    while i < haystack.len() {
-        if haystack[i..].starts_with(needle) {
-            out.extend_from_slice(replacement);
-            i += needle.len();
-        } else {
-            out.push(haystack[i]);
-            i += 1;
-        }
-    }
-    out
+pub fn scrub_bytes_with(body: &[u8], set: &ScrubSet) -> Vec<u8> {
+    set.replace(body).unwrap_or_else(|| body.to_vec())
 }
 
 pub mod cards;
+pub mod pool;
 
 #[cfg(test)]
 mod tests;
