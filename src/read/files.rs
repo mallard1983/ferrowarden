@@ -1,0 +1,602 @@
+//! Which files of the host the view shows.
+//!
+//! There are two kinds, with two rules:
+//!
+//! * **What the definition allows.** Opened as root, without following a
+//!   link. Each file is judged by its descriptor: a plain file, with one
+//!   name, that is not protected under any name the mount table gives it. A
+//!   link, a device, a socket and whatever is mounted below an allowed
+//!   directory are left out.
+//! * **What programs need**: the shared libraries in the system's library
+//!   directories, the loader's cache and the time zone. Opened with the run
+//!   user's ids, so nothing is shown that this user could not read without
+//!   the helper, and only when nobody but root can change it. Anything else
+//!   is left out, and a command that needs it does not start.
+//!
+//! Every file is handed on as the descriptor that was checked. A name that is
+//! made later is not in the view.
+
+use std::collections::{BTreeSet, HashSet};
+use std::ffi::OsStr;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use super::{reason, refuse, sys, Layer, Layers, Refusal};
+use crate::compose_list::ProtectedList;
+use crate::install::accounts::RunIds;
+use crate::install::fsx::{self, fstat};
+use crate::mountinfo::{at_or_under, Mounts};
+
+/// The most files one call shows under its `allow` lines.
+pub(crate) const MAX_FILES: usize = 20_000;
+/// The most entries of directories one call looks at.
+const MAX_ENTRIES: usize = 2_000_000;
+const MAX_DEPTH: usize = 64;
+/// All files must have been looked at within this.
+pub(crate) const WALK_TIME: Duration = Duration::from_secs(30);
+
+/// Where no `allow` line may be, lead to or lie under: what is no file of the
+/// host's own, the state of the container runtimes and of Ferrowarden's
+/// helpers, and what holds the host's own logins and keys.
+const NEVER: &[&str] = &[
+    "/boot",
+    "/dev",
+    "/etc/ferrowarden-exec",
+    "/etc/gshadow",
+    "/etc/gshadow-",
+    "/etc/shadow",
+    "/etc/shadow-",
+    "/etc/ssh",
+    "/proc",
+    "/root",
+    "/run/ferrowarden-exec",
+    "/sys",
+    "/var/lib/containerd",
+    "/var/lib/containers",
+    "/var/lib/docker",
+    "/var/lib/ferrowarden-compose",
+    "/var/lib/ferrowarden-install",
+    "/var/lib/ferrowarden-read",
+    "/var/lib/kubelet",
+    "/var/lib/rancher",
+];
+/// Directories too wide to allow whole. What is under them may be.
+const TOO_WIDE: &[&str] = &[
+    "/", "/bin", "/etc", "/home", "/lib", "/lib32", "/lib64", "/libx32", "/opt", "/run", "/sbin",
+    "/usr", "/var", "/var/lib",
+];
+/// Under `/run` there is only the journal to read: the rest is sockets and
+/// the state of daemons.
+const RUN: (&str, &str) = ("/run", "/run/log");
+
+/// Where shared libraries are looked for, with everything below.
+pub(crate) const LIB_DIRS: &[&str] = &[
+    "/lib",
+    "/lib32",
+    "/lib64",
+    "/libx32",
+    "/usr/lib",
+    "/usr/lib32",
+    "/usr/lib64",
+    "/usr/libx32",
+    "/usr/local/lib",
+    "/usr/local/lib64",
+];
+const LOADER_CACHE: &str = "/etc/ld.so.cache";
+const LOCAL_TIME: &str = "/etc/localtime";
+const ZONES: &str = "/usr/share/zoneinfo";
+
+/// Where a checked file goes.
+pub(crate) trait Show {
+    /// Shows the file `fd` is open on as `path`. `program` is one that may be
+    /// run or loaded.
+    fn file(&mut self, path: &str, fd: &OwnedFd, program: bool) -> Result<(), Refusal>;
+    /// Makes the link again.
+    fn link(&mut self, path: &str, target: &Path) -> Result<(), Refusal>;
+    /// Makes the directory, so an empty one is there too.
+    fn dir(&mut self, path: &str) -> Result<(), Refusal>;
+}
+
+/// Whether an `allow` line may name `path`, by its name alone.
+pub(crate) fn may_allow(path: &str) -> bool {
+    !TOO_WIDE.contains(&path)
+        && !NEVER
+            .iter()
+            .any(|n| at_or_under(path, n) || at_or_under(n, path))
+        && (!at_or_under(path, RUN.0) || at_or_under(path, RUN.1))
+}
+
+/// Whether a file of this name is a shared library: `libx.so`, `libx.so.1`.
+fn is_library(name: &str) -> bool {
+    name.ends_with(".so") || name.contains(".so.")
+}
+
+fn kind(st: &libc::stat) -> libc::mode_t {
+    st.st_mode & libc::S_IFMT
+}
+
+fn unreadable<E>(_: E) -> Refusal {
+    Refusal(reason::HOST_UNREADABLE)
+}
+
+fn join(dir: &str, name: &str) -> String {
+    format!("{}/{name}", dir.trim_end_matches('/'))
+}
+
+fn join_all(dirs: &[String], name: &str) -> Vec<String> {
+    dirs.iter().map(|d| join(d, name)).collect()
+}
+
+/// What no read may show, under any name.
+pub(crate) struct Guard<'a> {
+    lists: &'a [ProtectedList],
+    /// Every path the installer has written.
+    written: BTreeSet<&'a str>,
+    mounts: &'a Mounts,
+    /// The protected files and directories that are there now.
+    inodes: HashSet<(u64, u64)>,
+    layers: &'a Layers,
+}
+
+impl<'a> Guard<'a> {
+    pub(crate) fn new(
+        lists: &'a [ProtectedList],
+        written: &'a [String],
+        mounts: &'a Mounts,
+        layers: &'a Layers,
+    ) -> Result<Self, Refusal> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let mut inodes = HashSet::new();
+        let literal = lists.iter().flat_map(ProtectedList::literal_paths);
+        let all = literal
+            .chain(written.iter().cloned())
+            .chain(NEVER.iter().map(|n| (*n).to_owned()));
+        for path in all {
+            match std::fs::metadata(&path) {
+                Ok(md) => {
+                    inodes.insert((md.dev(), md.ino()));
+                }
+                // Not there, so nothing can be another name of it.
+                Err(e)
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP)
+                    ) => {}
+                Err(e) => return Err(unreadable(e)),
+            }
+        }
+        Ok(Self {
+            lists,
+            written: written.iter().map(String::as_str).collect(),
+            mounts,
+            inodes,
+            layers,
+        })
+    }
+
+    /// Every name of `path`, or a refusal when they cannot be told.
+    fn names(&self, path: &str) -> Result<Vec<String>, Refusal> {
+        if !self.layers.on(Layer::Aliases) {
+            return Ok(vec![path.to_owned()]);
+        }
+        self.mounts
+            .aliases(path)
+            .ok_or(Refusal(reason::HOST_UNREADABLE))
+    }
+
+    fn name_protected(&self, path: &str) -> bool {
+        self.lists.iter().any(|l| l.covers(path))
+            || self.written.contains(path)
+            || NEVER.iter().any(|n| at_or_under(path, n))
+    }
+
+    /// Whether the file or directory with these names, whose `fstat` is `st`,
+    /// is protected.
+    fn protected(&self, names: &[String], st: &libc::stat) -> bool {
+        names.iter().any(|n| self.name_protected(n))
+            || (self.layers.on(Layer::Inodes) && self.inodes.contains(&(st.st_dev, st.st_ino)))
+    }
+}
+
+/// The walk over the files of one call.
+pub(crate) struct Walk<'a, S: Show> {
+    pub guard: &'a Guard<'a>,
+    /// The walk to what must be root's.
+    pub fs: &'a fsx::Fs,
+    pub user: &'a RunIds,
+    pub show: &'a mut S,
+    pub deadline: Instant,
+    pub files: usize,
+    pub entries: usize,
+}
+
+impl<S: Show> Walk<'_, S> {
+    fn on(&self, layer: Layer) -> bool {
+        self.guard.layers.on(layer)
+    }
+
+    fn tick(&mut self) -> Result<(), Refusal> {
+        self.entries += 1;
+        if self.entries > MAX_ENTRIES || Instant::now() >= self.deadline {
+            return refuse(reason::TREE_TOO_BIG);
+        }
+        Ok(())
+    }
+
+    /// The names in a directory that is open for reading. One that is not
+    /// UTF-8 is left out: no list could name it.
+    fn list(&mut self, dir: &OwnedFd) -> Result<Vec<String>, Refusal> {
+        let mut out = Vec::new();
+        let path = format!("/proc/self/fd/{}", dir.as_raw_fd());
+        for entry in std::fs::read_dir(path).map_err(unreadable)? {
+            self.tick()?;
+            let name = entry.map_err(unreadable)?.file_name();
+            out.extend(name.into_string().ok());
+        }
+        Ok(out)
+    }
+
+    // ---- the program ----
+
+    /// Shows the program of the definition. Root named it, so it need not be
+    /// one the run user can read; nobody but root may be able to change it.
+    pub(crate) fn program(&mut self, path: &str) -> Result<(), Refusal> {
+        let bad = Refusal(reason::PROGRAM_UNSAFE);
+        let full = Path::new(path);
+        let (parent, name) = full.parent().zip(full.file_name()).ok_or(bad)?;
+        let dir = self.fs.open_dir(parent).map_err(|_| bad)?;
+        let flags = libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let fd = fsx::openat(dir.as_raw_fd(), name, flags, 0).map_err(|_| bad)?;
+        let st = fstat(fd.as_raw_fd()).map_err(|_| bad)?;
+        if kind(&st) != libc::S_IFREG || !self.fs.only_trusted_writes(&fd, &st).map_err(|_| bad)? {
+            return Err(bad);
+        }
+        if self.guard.protected(&self.guard.names(path)?, &st) {
+            return refuse(reason::FILE_PROTECTED);
+        }
+        self.show.file(path, &fd, true)
+    }
+
+    // ---- what the definition allows ----
+
+    pub(crate) fn allowed(&mut self, path: &str) -> Result<(), Refusal> {
+        if !may_allow(path) {
+            return refuse(reason::ALLOW_FORBIDDEN);
+        }
+        let fd = sys::openat2(
+            libc::AT_FDCWD,
+            OsStr::new(path),
+            libc::O_PATH | libc::O_NOFOLLOW,
+            sys::RESOLVE_NO_SYMLINKS,
+        )
+        .map_err(|_| Refusal(reason::ALLOW_UNUSABLE))?;
+        let names = self.guard.names(path)?;
+        let st = fstat(fd.as_raw_fd()).map_err(unreadable)?;
+        if self.guard.protected(&names, &st) {
+            return refuse(reason::FILE_PROTECTED);
+        }
+        match kind(&st) {
+            libc::S_IFDIR => self.allowed_dir(path, &fd, &names, 0),
+            libc::S_IFREG => self.allowed_file(path, &fd, &st),
+            _ => refuse(reason::ALLOW_UNUSABLE),
+        }
+    }
+
+    fn allowed_file(&mut self, path: &str, fd: &OwnedFd, st: &libc::stat) -> Result<(), Refusal> {
+        if self.on(Layer::Links) {
+            match st.st_nlink {
+                // Removed since it was opened.
+                0 => return Ok(()),
+                1 => {}
+                _ => return refuse(reason::FILE_LINKED),
+            }
+        }
+        self.files += 1;
+        if self.files > MAX_FILES {
+            return refuse(reason::TREE_TOO_BIG);
+        }
+        self.show.file(path, fd, false)
+    }
+
+    fn allowed_dir(
+        &mut self,
+        path: &str,
+        dir: &OwnedFd,
+        names: &[String],
+        depth: usize,
+    ) -> Result<(), Refusal> {
+        if depth > MAX_DEPTH {
+            return refuse(reason::TREE_TOO_BIG);
+        }
+        self.show.dir(path)?;
+        let dir = fsx::Fs::reopen_dir(dir).map_err(unreadable)?;
+        let mut resolve = sys::RESOLVE_BENEATH | sys::RESOLVE_NO_SYMLINKS;
+        if self.on(Layer::MountsBelow) {
+            resolve |= sys::RESOLVE_NO_XDEV;
+        }
+        for name in self.list(&dir)? {
+            let flags = libc::O_PATH | libc::O_NOFOLLOW;
+            let fd = match sys::openat2(dir.as_raw_fd(), OsStr::new(&name), flags, resolve) {
+                Ok(fd) => fd,
+                // Gone since it was listed, or something is mounted there.
+                Err(libc::ENOENT | libc::EXDEV) => continue,
+                Err(e) => return Err(unreadable(e)),
+            };
+            let st = fstat(fd.as_raw_fd()).map_err(unreadable)?;
+            let is_dir = match kind(&st) {
+                libc::S_IFDIR => true,
+                libc::S_IFREG => false,
+                _ => continue,
+            };
+            let names = join_all(names, &name);
+            if self.guard.protected(&names, &st) {
+                return refuse(reason::FILE_PROTECTED);
+            }
+            let path = join(path, &name);
+            if is_dir {
+                self.allowed_dir(&path, &fd, &names, depth + 1)?;
+            } else {
+                self.allowed_file(&path, &fd, &st)?;
+            }
+        }
+        Ok(())
+    }
+
+    // ---- what programs need ----
+
+    /// Runs `f` as the run user.
+    fn as_user<T>(&self, f: impl FnOnce() -> T) -> Result<T, Refusal> {
+        if self.on(Layer::AsRunUser) {
+            sys::as_user(self.user, f).map_err(|_| Refusal(reason::VIEW_FAILED))
+        } else {
+            Ok(f())
+        }
+    }
+
+    /// Whether only root can change it. What cannot be told is a no.
+    fn ours(&self, fd: &OwnedFd, st: &libc::stat) -> bool {
+        !self.on(Layer::ProgramOwner) || self.fs.only_trusted_writes(fd, st).unwrap_or(false)
+    }
+
+    /// Whether the directory `path` is in can be changed by root only, all the
+    /// way down.
+    fn parent_ours(&self, path: &str) -> bool {
+        let parent = Path::new(path).parent().unwrap_or(Path::new("/"));
+        !self.on(Layer::ProgramOwner) || self.fs.open_dir(parent).is_ok()
+    }
+
+    /// Opens an absolute path as the run user, without following a link.
+    fn open_as_user(&self, path: &str, flags: i32) -> Result<Option<OwnedFd>, Refusal> {
+        self.as_user(|| {
+            sys::openat2(
+                libc::AT_FDCWD,
+                OsStr::new(path),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | flags,
+                sys::RESOLVE_NO_SYMLINKS,
+            )
+            .ok()
+        })
+    }
+
+    /// Shows the shared libraries, the loader's cache and the time zone.
+    pub(crate) fn libraries(&mut self) -> Result<(), Refusal> {
+        for top in LIB_DIRS {
+            let Ok(md) = std::fs::symlink_metadata(top) else {
+                continue;
+            };
+            if !self.parent_ours(top) {
+                continue;
+            }
+            if md.file_type().is_symlink() {
+                let target = std::fs::read_link(top).map_err(unreadable)?;
+                self.show.link(top, &target)?;
+            } else if let Some(dir) = self.open_as_user(top, libc::O_DIRECTORY)? {
+                let names = self.guard.names(top)?;
+                self.library_dir(top, &dir, &names, 0)?;
+            }
+        }
+        self.data_file(LOADER_CACHE)?;
+        self.local_time()
+    }
+
+    fn library_dir(
+        &mut self,
+        path: &str,
+        dir: &OwnedFd,
+        names: &[String],
+        depth: usize,
+    ) -> Result<(), Refusal> {
+        let st = fstat(dir.as_raw_fd()).map_err(unreadable)?;
+        if depth > MAX_DEPTH || !self.ours(dir, &st) || self.guard.protected(names, &st) {
+            return Ok(());
+        }
+        let wanted = self.list(dir)?;
+        // All of one directory at once: changing the ids takes a few calls.
+        let opened: Vec<(String, Result<OwnedFd, i32>)> = self.as_user(|| {
+            let open = |name: String| {
+                // What is no library is only opened if it is a directory.
+                let kind = if is_library(&name) {
+                    libc::O_NONBLOCK
+                } else {
+                    libc::O_DIRECTORY
+                };
+                let fd = sys::openat2(
+                    dir.as_raw_fd(),
+                    OsStr::new(&name),
+                    libc::O_RDONLY | libc::O_NOFOLLOW | kind,
+                    sys::RESOLVE_BENEATH | sys::RESOLVE_NO_SYMLINKS | sys::RESOLVE_NO_XDEV,
+                );
+                // Hundreds of thousands of files are no library: they are
+                // not kept.
+                (is_library(&name) || fd.is_ok()).then_some((name, fd))
+            };
+            wanted.into_iter().filter_map(open).collect()
+        })?;
+        for (name, fd) in opened {
+            let full = join(path, &name);
+            let fd = match fd {
+                Ok(fd) => fd,
+                Err(libc::ELOOP) => {
+                    if let Some(target) = link_target(dir, &name) {
+                        self.show.link(&full, &target)?;
+                    }
+                    continue;
+                }
+                // What the run user cannot open is not in the view.
+                Err(_) => continue,
+            };
+            let st = fstat(fd.as_raw_fd()).map_err(unreadable)?;
+            let names = join_all(names, &name);
+            if kind(&st) == libc::S_IFDIR {
+                self.library_dir(&full, &fd, &names, depth + 1)?;
+            } else if self.may_show(&fd, &names, &st) {
+                self.show.file(&full, &fd, true)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a file programs need may be shown.
+    fn may_show(&self, fd: &OwnedFd, names: &[String], st: &libc::stat) -> bool {
+        kind(st) == libc::S_IFREG && self.ours(fd, st) && !self.guard.protected(names, st)
+    }
+
+    /// Shows one file of the system that programs read, if it is there.
+    fn data_file(&mut self, path: &str) -> Result<(), Refusal> {
+        if !self.parent_ours(path) {
+            return Ok(());
+        }
+        let Some(fd) = self.open_as_user(path, 0)? else {
+            return Ok(());
+        };
+        let st = fstat(fd.as_raw_fd()).map_err(unreadable)?;
+        if self.may_show(&fd, &self.guard.names(path)?, &st) {
+            self.show.file(path, &fd, false)?;
+        }
+        Ok(())
+    }
+
+    /// The time zone: `/etc/localtime`, and the zone's file it leads to.
+    fn local_time(&mut self) -> Result<(), Refusal> {
+        let Ok(target) = std::fs::read_link(LOCAL_TIME) else {
+            return self.data_file(LOCAL_TIME);
+        };
+        // It is written as an absolute path, or as one from `/etc`.
+        let zone = match target.strip_prefix("..") {
+            Ok(rest) => Path::new("/").join(rest),
+            Err(_) => target.clone(),
+        };
+        let Some(zone) = zone
+            .to_str()
+            .filter(|z| at_or_under(z, ZONES) && crate::ticket::valid_path(z))
+        else {
+            return Ok(());
+        };
+        self.data_file(zone)?;
+        self.show.link(LOCAL_TIME, &target)
+    }
+}
+
+fn link_target(dir: &OwnedFd, name: &str) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/self/fd/{}/{name}", dir.as_raw_fd())).ok()
+}
+
+/// The names of programs that hold secrets: while one runs on the host, every
+/// call is refused.
+const VAULTS: &[&str] = &["ferrowarden", "vaultwarden", "vault", "bao"];
+const MAX_PROCESSES: usize = 1_000_000;
+
+/// Whether a process of one of these programs runs on the host, in a
+/// container or outside one: by the name of its file and by the name the
+/// kernel shows for it. A renamed program is not found.
+pub(crate) fn vault_runs(fs: &fsx::Fs) -> Result<bool, Refusal> {
+    let named = |name: &OsStr| VAULTS.iter().any(|v| name == *v);
+    let pids = fs
+        .list_plain(Path::new("/proc"), MAX_PROCESSES)
+        .map_err(unreadable)?;
+    for pid in pids {
+        if fsx::numbered(&pid).is_none() {
+            continue;
+        }
+        let dir = Path::new("/proc").join(&pid);
+        // A kernel thread has no program, and a process may have ended.
+        if let Some(exe) = fs.read_link_plain(&dir.join("exe")).map_err(unreadable)? {
+            let text = exe.to_string_lossy();
+            let plain = text.strip_suffix(" (deleted)").unwrap_or(&text);
+            if Path::new(plain).file_name().is_some_and(named) {
+                return Ok(true);
+            }
+        }
+        if let Some(comm) = fs.read_plain(&dir.join("comm"), 4096).map_err(unreadable)? {
+            let text = String::from_utf8_lossy(&comm);
+            if named(OsStr::new(text.trim_end_matches('\n'))) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_may_be_allowed() {
+        for ok in [
+            "/var/log",
+            "/var/log/nginx",
+            "/var/log/nginx/error.log",
+            "/etc/nginx",
+            "/srv/app/logs",
+            "/run/log/journal",
+            "/home/app/logs",
+            "/opt/app",
+            "/etc/shadowy",
+        ] {
+            assert!(may_allow(ok), "{ok}");
+        }
+        for bad in [
+            "/",
+            "/var",
+            "/var/lib",
+            "/etc",
+            "/usr",
+            "/home",
+            "/run",
+            "/run/docker.sock",
+            "/run/secrets/x",
+            "/run/ferrowarden-exec",
+            "/proc/1/environ",
+            "/sys/kernel",
+            "/dev/sda",
+            "/root/x",
+            "/boot/grub",
+            "/etc/shadow",
+            "/etc/shadow-",
+            "/etc/ssh/ssh_host_ed25519_key",
+            "/etc/ferrowarden-exec/reads",
+            "/var/lib/docker/volumes/v",
+            "/var/lib/ferrowarden-install/written",
+        ] {
+            assert!(!may_allow(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn libraries_by_name() {
+        for yes in [
+            "libc.so.6",
+            "libx.so",
+            "ld-linux-x86-64.so.2",
+            "ld-musl-aarch64.so.1",
+        ] {
+            assert!(is_library(yes), "{yes}");
+        }
+        for no in ["key", "so", "x.sox", "libx.a", "x.so~"] {
+            assert!(!is_library(no), "{no}");
+        }
+    }
+}

@@ -198,11 +198,21 @@ impl Fs {
     /// other, with no ACL that grants write to anyone else.
     fn check_dir(&self, fd: &OwnedFd) -> Result<(), WalkError> {
         let st = fstat(fd.as_raw_fd()).map_err(|_| WalkError::Io)?;
-        if st.st_mode & libc::S_IFMT != libc::S_IFDIR
-            || st.st_uid != self.trusted_uid
-            || st.st_mode & 0o022 != 0
-        {
+        if st.st_mode & libc::S_IFMT != libc::S_IFDIR || !self.only_trusted_writes(fd, &st)? {
             return Err(WalkError::Unsafe);
+        }
+        Ok(())
+    }
+
+    /// Whether the open file or directory is the trusted user's and nobody
+    /// else can write to it, by its mode or by an ACL. `st` is its `fstat`.
+    pub(crate) fn only_trusted_writes(
+        &self,
+        fd: &OwnedFd,
+        st: &libc::stat,
+    ) -> Result<bool, WalkError> {
+        if st.st_uid != self.trusted_uid || st.st_mode & 0o022 != 0 {
+            return Ok(false);
         }
         // `getxattr` takes a path: the descriptor's own, which names this
         // very inode whatever happens to the directories above it.
@@ -221,15 +231,13 @@ impl Fs {
         if n < 0 {
             return match errno() {
                 // No ACL, or a file system that has none.
-                libc::ENODATA | libc::ENOTSUP => Ok(()),
-                libc::ERANGE => Err(WalkError::Unsafe),
+                libc::ENODATA | libc::ENOTSUP => Ok(true),
+                // Longer than any ACL this host needs: not trusted.
+                libc::ERANGE => Ok(false),
                 _ => Err(WalkError::Io),
             };
         }
-        if acl_grants_write(&buf[..n as usize], self.trusted_uid) {
-            return Err(WalkError::Unsafe);
-        }
-        Ok(())
+        Ok(!acl_grants_write(&buf[..n as usize], self.trusted_uid))
     }
 
     /// Opens the directory at the absolute `path` (under the root), checking

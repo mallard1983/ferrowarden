@@ -53,6 +53,14 @@ path = "src/bin/ferrowarden-install.rs"
 name = "ferrowarden-compose"
 path = "src/bin/ferrowarden-compose.rs"
 
+# The root helper that runs a read root defined, in a view of its own (#106,
+# docs/design/root-reads-v0.6.0.md). It does not link the server either: it
+# includes the ticket formats, src/install/, src/read/ and parts of
+# src/compose/ and the wrapper by path.
+[[bin]]
+name = "ferrowarden-read"
+path = "src/bin/ferrowarden-read.rs"
+
 [dependencies]
 # Async runtime
 tokio = { version = "1", features = ["full"] }

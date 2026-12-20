@@ -131,6 +131,18 @@ impl ProtectedList {
         self.texts.is_empty()
     }
 
+    /// The patterns that name one path, without a wildcard, as that path.
+    // For `ferrowarden-read`, which shares this file.
+    #[allow(dead_code)]
+    pub(crate) fn literal_paths(&self) -> impl Iterator<Item = String> + '_ {
+        self.patterns.iter().filter_map(|p| {
+            p.comps().iter().try_fold(String::new(), |path, c| match c {
+                Comp::Lit(name) => Some(format!("{path}/{name}")),
+                Comp::One | Comp::Any => None,
+            })
+        })
+    }
+
     /// Whether `path`, or a directory above it, matches a pattern: a pattern
     /// covers what is under it. Judged by names alone. A path that is not
     /// absolute, or that has a `.` or `..` component, is not one a name can
@@ -353,7 +365,7 @@ pub(crate) fn adopt(
         if rev <= stored.rev {
             // Written again as it is: a call that failed after the rename may
             // have left it without it being on disk for good.
-            // data-inventory: compose-helper-list
+            // data-inventory: compose-helper-list, read-helper-list
             fsx::write_atomic(dir, &name, TEMP_PREFIX, &bytes)?;
             return Ok(if rev == stored.rev {
                 Adopted::Same
@@ -378,7 +390,7 @@ pub(crate) fn adopt(
         protected: list.texts.clone(),
     };
     let bytes = serde_json::to_vec(&raw).map_err(|_| ())?;
-    // data-inventory: compose-helper-list
+    // data-inventory: compose-helper-list, read-helper-list
     fsx::write_atomic(dir, &name, TEMP_PREFIX, &bytes)?;
     Ok(Adopted::Stored)
 }

@@ -1,6 +1,6 @@
 # Named root reads over SSH: design for v0.6.0
 
-**Status: a proposal, not built.** The owner made the four scope decisions below on 2026-12-19. This page is for [#106](https://github.com/mallard1983/ferrowarden/issues/106). It builds on the [SSH design](ssh-v0.5.0.md) and the [SSH security model](../ssh-security.md), which say what exists today: v0.5.0 has no `sudo` rules.
+**Status: being built.** The helper and the plain view are in the source (`src/read/`), but nothing calls them and no release has them. [Slices](#slices) says what is left. The owner made the four scope decisions below on 2026-12-19. This page is for [#106](https://github.com/mallard1983/ferrowarden/issues/106). It builds on the [SSH design](ssh-v0.5.0.md) and the [SSH security model](../ssh-security.md), which say what exists today: v0.5.0 has no `sudo` rules.
 
 ## Goal
 
@@ -106,19 +106,23 @@ The seccomp filter of the experiment was a list of what is refused. The one that
 
 **What was checked is what the command sees.** Binding a whole directory would leave a gap: another user's process could put a hard link in it between the check and the read. `fs.protected_hardlinks` doesn't close that, since it lets a file's owner make links to it. So the helper opens each file without following links, checks that descriptor (a regular file, one link, not protected) and binds that very file. A name that appears later is not in the view. In the test, 5,000 files took 0.2 seconds; a tree above a fixed limit refuses the call.
 
-**The program directories show nothing the run user can't read.** The command needs its program file, the library directories and a few data directories such as time zones. It runs as root, so without a limit it could read a root-only file lying among them. So the view holds those directories only, not all of `/usr`, and shows them as it shows an `allow` path: file by file, not as live directories. A child of the helper opens each file with the run user's own IDs and no capability, so the kernel decides, with modes, ACLs and the directories above counted in. What it can't open isn't in the view, and neither is a file made later. What is in the view, the run user could read without any helper. The call is refused if a protected, `never` or `service` path lies in these directories, or if anyone but root can write to one of them. A file there that isn't root's, or that its mode or an ACL lets anyone else write, is left out as well, so the command never loads a library another user can change; a command that needs it doesn't start.
+**The program directories show nothing the run user can't read.** The command needs its program file, the shared libraries, the loader's cache and the time zone. It runs as root, so without a limit it could read a root-only file lying among the libraries. So the view holds no live directory of the system. It shows the program file, `/etc/ld.so.cache`, the file `/etc/localtime` leads to, and, from the library directories, only files with the name of a shared library (`*.so`, `*.so.*`), each by itself like a file under an `allow` path. A program that reads other files, such as a Python script with its modules, needs an `allow` line for them.
+
+For these files the helper takes on the run user's IDs and groups, which takes every effective capability away, and opens each one that way. So the kernel decides, with modes, ACLs and the directories above counted in. What it can't open isn't in the view, and neither is a file made later. What is in the view, the run user could read without any helper. The program itself is the exception: root named it, so it may be one only root can read.
+
+A file or directory there that isn't root's, or that its mode or an ACL lets anyone else write, is left out, so the command never loads a library another user can change. So is anything a protected, `never` or `service` path covers. A command that needs what was left out doesn't start.
 
 **Symbolic links** there are made again in the view with the same target, and the helper never follows one. `/lib64` and most library names are links, so without them few programs start. A link resolves inside the view, so one that leads to something the view lacks leads nowhere. Under an `allow` path a link is left out.
 
-**Security modules are not part of this promise.** The child has the run user's IDs, but not the SELinux or AppArmor domain of a run: it has the one `sudo` gave the helper. A program file that only such a policy keeps from the run user can be in the view. The guide must say so, and a protected or `never` path covers such a file.
+**Security modules are not part of this promise.** The helper has the run user's IDs while it opens these files, but not the SELinux or AppArmor domain of a run: it has the one `sudo` gave it. A program file that only such a policy keeps from the run user can be in the view. The guide must say so, and a protected or `never` path covers such a file.
 
 **The tests** put these in a program directory and expect the command to run and see none of them: a root-only file beside a library, a readable file in a `0700` directory, a file an ACL denies the run user, a library the run user can write, and a file made after the walk. Another runs a command whose loader and library are both reached through links.
 
 **Protected is judged by the file, not only by its path.** An `allow` directory can itself be a bind mount of a protected one, such as a vault's volume under another name, and its files have one link and an innocent path. So the helper finds every name of a protected path from the mount table (filesystem and path inside it), with the code `ferrowarden-compose` has for bind mounts (`src/compose/mountinfo.rs`), and refuses an `allow` path that is another name of one. It also compares each file's device and inode with those of the protected files. Both checks cover the protected list, the installer's record, and the `never` and `service` paths below alike. A test binds the stand-in vault's data directory to an allowed path and expects a refusal, once with only the list covering it and once with only a `service` line.
 
-**A `write-file` at the same moment.** The protected list is taken when Ferrowarden sends the call, so it can miss a file `write-file` is installing just then. The helper therefore takes `/run/ferrowarden-exec/protected.lock` shared, as `ferrowarden-compose` does, and checks every file against the installer's own record as well as the list. It holds the lock until the command has ended.
+**A `write-file` at the same moment.** The protected list is taken when Ferrowarden sends the call, so it can miss a file `write-file` is installing just then. The helper therefore takes `/run/ferrowarden-exec/protected.lock` shared, as `ferrowarden-compose` does, and checks every file against the installer's own record as well as the list. It holds the lock until the command has ended, and ends a command that runs longer than 60 seconds. A `write-file` in that time waits up to 30 seconds and is then refused as busy.
 
-**Paths `allow` can never name:** `/`, the system directories the other helpers refuse, the state directories of container runtimes, Ferrowarden's own, and any path that is protected, holds a protected path or lies under one. As with a Compose ticket, the ticket is bound to the host's protected list, which follows it on stdin.
+**Paths `allow` can never name:** `/` and the system's top directories as a whole (`/etc`, `/usr`, `/var`, `/var/lib`, `/home` and the like); anything in `/proc`, `/sys`, `/dev`, `/boot` or `/root`, or in `/run` outside `/run/log`; `/etc/shadow`, `/etc/gshadow` and `/etc/ssh`; the state directories of container runtimes, Ferrowarden's own, and any path that is protected, holds a protected path or lies under one. As with a Compose ticket, the ticket is bound to the host's protected list, which follows it on stdin.
 
 ## On the host that runs Ferrowarden or the vault
 
@@ -168,24 +172,25 @@ On 2026-12-19, in a throwaway container (x86_64, kernel 6.18 on WSL2, Landlock A
 
 **The copy of the firewall rules** was tried with three rulesets: a hand-written one (sets, maps, a named counter, limits, NAT, 34 objects), one like Docker's made with `iptables-nft`, and a set of 20,000 addresses. In each, `nft list ruleset` gave the same text for the copy as for the original, and the original was unchanged. The copy was made and listed in one step there, not yet inside the whole view.
 
+**What slice 1 tests.** `scripts/read-helper-test.sh` runs the real helper in a throwaway container, in CI too. Each attack there is run with every layer that should stop it switched off, where it must work, then with all layers on, and then with each of those layers alone. That showed one thing the table above doesn't: Landlock doesn't stop a process with `CAP_PERFMON` from reading another's environment, so there it is the empty root and the dropped capabilities that each do. On a Debian system with 836 libraries, finding them took 0.16 seconds and showing them 0.03.
+
 An earlier experiment (2026-12-16, in a comment on #106) covered file names on stdin, archives of a parent directory, bind aliases and hard links.
 
 **Not tried yet, and needed for "done":**
 - aarch64, where system call numbers differ;
 - a host that isn't WSL2: Debian with AppArmor, and one with SELinux;
-- the program directories shown file by file, and how long that takes on a full server (5,000 files took 0.2 seconds, and a library directory can hold many times that);
 - the firewall copy inside the whole view, with interface indexes, flowtables, device-bound chains and a ruleset that changes while it is read;
 - a raw block device (a character device stood in for it);
 - `journalctl` on real journal files;
 - a real WireGuard interface (only opening its netlink family was tried);
-- the whole view built from single files (only the binding itself was tried: a link made after the check did not show), and renames made while a call runs;
+- renames made while a call runs;
 - a nested container host, such as Docker in an LXC container on Proxmox.
 
 ## Slices
 
 Each is a pull request of its own.
 
-1. **The helper and the plain view:** the definition, the ticket, the view and the attack suite, in a throwaway container in CI. No way to call it yet.
+1. **The helper and the plain view** (built)**:** the definition, the ticket, the view and the attack suite, in a throwaway container in CI. No way to call it yet.
 2. **The call:** the wrapper's request, the rule, the event and the approval path in Ferrowarden.
 3. **The powers,** one at a time, each with its attack tests.
 4. **The vault's host:** the container checks, the `service` and `never` lines and the stand-in vault in the suite. Until this is in, the helper refuses a host that runs Ferrowarden or a vault, in a container or outside one.

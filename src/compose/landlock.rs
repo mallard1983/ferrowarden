@@ -88,10 +88,67 @@ fn add(ruleset: &OwnedFd, path: &Path, allowed: u64) -> Result<(), Unavailable> 
     }
 }
 
+/// What a rule of [`Domain::of`] allows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Access {
+    /// Read and run what is at or under a directory, and list it.
+    Programs,
+    /// Read what is at or under a directory, and list it.
+    // For `ferrowarden-read`, which shares this file.
+    #[allow(dead_code)]
+    Tree,
+    /// Read and run one file.
+    Program,
+    /// Read one file.
+    File,
+    /// Read and write one file that is there.
+    ReadWrite,
+}
+
+impl Access {
+    fn rights(self) -> u64 {
+        match self {
+            Self::Programs => FS_EXECUTE | FS_READ_FILE | FS_READ_DIR,
+            Self::Tree => FS_READ_FILE | FS_READ_DIR,
+            Self::Program => FS_EXECUTE | FS_READ_FILE,
+            Self::File => FS_READ_FILE,
+            Self::ReadWrite => FS_READ_FILE | FS_WRITE_FILE,
+        }
+    }
+}
+
 impl Domain {
     /// A domain that can read `files` (each a file, by its place now) and run
     /// what is in the program directories or is `program`.
+    // `ferrowarden-read`, which shares this file, makes its own list.
+    #[allow(dead_code)]
     pub(crate) fn reading(files: &[&Path], program: &Path) -> Result<Self, Unavailable> {
+        let mut rules = Vec::new();
+        for dir in PROGRAM_DIRS {
+            let dir = Path::new(dir);
+            match openat(libc::AT_FDCWD, dir.as_os_str(), libc::O_PATH, 0) {
+                Ok(_) => rules.push((dir, Access::Programs)),
+                // Not every host has all of them.
+                Err(libc::ENOENT) => {}
+                Err(_) => return Err(Unavailable),
+            }
+        }
+        rules.push((program, Access::Program));
+        rules.push((Path::new("/dev/null"), Access::ReadWrite));
+        let cache = Path::new("/etc/ld.so.cache");
+        if cache.exists() {
+            rules.push((cache, Access::File));
+        }
+        for file in files {
+            debug_assert!(!file.as_os_str().as_bytes().is_empty());
+            rules.push((file, Access::File));
+        }
+        Self::of(&rules)
+    }
+
+    /// A domain that can do what `rules` say and nothing else with files, and
+    /// has no TCP, no abstract sockets and no signals outside it.
+    pub(crate) fn of(rules: &[(&Path, Access)]) -> Result<Self, Unavailable> {
         // SAFETY: the version query takes a null attribute of size 0.
         let abi = unsafe {
             libc::syscall(
@@ -125,28 +182,8 @@ impl Domain {
         }
         // SAFETY: the call succeeded, so `raw` is a new descriptor we own.
         let ruleset = unsafe { OwnedFd::from_raw_fd(raw) };
-        for dir in PROGRAM_DIRS {
-            let dir = Path::new(dir);
-            match openat(libc::AT_FDCWD, dir.as_os_str(), libc::O_PATH, 0) {
-                Ok(_) => add(&ruleset, dir, FS_EXECUTE | FS_READ_FILE | FS_READ_DIR)?,
-                // Not every host has all of them.
-                Err(libc::ENOENT) => {}
-                Err(_) => return Err(Unavailable),
-            }
-        }
-        add(&ruleset, program, FS_EXECUTE | FS_READ_FILE)?;
-        add(
-            &ruleset,
-            Path::new("/dev/null"),
-            FS_READ_FILE | FS_WRITE_FILE,
-        )?;
-        let cache = Path::new("/etc/ld.so.cache");
-        if cache.exists() {
-            add(&ruleset, cache, FS_READ_FILE)?;
-        }
-        for file in files {
-            debug_assert!(!file.as_os_str().as_bytes().is_empty());
-            add(&ruleset, file, FS_READ_FILE)?;
+        for (path, access) in rules {
+            add(&ruleset, path, access.rights())?;
         }
         Ok(Self(ruleset))
     }

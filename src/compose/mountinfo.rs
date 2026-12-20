@@ -246,6 +246,28 @@ impl Mounts {
         })
     }
 
+    /// Every name on this host of `path` itself, without what is mounted under
+    /// it. `None` when it cannot be answered.
+    // For `ferrowarden-read`, which shares this file.
+    #[allow(dead_code)]
+    pub(crate) fn aliases(&self, path: &str) -> Option<Vec<String>> {
+        let place = self.place(path)?;
+        let mut out = vec![path.to_owned()];
+        for m in self.0.iter().filter(|m| m.dev == place.dev) {
+            if at_or_under(&place.path, &m.root) {
+                let rest = if m.root == "/" {
+                    &place.path
+                } else {
+                    &place.path[m.root.len()..]
+                };
+                out.push(join(&m.point, rest));
+            }
+        }
+        out.sort();
+        out.dedup();
+        Some(out)
+    }
+
     /// Every name on this host of what a bind of `dir` shows, or of a part of
     /// it: `dir` itself, and each place it shows under each mount that has
     /// that place or lies in it. A pattern is a statement about names, so it
