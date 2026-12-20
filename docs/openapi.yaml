@@ -2753,6 +2753,11 @@ components:
           type: string
           pattern: "^[0-9a-f]{96}$"
           description: "The SHA-384 of the file the command wrote, in lower-case hex. Present only when the matching rule has `makes_bind_file` and the wrapper returned the hash: the plan that a later request of a rule with `bind_file` is bound to."
+        failed_prepare:
+          type: integer
+          minimum: 0
+          maximum: 7
+          description: "The index, from 0, of the rule's `prepare` command that ended the run. Present only then: `exit_code`, `signal` and `timed_out` are about that command, and the command of the request was never started."
     ForwardPayload:
       type: object
       description: The body of `forwardRequest`.

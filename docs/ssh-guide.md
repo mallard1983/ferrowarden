@@ -533,7 +533,7 @@ kind    = "read"
 profile = "inspect"
 
 [[ssh.targets.rules]]
-allow   = "systemctl status --no-pager *"
+allow   = "systemctl status --no-pager -- *"
 kind    = "read"
 reads   = ["/etc/systemd/system"]
 
@@ -542,6 +542,8 @@ allow   = "journalctl --no-pager -n 200 -u *"
 kind    = "read"
 reads   = ["/etc/systemd/system"]
 ```
+
+**Put `--` before a wildcard that stands for a name.** A `*` takes an option as readily as a name: `systemctl status *` also takes `--host=NAME`, which makes `systemctl` start `ssh`. After `--` the program reads every word as a name. The `*` of the `journalctl` rule needs none, because it is the value of `-u`. Not every program knows `--`, so try the rule.
 
 `journalctl` shows only what the run user may read: giving it the `systemd-journal` group is your decision, and a group that owns files is exactly what to keep a run user out of. `ls **` over a directory that holds a protected file lists its name and nothing of its content. Avoid `cat **`, `grep **` and their kind on a host where secrets are on disk under paths you did not list as protected; the host layer holds only for paths it is told about.
 
@@ -792,6 +794,8 @@ Delete the default key file (`install_key.pk8`, in the directory of `keys_file`)
 `dpkg -i` the new `.deb` (or reinstall the archive's files at the same paths and modes). The package replaces its four programs and leaves your users, sudoers, `install.pub`, `install.conf`, registrations, reads and your `tmpfiles.d` file alone. Upgrade the hosts **with** Ferrowarden: a newer Ferrowarden can send a field an older wrapper does not know, and the wrapper then refuses the whole request rather than run it without the check. After a reboot, the state directory is made again by `tmpfiles.d`; if it is not, every run is `host_not_prepared`.
 
 ### A run that did not end cleanly
+
+`failed_prepare` in an answer means that the rule's `prepare` command with that number (from 0) ended the run. The exit code and output are that command's, and the command of the request was never started.
 
 `ended_cleanly: false` means processes of the run user were still alive after the sweep. The next run is refused `unsettled` (`409`) for as long as the sweep before it finds a leftover. The cause is almost always a second login of the run user, or a process that ignores `SIGKILL` (stuck in the kernel). `target_busy` (`409`) is another run holding the user's lock for longer than yours was willing to wait.
 

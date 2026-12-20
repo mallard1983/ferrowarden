@@ -149,6 +149,7 @@ Runs one command on an SSH target the operator defined, as a limited user, and r
 | `timed_out` | boolean | The run was ended at `timeout_secs`; it may have done part of its work |
 | `ended_cleanly` | boolean | `false`: a process was left over; the next run on the host may be refused (`409` `ssh_refused`, `unsettled`) |
 | `bind_file_sha384` | string | Only after a rule that makes a plan file (`terraform plan -out=PATH`): the plan's hash |
+| `failed_prepare` | number | Only when a command the operator's rule runs first (number 0, 1, ...) ended the run: `exit_code` is that command's, and yours was never started |
 
 A write rule (the default) is **held** for a person's approval: `403` `approval_pending` with `approval_id` (and `runs_after` when the approver chose a later start): ask the user to approve it in the admin UI, then retry the **identical** request once. The approval is used up by the request, whatever the run does. `approval_denied`: stop. `429` `approval_limit_reached`: do not retry now. `409` `outside_window` (with `runs_after` when a window opens within 8 days): wait. `409` `ssh_no_plan`: an `apply` bound to a plan needs the plan command run first.
 

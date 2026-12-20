@@ -1363,6 +1363,46 @@ fn a_protected_path_is_refused_as_an_argument_in_every_form() {
 }
 
 #[test]
+fn a_protected_path_curl_would_read_is_refused() {
+    let p = ["/opt/stacks/*/.env"];
+    for arg in [
+        "@/opt/stacks/a/.env",
+        "-d@/opt/stacks/a/.env",
+        "--data=@/opt/stacks/a/.env",
+        "name@/opt/stacks/a/.env",
+        "a/b@/opt/stacks/a/.env",
+        "f=@/opt/stacks/a/.env",
+        "f=</opt/stacks/a/.env",
+        "f=@/opt/stacks/a/.env;type=text/plain",
+        "f=@\"/opt/stacks/a/.env\"",
+        "f=@\"/opt/stacks/a/.env\";filename=x",
+        "f=@/tmp/x,/opt/stacks/a/.env;type=text/plain",
+        "f=@/tmp/x,\"/opt/stacks/a/.env\"",
+        "@.env",
+        "-d@.env",
+        "-Ff=<.env;type=text/plain",
+        "@../x",
+        "@~/x",
+    ] {
+        assert!(hits(&p, &[arg]), "{arg}");
+    }
+    for arg in [
+        "@-",
+        "@/tmp/body.json",
+        "f=@/opt/stacks/a/.envrc;type=text/plain",
+        "user@1000.service",
+        "git@example.com:a/b.git",
+        "HEAD@{1}",
+        "/srv/a@b/x",
+    ] {
+        assert!(!hits(&p, &[arg]), "{arg}");
+    }
+    // A path that holds an `@` is read whole too.
+    assert!(hits(&["/srv/a@b/key"], &["/srv/a@b/key"]));
+    assert!(hits(&["/srv/a@b/key"], &["@/srv/a@b/key"]));
+}
+
+#[test]
 fn neighbours_and_other_paths_are_not_protected() {
     let p = ["/opt/stacks/*/.env"];
     for arg in [

@@ -33,7 +33,13 @@
 //! Each argument after the program gives candidates: the argument itself; the
 //! text after each `=`, `:` and `,` (`--file=/x`, `host:/x`, `if=/x`,
 //! `a,b=/x`); the pieces between those characters (`/x,/y`); and, for an
-//! argument that starts with `-`, the text from its first `/` (`-f/x`). A
+//! argument that starts with `-`, the text from its first `/` (`-f/x`). Of
+//! each of these, the text after its first `@` or `<` too, which is how
+//! `curl` is told to read a file (`-d @/x`, `-F f=@/x`, `-F f=</x`), and each
+//! without a `"` in front and up to its first `;` or `"`
+//! (`-F 'f=@"/x";type=text/plain'`). A path that holds an `@` is still read
+//! whole as well, so what this adds is over-refusal: the `b/.env` of
+//! `/srv/a@b/.env` is taken for a relative path. A
 //! candidate longer than 4096 bytes, or an argument with more than 64 of
 //! `=`, `:` and `,`, **is refused** when the target has any pattern: the
 //! bounds keep the cost of a request in step with its size, and a protected
@@ -306,6 +312,19 @@ fn candidates(arg: &str) -> Option<Vec<&str>> {
             }
         }
         all.push(c);
+    }
+    // `-d @/x`, `-F f=@/x;type=text/plain`: a file `curl` reads.
+    for i in 0..all.len() {
+        let c = all[i];
+        let file = c.find(['@', '<']).map(|at| &c[at + 1..]);
+        all.extend(file);
+        for c in [Some(c), file].into_iter().flatten() {
+            let bare = c.strip_prefix('"').unwrap_or(c);
+            let end = bare.find([';', '"']).unwrap_or(bare.len());
+            if end != c.len() {
+                all.push(&bare[..end]);
+            }
+        }
     }
     if all.iter().any(|c| c.len() > MAX_CANDIDATE_BYTES) {
         return None;
