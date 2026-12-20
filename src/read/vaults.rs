@@ -157,6 +157,19 @@ struct Inspected {
     mounts: Vec<Mount>,
 }
 
+/// What a container was made from.
+#[derive(Deserialize)]
+struct Made {
+    #[serde(rename = "Config")]
+    config: Config,
+}
+
+#[derive(Deserialize)]
+struct Config {
+    #[serde(rename = "Image")]
+    image: String,
+}
+
 /// The first process of a container, 0 when it does not run.
 #[derive(Deserialize)]
 struct First {
@@ -383,9 +396,9 @@ impl Runtime {
     }
 }
 
-/// Whether the container's image is a secrets store's. When the runtime gives
-/// an id in place of a name, the names of that image decide; one it no longer
-/// knows has none.
+/// Whether the container's image is a secrets store's. A runtime gives an id in
+/// place of a name once the name has gone to a newer image. Then the name the
+/// container was made with decides, and the names that image still has.
 fn image_protected(
     socket: &Path,
     uid: u32,
@@ -393,13 +406,22 @@ fn image_protected(
     until: Instant,
 ) -> Result<bool, &'static str> {
     let image = c.image.as_deref().unwrap_or("");
-    if !is_image_id(image) {
+    if !image.is_empty() && !is_image_id(image) {
         return Ok(is_protected_image(image));
     }
-    let id = match c.image_id.as_deref() {
-        Some(id) if is_image_id(id) => id,
-        _ => image,
-    };
+    // With neither a name nor an id nobody knows what it is.
+    let id = c
+        .image_id
+        .as_deref()
+        .into_iter()
+        .chain([image])
+        .find(|id| is_image_id(id))
+        .ok_or(UNKNOWN)?;
+    let made: Made =
+        get(socket, uid, &format!("/containers/{}/json", c.id), until)?.ok_or(UNKNOWN)?;
+    if is_protected_image(&made.config.image) {
+        return Ok(true);
+    }
     let image: Option<Image> = get(socket, uid, &format!("/images/{id}/json"), until)?;
     Ok(image.is_some_and(|i| {
         let names = i.tags.into_iter().chain(i.digests).flatten();
@@ -616,9 +638,8 @@ pub(crate) fn places(
 }
 
 /// Adds the other names each place, what is mounted below it, and their parts
-/// have now. A volume can be unmounted before
-/// the files are looked at, and then nothing tells any more that another
-/// mount shows the same files.
+/// have now. A volume can be unmounted before the files are looked at, and then
+/// nothing tells any more that another mount shows the same files.
 fn with_other_names(mut places: Vec<String>, mounts: &Mounts) -> Result<Vec<String>, Refusal> {
     let mut names = Vec::new();
     for place in &places {

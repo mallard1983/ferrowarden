@@ -230,7 +230,7 @@ impl Runtime {
         );
         self.says(
             &format!("/containers/{id}/json"),
-            json!({ "Mounts": mounts, "State": { "Pid": 0 } }),
+            json!({ "Mounts": mounts, "State": { "Pid": 0 }, "Config": { "Image": image } }),
         );
     }
 
@@ -316,6 +316,10 @@ fn e2e_a_runtime_that_cannot_be_asked_refuses() {
         json!([{ "Id": "../x", "Image": "nginx" }]),
     );
     assert_eq!(judge(), unknown, "an id that is none");
+    for image in [json!({ "Id": c }), json!({ "Id": c, "Image": "" })] {
+        rt.says("/containers/json?all=1", json!([image]));
+        assert_eq!(judge(), unknown, "an image that nobody knows");
+    }
     drop(rt);
 
     // A runtime that speaks another language: only with root's word that
@@ -433,6 +437,14 @@ fn e2e_the_data_of_a_container_is_not_shown_under_any_name() {
         json!({ "RepoTags": ["openbao/openbao:2"] }),
     );
     lab.refused_by(reason::FILE_PROTECTED, by, &none);
+    // The name it was made with, when its image has lost it.
+    rt.says(&format!("/images/{image}/json"), json!({ "RepoTags": [] }));
+    assert!(lab.got(&lab.without(&[])));
+    rt.says(
+        &format!("/containers/{c}/json"),
+        json!({ "Mounts": keeper(), "Config": { "Image": "vaultwarden/server:1" } }),
+    );
+    lab.refused_by(reason::FILE_PROTECTED, by, &none);
 
     // The other containers of its project.
     let beside = id();
@@ -537,6 +549,11 @@ fn docker_the_data_of_a_vault_in_a_container() {
     assert_eq!(judge("/srv/app/data"), None, "an application");
     docker("stop -t 0 store");
     assert_eq!(judge("/srv/keeper"), protected, "stopped");
+    // As after an update: the name is another image's now.
+    docker("tag vaultwarden/server:test lab/old:test");
+    docker("tag lab/app:test vaultwarden/server:test");
+    docker("rmi -f lab/old:test");
+    assert_eq!(judge("/srv/keeper"), protected, "made from an older image");
     clean();
 
     // Under an image of another name, by the program that runs in it, with
