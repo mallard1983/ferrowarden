@@ -257,8 +257,8 @@ type Key = (u8, Vec<u8>, Vec<u8>);
 /// goes by itself after a time.
 type Elements = Vec<(Vec<u8>, bool)>;
 
-/// All rules of one network.
-pub(crate) struct Rules([Vec<Object>; 7], Instant);
+/// All rules of one network, and when each list of elements was asked for.
+pub(crate) struct Rules([Vec<Object>; 7], Vec<Instant>);
 
 impl Rules {
     /// Those of the network this process is in.
@@ -291,7 +291,8 @@ impl Rules {
 
     /// `None` when they changed while one kind was listed.
     fn read(socket: &Socket) -> Result<Option<Self>, Refusal> {
-        let began = Instant::now();
+        // When each list of elements was asked for, and so what time was left.
+        let mut asked_at = Vec::new();
         let mut rules: [Vec<Object>; 7] = Default::default();
         let mut bytes = 0;
         // A table that a program holds goes when the program ends, and one
@@ -316,6 +317,7 @@ impl Rules {
                 }
             }
             for (family, which) in asked {
+                let now = Instant::now();
                 let Some(listed) = socket.list(kind.new + 1, family, &which, &mut bytes)? else {
                     return Ok(None);
                 };
@@ -329,12 +331,15 @@ impl Rules {
                     let empty = find(&object.attributes, ELEMENTS).is_none_or(<[u8]>::is_empty);
                     if at != SET_ELEMENTS || !empty {
                         rules[at].push(object);
+                        if at == SET_ELEMENTS {
+                            asked_at.push(now);
+                        }
                     }
                 }
             }
         }
         let same = tables(&mut bytes)?.is_some_and(|after| after == before);
-        Ok(same.then_some(Self(rules, began)))
+        Ok(same.then_some(Self(rules, asked_at)))
     }
 
     /// Makes these rules in the network this process is in, which has none,
@@ -369,9 +374,10 @@ impl Rules {
             } else {
                 self.0[at].iter().collect()
             };
-            for object in objects {
+            for (n, object) in objects.into_iter().enumerate() {
                 let mut body = if at == SET_ELEMENTS {
-                    written(&aged(&object.attributes, self.1.elapsed())?)?
+                    let passed = self.1.get(n).map_or(Duration::ZERO, Instant::elapsed);
+                    written(&aged(&object.attributes, passed)?)?
                 } else {
                     written(&object.attributes)?
                 };
@@ -840,7 +846,7 @@ mod tests {
     }
 
     fn with(at: usize, objects: Vec<Object>) -> Rules {
-        let mut rules = Rules(Default::default(), Instant::now());
+        let mut rules = Rules(Default::default(), Vec::new());
         rules.0[at] = objects;
         rules
     }
@@ -1004,6 +1010,30 @@ mod tests {
         assert_eq!(said(&[l4proto, is(1, &[6]), xt.clone()]), None);
         assert_eq!(said(&[mark, is(0, &[6]), xt.clone()]), None);
         assert_eq!(said(&[of_ip(8), is(0, &[6]), xt]), None);
+    }
+
+    #[test]
+    fn every_list_of_elements_has_its_own_time() {
+        let set = |name: &[u8]| {
+            let element = nested(&[(1, b"key"), (5, &1_000_000u64.to_be_bytes())]);
+            object(&[
+                (1, b"t\0"),
+                (2, name),
+                (0x8003, &nested(&[(0x8001, &element)])),
+            ])
+        };
+        let now = Instant::now();
+        let mut rules = Rules(Default::default(), vec![now, now]);
+        rules.0[SET_ELEMENTS] = vec![set(b"a\0"), set(b"b\0")];
+        let over = |rules: &Rules| {
+            let batch = rules.batch().unwrap();
+            let least = LEAST_LEFT.to_be_bytes();
+            batch.windows(8).filter(|w| **w == least).count()
+        };
+        // The batch has the same bytes elsewhere too.
+        let before = over(&rules);
+        rules.1[0] = now.checked_sub(Duration::from_secs(2000)).unwrap();
+        assert_eq!(over(&rules), before + 1);
     }
 
     #[test]

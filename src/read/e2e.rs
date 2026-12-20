@@ -1508,7 +1508,6 @@ const KINDS_OF_RULES: &[(&str, &str)] = &[
     ("", "limit rate over 10 mbytes/second burst 5 mbytes drop"),
     ("", "ct count over 5 drop"),
     ("", "quota over 5 mbytes used 1 mbytes drop"),
-    ("", "last used never accept"),
     ("", "fib daddr type local accept"),
     ("", "fib saddr . iif oif missing drop"),
     ("", "tcp flags syn tcp option maxseg size set rt mtu"),
@@ -1521,7 +1520,7 @@ const KINDS_OF_RULES: &[(&str, &str)] = &[
     ("", "ct label set 1"),
     ("", "notrack"),
     ("", "meta priority set 1:2"),
-    ("", "meta mark set ip saddr & 0xff"),
+    ("", "meta mark set ct mark and 0xff"),
     ("", "meta mark set jhash ip saddr mod 16 seed 0x7 offset 3"),
     ("", "meta mark set numgen inc mod 4 offset 10"),
     ("", "numgen random mod 2 vmap { 0 : accept, 1 : drop }"),
@@ -1541,7 +1540,7 @@ const KINDS_OF_RULES: &[(&str, &str)] = &[
     ("", "log flags all level debug"),
     ("", "queue flags bypass to 1-3"),
     ("", "reject with tcp reset"),
-    ("", "reject with icmpx type port-unreachable"),
+    ("", "reject with icmp type host-unreachable"),
     ("", "dup to 10.0.0.1"),
     ("", "synproxy mss 1460 wscale 7 timestamp sack-perm"),
     ("", "ip saddr != { 10.0.0.1, 10.0.0.3-10.0.0.9 } drop"),
@@ -1562,7 +1561,7 @@ const KINDS_OF_RULES: &[(&str, &str)] = &[
     ("map m { type ipv4_addr : verdict; flags interval; elements = { * : drop, 10.0.0.0/8 : accept } }", "ip saddr vmap @m"),
     ("map m { type ipv4_addr : interval ipv4_addr; flags interval; elements = { 10.0.0.0/24 : 10.1.0.1-10.1.0.9 } }", "accept"),
     ("ct helper h { type \"ftp\" protocol tcp; }", "tcp dport 21 ct helper set \"h\""),
-    ("ct timeout o { protocol tcp; l3proto ip; policy = { established : 100, close : 4 } }", "ct timeout set \"o\""),
+    ("ct timeout o {\nprotocol tcp;\nl3proto ip;\npolicy = { established: 100, close: 4 }\n}", "ct timeout set \"o\""),
     ("ct expectation e { protocol udp; dport 9876; timeout 2m; size 12; l3proto ip; }", "ct expectation set \"e\""),
     ("synproxy y { mss 1460; wscale 5; timestamp; }", "synproxy name \"y\""),
     ("counter k { packets 1 bytes 2; }", "counter name tcp dport map { 22 : \"k\" }"),
@@ -1589,7 +1588,11 @@ fn e2e_every_kind_of_firewall_rule() {
             let _ = rules("");
             put("/tmp/rules", format!("{text}\n").as_bytes(), 0o600);
             let nft = Command::new("nft").args(["-f", "/tmp/rules"]).output();
-            nft.unwrap().status.success().then_some(NoRules)
+            let nft = nft.unwrap();
+            let said = String::from_utf8_lossy(&nft.stderr);
+            let ours = said.contains("syntax error") || said.contains("mismatch");
+            assert!(!ours, "a mistake of this test: {said}");
+            nft.status.success().then_some(NoRules)
         });
         let Some(_rules) = found else {
             println!("NOT TESTED: this kernel does not know: {before} {rule}");
@@ -1618,7 +1621,8 @@ fn e2e_every_kind_of_firewall_rule() {
 }
 
 /// The same for what `iptables` makes, and Docker and many others with it:
-/// matches and targets that nftables takes over from the older kind.
+/// matches and targets that nftables takes over from the older kind. A `_` is
+/// a space within an argument.
 const KINDS_OF_IPTABLES: &[&str] = &[
     "-A OUTPUT -m owner --uid-owner 0 -j ACCEPT",
     "-A OUTPUT -m owner ! --gid-owner 5-9 -j ACCEPT",
@@ -1631,7 +1635,7 @@ const KINDS_OF_IPTABLES: &[&str] = &[
     "-A INPUT -p tcp -m tcp --tcp-option 5 -j ACCEPT",
     "-A INPUT -m conntrack --ctstate NEW --ctproto tcp -j ACCEPT",
     "-A INPUT -m connmark --mark 1/255 -j ACCEPT",
-    "-A INPUT -m statistic --mode nth --every 3 -j ACCEPT",
+    "-A INPUT -m statistic --mode nth --every 3 --packet 0 -j ACCEPT",
     "-A INPUT -m string --string evil --algo bm -j DROP",
     "-A INPUT -m u32 --u32 0>>22&0x3C@0>>24=0 -j ACCEPT",
     "-A INPUT -m time --timestart 01:00 --timestop 02:00 -j ACCEPT",
@@ -1643,9 +1647,8 @@ const KINDS_OF_IPTABLES: &[&str] = &[
     "-A INPUT -m length --length 100:200 -j ACCEPT",
     "-A INPUT -m policy --dir in --pol ipsec -j ACCEPT",
     "-A INPUT -m cgroup --cgroup 5 -j ACCEPT",
-    "-A INPUT -m bpf --bytecode 1,6.0.0.0 -j ACCEPT",
+    "-A INPUT -m bpf --bytecode 1,6_0_0_0 -j ACCEPT",
     "-A INPUT -m set --match-set known src -j ACCEPT",
-    "-A INPUT -m rpfilter -j ACCEPT",
     "-A INPUT -j NFLOG --nflog-group 5",
     "-A INPUT -j NFQUEUE --queue-num 3",
     "-t raw -A PREROUTING -m rpfilter --invert -j DROP",
@@ -1675,16 +1678,31 @@ fn e2e_every_kind_of_iptables_rule() {
     let lab = Lab::new();
     let mut wrong = Vec::new();
     let mut tested = 0;
+    // For the rule that names it. Not every kernel has such sets.
+    let _ = Command::new("ipset")
+        .args(["create", "known", "hash:ip"])
+        .output();
     for rule in KINDS_OF_IPTABLES {
         let _rules = rules("");
-        let made = Command::new("iptables-nft").args(rule.split(' ')).output();
-        if !made.unwrap().status.success() {
+        let made = Command::new("iptables-nft")
+            .args(rule.split(' ').map(|a| a.replace('_', " ")))
+            .output();
+        let made = made.unwrap();
+        if !made.status.success() {
+            let said = String::from_utf8_lossy(&made.stderr);
+            let ours = said.contains("requires") || said.contains("nknown option");
+            assert!(!ours, "a mistake of this test: {said}");
             println!("NOT TESTED: this kernel does not know: {rule}");
             continue;
         }
         tested += 1;
         let host = sh("nft list ruleset");
         let a = lab.says("firewall", NFT);
+        // The set is not of nftables, so the copy's network has none.
+        if rule.contains("--match-set") {
+            assert_eq!(a.refused(), Some(reason::FIREWALL_NOT_COPIED));
+            continue;
+        }
         if timeless(&a.out) != timeless(&host) {
             wrong.push(format!("{rule}: {}\n{host}\n{}", a.first, a.out));
         }

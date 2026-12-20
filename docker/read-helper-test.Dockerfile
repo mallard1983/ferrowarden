@@ -4,6 +4,6 @@
 # Never shipped.
 FROM rust:1-bookworm
 RUN apt-get update -qq \
-    && apt-get install -y -qq --no-install-recommends acl iproute2 iptables nftables procps sudo \
+    && apt-get install -y -qq --no-install-recommends acl iproute2 ipset iptables nftables procps sudo \
        >/dev/null \
     && rm -rf /var/lib/apt/lists/*
