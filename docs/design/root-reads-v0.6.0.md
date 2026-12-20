@@ -167,7 +167,7 @@ never   /srv/backups/vault
 ```
 
 - `service <program> <data directory>` is one for each such program that runs, and `never <path>` is for anything else no read may touch. An `allow` that names, contains or lies under one of these is refused, whatever name it uses for it.
-- The helper counts the running programs of each known name. It needs a `service` line for each, with a directory that is there: two `vault` services need two lines, with two directories, neither inside the other. With fewer it refuses every call (`vault_not_named`), so a line for one does not stand for another. Processes a service started itself count as that service.
+- The helper counts the running programs of each known name. It needs a `service` line for each, with a directory that is there: two `vault` services need two lines, with two directories, neither inside the other under any name. The line gives the directory's own path: one that goes through a link doesn't count, because whoever can change the link could point it elsewhere. With fewer it refuses every call (`vault_not_named`), so a line for one does not stand for another. Processes a service started itself count as that service.
 - Only a container that root's own runtime lists counts as one, and the program must be in the control group of that container's first process. A program in a user's rootless container, or in a container host that can't be asked, such as LXC on Proxmox, counts as outside and needs a line. What a user's runtime says can only add to what is protected, since that user could make it say anything.
 
 **What the helper can't tell, and the guide must say:**

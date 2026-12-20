@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Deserializer};
 
+use super::files::led_to;
 use super::{reason, refuse, Layer, Layers, Refusal};
 use crate::install::fsx::{self, Fs};
 use crate::install::hostconf::related;
@@ -106,29 +107,32 @@ impl HostReads {
         Ok(out)
     }
 
-    /// How many services of `program` have a line whose directory is there. One
-    /// that is another line's directory under a second name, or lies inside
-    /// it, is not counted again.
-    fn named(&self, program: &str) -> usize {
-        let dirs: Vec<(&str, PathBuf, (u64, u64))> = self
-            .services
+    /// How many services of `program` have a line whose directory is there.
+    /// The line must give the directory's own name: whoever can change a link
+    /// could make it lead to another directory than the service's. One that
+    /// shows what another line's directory has, or a part of it, is not
+    /// counted again.
+    fn named(&self, program: &str, mounts: &Mounts) -> Result<usize, Refusal> {
+        let mut dirs = Vec::new();
+        for (of, dir) in &self.services {
+            let own = std::fs::canonicalize(dir).is_ok_and(|real| real == Path::new(dir));
+            let Some(md) = std::fs::metadata(dir).ok().filter(|md| own && md.is_dir()) else {
+                continue;
+            };
+            let names = mounts.names(dir).ok_or(Refusal(reason::HOST_UNREADABLE))?;
+            dirs.push((of, dir, (md.dev(), md.ino()), names));
+        }
+        Ok(dirs
             .iter()
-            .filter_map(|(program, dir)| {
-                let real = std::fs::canonicalize(dir).ok()?;
-                let md = std::fs::metadata(&real).ok().filter(|md| md.is_dir())?;
-                Some((program.as_str(), real, (md.dev(), md.ino())))
-            })
-            .collect();
-        dirs.iter()
             .enumerate()
-            .filter(|(n, (p, real, inode))| {
-                *p == program
-                    && !dirs[..*n].iter().any(|(_, _, i)| i == inode)
-                    && !dirs
-                        .iter()
-                        .any(|(_, r, _)| real != r && real.starts_with(r))
+            .filter(|(n, (of, dir, inode, _))| {
+                *of == program
+                    && !dirs[..*n].iter().any(|(_, _, i, _)| i == inode)
+                    && !dirs.iter().any(|(_, _, i, names)| {
+                        i != inode && names.iter().any(|name| at_or_under(dir, name))
+                    })
             })
-            .count()
+            .count())
     }
 }
 
@@ -554,6 +558,7 @@ fn parent(fs: &Fs, pid: u32) -> Result<Option<u32>, Refusal> {
 fn all_named(
     outside: &[Running],
     conf: &HostReads,
+    mounts: &Mounts,
     parent: &dyn Fn(u32) -> Result<Option<u32>, Refusal>,
 ) -> Result<(), Refusal> {
     for program in PROGRAMS {
@@ -576,7 +581,7 @@ fn all_named(
             };
             services += usize::from(!started);
         }
-        if services > conf.named(program) {
+        if services > conf.named(program, mounts)? {
             return refuse(reason::VAULT_NOT_NAMED);
         }
     }
@@ -623,7 +628,7 @@ pub(crate) fn places(
             None => outside.push(r),
         }
     }
-    all_named(&outside, conf, &|pid| parent(fs, pid))?;
+    all_named(&outside, conf, mounts, &|pid| parent(fs, pid))?;
     for rt in &runtimes {
         rt.protect(&within, mounts, until, &mut places)
             .map_err(Refusal)?;
@@ -641,6 +646,8 @@ pub(crate) fn places(
 /// have now. A volume can be unmounted before the files are looked at, and then
 /// nothing tells any more that another mount shows the same files.
 fn with_other_names(mut places: Vec<String>, mounts: &Mounts) -> Result<Vec<String>, Refusal> {
+    // Where a link leads is another name, and the one that is mounted.
+    places.append(&mut led_to(&places)?);
     let mut names = Vec::new();
     for place in &places {
         names.extend(

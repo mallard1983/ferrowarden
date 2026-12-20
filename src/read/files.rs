@@ -140,6 +140,19 @@ fn is_nowhere(e: &std::io::Error, path: &str) -> bool {
     }
 }
 
+/// The path each of `places` leads to, without those that are not there.
+pub(crate) fn led_to(places: &[String]) -> Result<Vec<String>, Refusal> {
+    let mut out = Vec::new();
+    for path in places {
+        match std::fs::canonicalize(path) {
+            Ok(p) => out.push(p.into_os_string().into_string().map_err(unreadable)?),
+            Err(e) if is_nowhere(&e, path) => {}
+            Err(e) => return Err(unreadable(e)),
+        }
+    }
+    Ok(out)
+}
+
 /// What no read may show, under any name.
 pub(crate) struct Guard<'a> {
     lists: &'a [ProtectedList],
@@ -167,14 +180,7 @@ impl<'a> Guard<'a> {
         // Each place is followed once, so what is kept by name and what is
         // kept by its inode are the same, whatever becomes of a link.
         let mut kept: BTreeSet<String> = places.iter().cloned().collect();
-        let mut real = Vec::new();
-        for path in places {
-            match std::fs::canonicalize(path) {
-                Ok(p) => real.push(p.into_os_string().into_string().map_err(unreadable)?),
-                Err(e) if is_nowhere(&e, path) => {}
-                Err(e) => return Err(unreadable(e)),
-            }
-        }
+        let real = led_to(places)?;
         kept.extend(real.iter().cloned());
 
         let mut inodes = HashSet::new();

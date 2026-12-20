@@ -42,22 +42,78 @@ fn a_directory_is_counted_when_it_is_there() {
     }
     std::fs::write(format!("{top}/file"), "").unwrap();
     std::os::unix::fs::symlink(format!("{top}/a"), format!("{top}/link")).unwrap();
+    // The directory c is a mount of a/in, and d of something in no other.
+    for dir in ["a/in", "c", "c/deep", "d"] {
+        std::fs::create_dir(format!("{top}/{dir}")).unwrap();
+    }
+    let mounts = Mounts::parse(
+        format!(
+            "1 0 8:1 / / rw - ext4 x rw\n2 1 8:1 {top}/a/in {top}/c rw - ext4 x rw\n\
+             3 1 8:2 / {top}/d rw - ext4 y rw\n"
+        )
+        .as_bytes(),
+    )
+    .unwrap();
     let named = |dirs: &[&str]| {
         let text: String = dirs
             .iter()
             .map(|d| format!("service vault {top}/{d}\n"))
             .collect();
-        HostReads::parse(&text).unwrap().named("vault")
+        HostReads::parse(&text).unwrap().named("vault", &mounts)
     };
-    assert_eq!(named(&["a"]), 1);
-    assert_eq!(named(&["a", "b"]), 2);
-    assert_eq!(named(&["a", "missing", "file", "link"]), 1);
-    assert_eq!(named(&["b", "link"]), 2);
-    // Inside another line's directory, which a link hides from the parser.
-    std::fs::create_dir(format!("{top}/a/in")).unwrap();
-    assert_eq!(named(&["link", "a/in"]), 1);
+    assert_eq!(named(&["a"]), Ok(1));
+    assert_eq!(named(&["a", "b"]), Ok(2));
+    assert_eq!(named(&["a", "missing", "file"]), Ok(1));
+    // A link can lead elsewhere the next moment.
+    assert_eq!(named(&["link"]), Ok(0));
+    assert_eq!(named(&["link/in"]), Ok(0));
+    // A part of another line's directory, mounted under another name.
+    assert_eq!(named(&["a", "c"]), Ok(1));
+    assert_eq!(named(&["c/deep", "a"]), Ok(1));
+    assert_eq!(named(&["a", "d"]), Ok(2));
     let one = HostReads::parse(&format!("service vault {top}/a")).unwrap();
-    assert_eq!(one.named("bao"), 0);
+    assert_eq!(one.named("bao", &mounts), Ok(0));
+}
+
+#[test]
+fn one_directory_under_two_names_is_counted_once() {
+    // Two names for it are a bind mount. The inode tells, as it does here.
+    let tmp = tempfile::tempdir().unwrap();
+    let top = std::fs::canonicalize(tmp.path()).unwrap();
+    let top = top.to_str().unwrap();
+    std::fs::create_dir(format!("{top}/a")).unwrap();
+    let a = || ("vault".to_owned(), format!("{top}/a"));
+    let twice = HostReads {
+        services: vec![a(), a()],
+        never: Vec::new(),
+    };
+    assert_eq!(twice.named("vault", &root_mount()), Ok(1));
+}
+
+#[test]
+fn a_place_keeps_where_its_link_led() {
+    let tmp = tempfile::tempdir().unwrap();
+    let top = std::fs::canonicalize(tmp.path()).unwrap();
+    let top = top.to_str().unwrap();
+    std::fs::create_dir(format!("{top}/real")).unwrap();
+    std::os::unix::fs::symlink(format!("{top}/real"), format!("{top}/link")).unwrap();
+    let mounts = Mounts::parse(
+        format!(
+            "1 0 8:1 / / rw - ext4 x rw\n2 1 8:2 / {top}/real rw - ext4 y rw\n\
+             3 1 8:2 / /srv/mirror rw - ext4 y rw\n"
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let got = with_other_names(vec![format!("{top}/link")], &mounts).unwrap();
+    for name in [format!("{top}/real"), "/srv/mirror".to_owned()] {
+        assert!(got.contains(&name));
+    }
+}
+
+/// One file system and nothing else.
+fn root_mount() -> Mounts {
+    Mounts::parse(b"1 0 8:1 / / rw - ext4 x rw\n").unwrap()
 }
 
 #[test]
@@ -81,7 +137,8 @@ fn a_service_needs_a_line_and_what_it_started_does_not() {
             _ => None,
         })
     };
-    let judge = |conf: &HostReads, running: &[Running]| all_named(running, conf, &parent);
+    let judge =
+        |conf: &HostReads, running: &[Running]| all_named(running, conf, &root_mount(), &parent);
     let no = Err(Refusal(reason::VAULT_NOT_NAMED));
     let (a, below, b) = (
         process(10, "vault"),
@@ -98,7 +155,10 @@ fn a_service_needs_a_line_and_what_it_started_does_not() {
     assert_eq!(judge(&one, &[a, process(30, "vault")]), no);
     // A walk that goes round ends.
     let round = |pid: u32| Ok(Some(if pid == 40 { 41 } else { 40 }));
-    assert_eq!(all_named(&[process(40, "vault")], &one, &round), Ok(()));
+    assert_eq!(
+        all_named(&[process(40, "vault")], &one, &root_mount(), &round),
+        Ok(())
+    );
 }
 
 #[test]
