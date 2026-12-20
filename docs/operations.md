@@ -758,31 +758,45 @@ After case 2, a certificate signed with the old key still verifies on any machin
 
 ## Backup and recovery
 
-This section is for the Vaultwarden stack. With the KV backend the credentials are in the store, so back them up there ([deploy-kv.md](deploy-kv.md#backups-and-the-store)); Ferrowarden keeps only the agent-key and approver files (the volume that holds `/data`) and your secret files.
+This section is for the Vaultwarden stack. With the KV backend the credentials are in the store, so back them up there ([deploy-kv.md](deploy-kv.md#backups-and-the-store)); what Ferrowarden keeps is the volume that holds `/data` (item 2 below) and your secret files, and what this section says about both goes for that stack too.
 
 ### What to back up
 
 1. **Vaultwarden data volume** (`vaultwarden-data`): Contains the encrypted vault. This is the critical data — lose this, lose your credentials.
-2. **Agent-key store** (`ferrowarden-keys` volume, `/data/agent_keys.json` in the container): The hashes and policies of every issued agent key. If it is lost, every agent key stops working (agents get 401), the tokens cannot be recovered, and you must issue new keys and re-create their policies.
+2. **Ferrowarden's own data** (`ferrowarden-keys` volume, `/data` in the container). **A copy of it is as sensitive as the secret files**: some of it is secret, and none of it is encrypted. It holds:
+   - `agent_keys.json`: the hashes and policies of every issued agent key. If it is lost, every agent key stops working (agents get 401), the tokens cannot be recovered, and you must issue new keys and re-create their policies.
+   - `approvers.json`: **every approver's TOTP secret**. Whoever has it can make their codes.
+   - `ui_accounts.json`, with local accounts: their password hashes and **TOTP secrets**.
+   - `install_key.pk8`: **the private key that signs tickets** for the root helpers on your SSH targets.
+   - `ssh_targets.json` and `ssh_written.json`: the SSH targets made through the admin API, and the paths `write-file` has written on them.
+   - `audit/`: the [audit journal](events.md#the-audit-journal), or the part of it that isn't in the [audit archive](audit-archive.md) yet.
+   - `kv_id_key` (the KV backend only), `reminders_state.json`, and empty `.lock` files.
+
+   [data-inventory.md](data-inventory.md#what-a-copy-of-the-data-volume-gives-an-attacker) says file by file what somebody with a copy gets.
 3. **Secret files** (`secrets/`): The master password, client credentials, and admin key. Store these separately from the vault data (a compromised backup should not yield both the encrypted vault and the master password).
 4. **Internal PKI** (`internal-pki` volume) — optional. It only secures the internal Ferrowarden → Vaultwarden hop; if lost, `internal-certs` creates a new CA and certificate on the next `docker compose up`. It holds the CA private key, so treat the backup like the secret files. (`internal-ca-public` is a copy of `ca.crt`, and `vaultwarden-tls` a copy of the server certificate and its key, that `internal-certs` rebuilds on every start; they need no backup.)
 5. **The web vault's own certificate**, if you set `VAULTWARDEN_WEB_CERT_DIR` (for example `certs/web/`, [tls.md](tls.md#the-web-vaults-certificate)): `vaultwarden.pem`, the certificate chain and its key. Nothing regenerates it: back it up on the same media as the secret files (the key is a secret), in a directory of its own, or be ready to get it issued again, for the same names, from the CA your devices trust.
 
-Compose prefixes volume names with the project name, which defaults to the directory name (`ferrowarden`, so `ferrowarden_vaultwarden-data`). Check yours with `docker volume ls`. The commands below use `ferrowarden_`; substitute your project name if it differs. The archives keep numeric owners and modes (`tar` with `--numeric-owner -p`), which matters because the agent-key store is owned by UID 999 with mode 600.
+Compose prefixes volume names with the project name, which defaults to the directory name (`ferrowarden`, so `ferrowarden_vaultwarden-data`). Check yours with `docker volume ls`. The commands below use `ferrowarden_`; substitute your project name if it differs. The archives keep numeric owners and modes (`tar` with `--numeric-owner -p`), which matters because Ferrowarden's files are owned by UID 999 with mode 600.
 
 ### Backing up
 
-Stop the stack first so the files are not written mid-copy. The secret files go to a **separate** destination from the volume archives (`/backup-secrets` below stands for other media or an encrypted store), so that one stolen backup never holds both the encrypted vault and the master password:
+Stop the stack first so the files are not written mid-copy. The secret files go to a **separate** destination from the vault (`/backup-secrets` below stands for other media or an encrypted store), so that one stolen backup never holds both the encrypted vault and the master password. The volumes that hold secrets in clear text, Ferrowarden's own and the PKI's, go to `/backup-keys`: keep it with `/backup-secrets`, not with `/backup`.
 
 Each block runs in a subshell with `set -e`: pasted into a terminal, it stops at the first command that fails, before `docker compose up -d`, and leaves the terminal open.
 
 ```sh
 ( set -e
 docker compose down
-sudo mkdir -p /backup /backup-secrets /backup-web-cert
+sudo mkdir -p /backup /backup-web-cert
+sudo install -d -m 0700 /backup-secrets /backup-keys
 
-for vol in vaultwarden-data ferrowarden-keys internal-pki; do
-  docker run --rm -v "ferrowarden_${vol}:/data:ro" -v /backup:/backup alpine \
+docker run --rm -v ferrowarden_vaultwarden-data:/data:ro -v /backup:/backup alpine \
+  tar czpf /backup/vaultwarden-data.tar.gz --numeric-owner -C /data .
+
+# These two hold keys and TOTP secrets: keep /backup-keys with /backup-secrets
+for vol in ferrowarden-keys internal-pki; do
+  docker run --rm -v "ferrowarden_${vol}:/data:ro" -v /backup-keys:/backup alpine \
     tar czpf "/backup/${vol}.tar.gz" --numeric-owner -C /data .
 done
 
@@ -821,13 +835,16 @@ docker compose down
 # Then every client that imported the old ca.crt rejects the vault until it imports the
 # new bundle (docker compose cp ferrowarden:/ca-public/ca.crt ./vault-ca.crt; see
 # "Importing a bundle of two CAs" in docs/tls.md).
+# A backup made before v0.6.0's version of this page has all three in /backup.
 for vol in vaultwarden-data ferrowarden-keys internal-pki; do
-  if [ "$vol" = internal-pki ] && [ ! -e "/backup/${vol}.tar.gz" ]; then
-    echo "No /backup/${vol}.tar.gz: skipping it"
+  from=/backup-keys
+  if [ "$vol" = vaultwarden-data ]; then from=/backup; fi
+  if [ "$vol" = internal-pki ] && sudo test ! -e "$from/${vol}.tar.gz"; then
+    echo "No $from/${vol}.tar.gz: skipping it"
     continue
   fi
   docker volume create "ferrowarden_${vol}"
-  docker run --rm -v "ferrowarden_${vol}:/data" -v /backup:/backup alpine \
+  docker run --rm -v "ferrowarden_${vol}:/data" -v "$from:/backup" alpine \
     tar xzpf "/backup/${vol}.tar.gz" --numeric-owner -C /data
 done
 
@@ -855,5 +872,15 @@ docker compose up -d
 ```
 
 Start the stack under the same Compose project name as the backup. A different name creates new, empty `<project>_…` volumes and ignores the ones you just restored. After the restore, check that `agent_keys.json` is owned by 999 (the Ferrowarden image has no shell, so look with a throwaway container): `docker run --rm -v ferrowarden_ferrowarden-keys:/data:ro alpine ls -ln /data`.
+
+**A restored `/data` is as old as the backup, and so is what it allows.** Nothing in the files says that they're older than they should be, so check these by hand, before agents reach the proxy again:
+
+- **Agent keys revoked since the backup work again**, and policies narrowed since then are wide again. Compare the keys with the `key_revoke` and `key_policy_change` records since the backup (the audit archive has them, or your event log), and revoke and narrow them again. If you can't tell, revoke every key and issue new ones.
+- **Approvers and local accounts removed since the backup are back**, with the authenticator secrets they had. Remove them again. An approver enrolled since then is gone.
+- **SSH targets** deleted or narrowed since then are back as they were, and the paths `write-file` has written since then are forgotten, so a command that reads one is no longer refused. Add them to the targets' `protected_paths`.
+- **`install_key.pk8`** replaced since the backup is the old one again: hosts that trust only the new key refuse its tickets. If you replaced it because somebody had a copy, don't use it again: delete it, let the next start make another, and put the new public key on the hosts.
+- **The audit journal** would give numbers again that the archive already has: [start a new one](audit-archive.md#after-a-restore).
+
+If the backup itself may have been read by somebody else, treat everything in it as leaked: new agent keys, approvers enrolled again, local accounts made again, a new install key, and a new [internal CA](#internal-ca-renewal).
 
 Ferrowarden keeps no copy of the vault between runs: it signs in with the API key from the secret files and syncs on every start. Apart from the files listed above, there is nothing else to restore. With a web vault certificate of your own, put it back in `VAULTWARDEN_WEB_CERT_DIR` (on Linux, `vaultwarden.pem` owned by root with mode 0600, as [tls.md](tls.md#the-web-vaults-certificate) says) before starting the stack, then check that the web vault serves it for the name you browse with: `openssl s_client -connect 127.0.0.1:8443 -servername vault.example.com -verify_hostname vault.example.com -CAfile <its CA> -no-CApath -no-CAstore -verify_return_error </dev/null`.

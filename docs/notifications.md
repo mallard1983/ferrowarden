@@ -184,7 +184,7 @@ Ferrowarden sends `POST` to the topic URL with the message as the body and the h
 | Field | Meaning |
 |---|---|
 | `schema_version` | `1`. Fields are not removed or renamed within a version; new ones may be added |
-| `category` | `blocked`, `auth_failure`, `vault`, `admin`, `system`, `approval` or `rotation`. `approval` uses the same envelope, with an `approval` member in `event` whose shape depends on `kind` (`forward`, `card_use`, `create` or `rotate`): see [The approval prompt](#the-approval-prompt). `rotation` adds a top-level `rotation` member with the digest's lists: see [The rotation digest](#the-rotation-digest) |
+| `category` | `blocked`, `auth_failure`, `vault`, `admin`, `system`, `approval` or `rotation`. `approval` uses the same envelope, with an `approval` member in `event` whose shape depends on `kind` (`forward`, `card_use`, `create`, `rotate` or `ssh_exec`): see [The approval prompt](#the-approval-prompt). `rotation` adds a top-level `rotation` member with the digest's lists: see [The rotation digest](#the-rotation-digest) |
 | `severity` | `high` or `normal` |
 | `event` | The [allow-listed fields](#what-a-notification-contains). Fields that do not apply are omitted. `count` is how many occurrences the notification stands for (failures in the window, events dropped) |
 | `suppressed` | Occurrences for the same subject held back by the rate limit since the previous notification (also written into `message`) |
@@ -217,6 +217,11 @@ A request that uses a **payment card** ([approvals.md](approvals.md#cards-every-
 
 > **Ferrowarden: approval needed**
 > Key "shopper" (id 3f2b8c1e) wants to use the PAYMENT CARD Visa (code, number) for POST shop.example.com/pay. Approving covers this one request only: the next use of the card, even an identical request, asks again. Approve or deny: https://ferrowarden-admin.example.com/approvals/2m3x8Qk0Zr1YtV5pUa9bLw (approving needs an approver code) Approval 2m3x8Qk0Zr1YtV5pUa9bLw, open until 12:10 UTC.
+
+A request that **runs a command or writes a file on an SSH target** ([approvals.md](approvals.md), [ssh-guide.md](ssh-guide.md)) sends the same prompt, in the same category, with `kind` `ssh_exec`. It names the target, the rule's number, whether it is a read or a write rule, the program as the rule names it, the profile and the credentials, and says what approving covers: this one command, or any read rule of the target with that profile and those credentials for a number of minutes. It never shows the command's arguments, or for `write-file` the path or the content: the approver reads those on the approval page. The webhook's `approval` member has an `ssh` object with `target`, `rule_index`, `program`, `profile`, `write_rule`, `one_shot` and `write_file`.
+
+> **Ferrowarden: approval needed**
+> Key "homelab-claude" (id 3f2b8c1e) wants to run a command on the SSH target web1 (rule 4, write, program systemctl) using web1_ssh. Approving covers this one command only: the next one asks again. See the command and approve or deny: https://ferrowarden-admin.example.com/approvals/2m3x8Qk0Zr1YtV5pUa9bLw (approving needs an approver code) Approval 2m3x8Qk0Zr1YtV5pUa9bLw, open until 12:10 UTC.
 
 A request to **create a credential** ([managed-credentials.md](managed-credentials.md)) sends the same prompt, in the same category, with what the agent asked for instead of a request: the key, the credential name, the username, the URLs, the length and character set of the password, whether the new item will need approval too, and the collection it goes to. There is no method, target or path (`kind` is `create` and the `approval` member has a `create` object), and no value: none has been generated yet. The names and URLs are chosen by the agent, so they are cleaned like every other field.
 
