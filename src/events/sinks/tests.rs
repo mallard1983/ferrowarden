@@ -202,17 +202,30 @@ async fn syslog_tcp_uses_octet_counting_and_reconnects() {
     assert!(rest.contains(" ferrowarden "));
     assert!(rest.contains(" startup - {"));
 
-    // Server closes; the sink notices on a later write and reconnects.
-    drop(conn);
-    let mut got = None;
-    for _ in 0..5 {
-        let _ = sink.send_event(&e, &l).await;
-        if let Ok(Ok((c, _))) = timeout(Duration::from_millis(300), listener.accept()).await {
-            got = Some(c);
-            break;
-        }
+    // The collector closes: the next event goes over a new connection, and
+    // none is written to the closed one.
+    for _ in 0..3 {
+        conn.shutdown().await.unwrap();
+        drop(conn);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        sink.send_event(&e, &l).await.unwrap();
+        (conn, _) = timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .expect("the event went to the closed connection")
+            .unwrap();
+        let n = conn.read(&mut buf).await.unwrap();
+        assert!(String::from_utf8_lossy(&buf[..n]).contains(" startup - {"));
     }
-    assert!(got.is_some(), "sink did not reconnect");
+
+    // What a collector sends is ignored: the connection stays in use.
+    conn.write_all(&[b'x'; 3000]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    sink.send_event(&e, &l).await.unwrap();
+    let n = timeout(Duration::from_secs(5), conn.read(&mut buf))
+        .await
+        .expect("the event went elsewhere")
+        .unwrap();
+    assert!(n > 0);
 }
 
 #[tokio::test]
@@ -464,4 +477,70 @@ async fn syslog_udp_refuses_an_oversized_event_without_backing_off() {
         .unwrap()
         .unwrap();
     assert!(String::from_utf8_lossy(&buf[..n]).contains(" admin_auth - {"));
+}
+
+/// The same inside TLS, where the end is a `close_notify` (and a TLS 1.3
+/// server sends session tickets first, which are no end).
+#[tokio::test]
+async fn syslog_tls_leaves_a_connection_the_collector_closed() {
+    let profile = crate::tls::Profile::Compatible;
+    let (config, ca_pem) = crate::test_tls::server_identity(profile);
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dir = tempdir().unwrap();
+    let ca = dir.path().join("ca.pem");
+    std::fs::write(&ca, &ca_pem).unwrap();
+    let target = SyslogTarget {
+        transport: SyslogTransport::Tls,
+        host: "localhost".into(),
+        port: listener.local_addr().unwrap().port(),
+    };
+    // Two events on each connection, and then its end.
+    let collector = tokio::spawn(async move {
+        let mut got = 0;
+        for _ in 0..3 {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            let mut text = String::new();
+            let mut buf = vec![0u8; 8192];
+            while text.matches(" startup - {").count() < 2 {
+                let n = tls.read(&mut buf).await.unwrap();
+                assert!(n > 0);
+                text.push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+            got += 2;
+            tls.shutdown().await.unwrap();
+        }
+        got
+    });
+    let mut sink = SyslogSink::new(target, 4, Some(&ca), profile).unwrap();
+    let e = event(Action::Startup);
+    for _ in 0..3 {
+        for _ in 0..2 {
+            sink.send_event(&e, &line(&e)).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let got = timeout(Duration::from_secs(10), collector).await;
+    assert_eq!(got.expect("an event was lost").unwrap(), 6);
+}
+
+#[test]
+fn file_sink_ends_an_unfinished_last_line_first() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("events.jsonl");
+    std::fs::write(&path, "{\"whole\":1}\n{\"torn\":").unwrap();
+    let e = line(&event(Action::Startup));
+    // Only the first start finds it unfinished.
+    for _ in 0..2 {
+        let mut sink = FileSink::new(path.clone(), 1 << 20, 2).unwrap();
+        sink.write(&e).unwrap();
+        sink.flush().unwrap();
+        assert_eq!(sink.size, std::fs::metadata(&path).unwrap().len());
+    }
+    let e = String::from_utf8(e).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        format!("{{\"whole\":1}}\n{{\"torn\":\n{e}{e}")
+    );
 }

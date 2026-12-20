@@ -358,7 +358,7 @@ On by default. Each event is one line, written with a single `write` call, so it
 
 ### File
 
-Appends JSON lines to `file`, creating the directory and the file (mode `0640` on Unix) if needed. When a write would take the file past `file_max_bytes`, the file is rotated: `events.jsonl` becomes `events.jsonl.1`, `.1` becomes `.2`, and so on; the file beyond `file_keep` is deleted. Output is flushed after every batch of events. If a flush fails (disk full), the lines stay buffered and are written by the next successful flush; a rotation never goes ahead past lines that could not be written, and the failure is logged.
+Appends JSON lines to `file`, creating the directory and the file (mode `0640` on Unix) if needed. When a write would take the file past `file_max_bytes`, the file is rotated: `events.jsonl` becomes `events.jsonl.1`, `.1` becomes `.2`, and so on; the file beyond `file_keep` is deleted. Output is flushed after every batch of events. If a flush fails (disk full), the lines stay buffered and are written by the next successful flush; a rotation never goes ahead past lines that could not be written, and the failure is logged. When it opens a file whose last line was cut off (a crash, a full disk), it ends that line first, so the next event isn't joined to it. A reader finds one line there that isn't valid JSON.
 
 In Docker, put the file on a volume so it survives the container. The Ferrowarden user (UID 999) must be able to write to the directory. A Wazuh agent reads it with a `localfile` entry using `<log_format>json</log_format>`.
 
@@ -372,7 +372,7 @@ RFC 5424 messages: `APP-NAME` is `ferrowarden`, `MSGID` is the event action, and
 | `tcp://host:port` | Octet-counting framing (RFC 6587): `<length> <message>` |
 | `tls://host:port` | Same framing inside TLS (rustls). The server certificate is verified against the public web roots plus `syslog_ca_file`, and the host name must match |
 
-TCP and TLS reconnect automatically with exponential backoff (1 s up to 60 s). Events produced while the collector is unreachable are not buffered for it; they still reach the other sinks and the ring buffer.
+TCP and TLS reconnect automatically with exponential backoff (1 s up to 60 s). Before each event Ferrowarden looks whether the collector has closed the connection, and opens a new one if it has. Events produced while the collector is unreachable are not buffered for it; they still reach the other sinks and the ring buffer.
 
 ### In-memory ring buffer
 
@@ -390,6 +390,7 @@ The event **stream** is **best-effort**. The changes of access, every use of a c
 - Events are queued to a single writer task (up to `queue_size`). If the queue is full, the event is **dropped for the sinks** (it is still in the ring buffer) and counted. Nothing is written on the request path, not even to stderr, which could be a full pipe: the writer task later logs a warning and emits an `events_dropped` event with the number of events lost.
 - **A remote sink cannot hold up the local ones.** The syslog sink has its own bounded queue (also `queue_size`) and its own task. While it is stalled, stdout and the file keep receiving every event; the events its queue cannot take are dropped for syslog only and reported in an `events_dropped` event with `details.sink` set to `remote`.
 - A sink that fails (disk full, collector down) is reported with an application log warning, at most once a minute per sink, and delivery continues to the other sinks. Every failed write or flush is also counted in `ferrowarden_event_sink_failures_total{sink}` ([metrics.md](metrics.md)), so a sink that has stopped taking events can be alerted on. A failed write is not retried and is counted as lost for that sink (one exception in the file sink, below, may still write it later). The file sink also keeps the lines already in its buffer when a flush fails and tries them again at the next flush (after three failures in a row it reopens the file, and what was still buffered is lost); the line whose own write failed is counted as lost and is usually not kept (when the failure came from the flush before a rotation, the line was added to the kept buffer and may still be written by a later flush). A flush after any lost event is not reported as complete.
+- **Syslog over TCP or TLS doesn't confirm an event.** Ferrowarden counts an event as sent when the system has taken it. Events that were sent but not yet received when the collector closes or restarts, or when the network between them fails, are lost, and nothing counts them. The journal has the ones that matter most; the file sink has all of them.
 - The file sink **flushes** after each batch but does not `fsync`: what it wrote survives the process stopping, not a power failure or a kernel crash.
 - The [push notifier](notifications.md) is not a sink: it has its own bounded queue, fed straight from `emit`, so a stalled sink cannot delay a notification and a stalled notifier cannot delay a sink. Events that do not fit in its queue are counted and reported in the next notification.
 
