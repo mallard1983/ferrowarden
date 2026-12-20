@@ -10,7 +10,7 @@
 //!
 //! The kernel lists an object in the form in which it takes a new one, but
 //! for what only a listing has (handles and counts of users), and for two
-//! expressions ([`Object::takeable`]). Nothing else is decoded here. **A copy that is not the whole is refused.** An attribute
+//! things in a rule ([`Object::takeable`]). Nothing else is decoded here. **A copy that is not the whole is refused.** An attribute
 //! this file does not know is a refusal, so is any object the kernel does not
 //! take, and in the end the copy is read back and compared.
 
@@ -62,13 +62,22 @@ const CHAIN_BINDING: u32 = 0x4;
 const SET_ID: u16 = 10;
 const ELEMENTS: u16 = 3;
 const ELEMENT_EXPIRATION: u16 = 5;
+/// The least time that is left to an element in the copy, in milliseconds: one
+/// tick of the slowest kernel clock. The kernel takes less than a tick for
+/// nothing said, and gives the element its whole time again.
+const LEAST_LEFT: u64 = 10;
 const RULE_EXPRESSIONS: u16 = 4;
+/// Which protocol a rule's parts from the older kind (`xt`) are for, and
+/// whether for any other. The kernel needs it and does not list it.
+const RULE_COMPAT: u16 = 5;
+const IPV4: u8 = libc::AF_INET as u8;
 const EXPRESSION_NAME: u16 = 1;
 const EXPRESSION_DATA: u16 = 2;
 /// What the kernel lists as 0 when it is not there, and then does not take
-/// in every case: the timeout of a `dynset` (an addition to a set) and the
-/// flags of an `exthdr` (an option of TCP, say). Without it, it is 0 again.
-const NOT_THERE: &[(&[u8], u16)] = &[(b"dynset\0", 6), (b"exthdr\0", 5)];
+/// in every case: the timeout of a `dynset` (an addition to a set), the flags
+/// of an `exthdr` (an option of TCP, say) and those of an `osf` (a guess at
+/// the operating system). Without it, it is 0 again.
+const NOT_THERE: &[(&[u8], u16)] = &[(b"dynset\0", 6), (b"exthdr\0", 5), (b"osf\0", 3)];
 const DYNSET_FLAGS: u16 = 9;
 const DYNSET_EXPRESSIONS: u16 = 10;
 const DYNSET_HAS_EXPRESSIONS: u32 = 0x2;
@@ -249,15 +258,18 @@ type Key = (u8, Vec<u8>, Vec<u8>);
 type Elements = Vec<(Vec<u8>, bool)>;
 
 /// All rules of one network.
-pub(crate) struct Rules([Vec<Object>; 7]);
+pub(crate) struct Rules([Vec<Object>; 7], Instant);
 
 impl Rules {
     /// Those of the network this process is in.
     pub(crate) fn of_this_network(until: Instant) -> Result<Self, Refusal> {
-        let socket = Socket::new(until)?;
+        Self::told_by(&Socket::new(until)?)
+    }
+
+    fn told_by(socket: &Socket) -> Result<Self, Refusal> {
         loop {
             let before = socket.generation()?;
-            let rules = Self::read(&socket)?;
+            let rules = Self::read(socket)?;
             if let (Some(rules), true) = (rules, socket.generation()? == before) {
                 return Ok(rules);
             }
@@ -265,10 +277,31 @@ impl Rules {
         }
     }
 
+    /// How many tables of this name there are, and chains and rules in it.
+    #[cfg(test)]
+    pub(crate) fn named(&self, table: &str) -> [usize; 3] {
+        let table = format!("{table}\0").into_bytes();
+        [TABLES, CHAINS, RULES].map(|at| {
+            self.0[at]
+                .iter()
+                .filter(|o| o.name(NAME_1) == table)
+                .count()
+        })
+    }
+
     /// `None` when they changed while one kind was listed.
     fn read(socket: &Socket) -> Result<Option<Self>, Refusal> {
+        let began = Instant::now();
         let mut rules: [Vec<Object>; 7] = Default::default();
         let mut bytes = 0;
+        // A table that a program holds goes when the program ends, and one
+        // device's chains go with the device. The kernel does not count either
+        // as a change, but the list of tables is another then: each is listed
+        // with its handle and with how much is in it.
+        let tables = |bytes: &mut usize| socket.list(KINDS[TABLES].new + 1, 0, &[], bytes);
+        let Some(before) = tables(&mut bytes)? else {
+            return Ok(None);
+        };
         for (at, kind) in KINDS.iter().enumerate() {
             // Elements are listed one set at a time, all else at once.
             let mut asked = vec![(0, Vec::new())];
@@ -300,16 +333,24 @@ impl Rules {
                 }
             }
         }
-        Ok(Some(Self(rules)))
+        let same = tables(&mut bytes)?.is_some_and(|after| after == before);
+        Ok(same.then_some(Self(rules, began)))
     }
 
     /// Makes these rules in the network this process is in, which has none,
-    /// and makes sure that they are all there.
-    pub(crate) fn put_into_this_network(&self, until: Instant) -> Result<(), Refusal> {
+    /// and makes sure that they are all there. `enter` is called in between:
+    /// the socket needs a capability of the host for its size, and after that
+    /// some rules are only taken from the user namespace of the network (those
+    /// for the owner of a socket, `-m owner`).
+    pub(crate) fn put_into_this_network(
+        &self,
+        until: Instant,
+        enter: impl FnOnce() -> Result<(), Refusal>,
+    ) -> Result<(), Refusal> {
         let socket = Socket::new(until)?;
+        enter()?;
         socket.make(&self.batch()?)?;
-        drop(socket);
-        if self.same_as(&Self::of_this_network(until)?)? {
+        if self.same_as(&Self::told_by(&socket)?)? {
             Ok(())
         } else {
             Err(NOT_COPIED)
@@ -329,7 +370,11 @@ impl Rules {
                 self.0[at].iter().collect()
             };
             for object in objects {
-                let mut body = written(&object.attributes)?;
+                let mut body = if at == SET_ELEMENTS {
+                    written(&aged(&object.attributes, self.1.elapsed())?)?
+                } else {
+                    written(&object.attributes)?
+                };
                 if at == SETS {
                     // The kernel wants a number for it, to be used in this
                     // transaction alone.
@@ -429,8 +474,16 @@ impl Object {
 
     /// Gives a rule the form in which the kernel takes it, where that is not
     /// the one in which it lists it: without what is [`NOT_THERE`], and with
-    /// the flag that a `dynset` with a list of expressions needs.
+    /// the flag that a `dynset` with a list of expressions needs. And with
+    /// the protocol, if it has parts that `iptables` made.
     fn takeable(&mut self) -> Result<(), Refusal> {
+        if let Some(protocol) = self.protocol_of_older_parts()? {
+            let mut compat = Vec::new();
+            put(&mut compat, 1, &u32::from(protocol).to_be_bytes())?;
+            put(&mut compat, 2, &[0; 4])?;
+            self.attributes
+                .push((RULE_COMPAT | libc::NLA_F_NESTED as u16, compat));
+        }
         for (name, value) in &mut self.attributes {
             if *name & !NOT_TYPE != RULE_EXPRESSIONS {
                 continue;
@@ -454,12 +507,70 @@ impl Object {
         Ok(())
     }
 
+    /// The protocol that a rule with a `match` or a `target` asks for before
+    /// it comes to that: a load of the packet's protocol, and then a
+    /// comparison that it is this one. `iptables -p` is made into these.
+    fn protocol_of_older_parts(&self) -> Result<Option<u8>, Refusal> {
+        let Some(expressions) = find(&self.attributes, RULE_EXPRESSIONS) else {
+            return Ok(None);
+        };
+        let (mut loaded, mut protocol) = (false, None);
+        for (_, expression) in attributes(expressions)? {
+            let parts = attributes(&expression)?;
+            let data = attributes(find(&parts, EXPRESSION_DATA).unwrap_or_default())?;
+            match find(&parts, EXPRESSION_NAME).unwrap_or_default() {
+                b"match\0" | b"target\0" => return Ok(protocol),
+                // `meta l4proto`, and the same byte of an IPv4 packet.
+                b"meta\0" => loaded = number(&data, 2) == 16,
+                b"payload\0" => {
+                    let place = [2, 3, 4].map(|at| number(&data, at));
+                    loaded = self.family == IPV4 && place == [1, 9, 1];
+                }
+                b"cmp\0" if loaded && number(&data, 2) == 0 => {
+                    let value = attributes(find(&data, 3).unwrap_or_default())?;
+                    if let Some(&[one]) = find(&value, 1) {
+                        protocol = Some(one);
+                    }
+                }
+                _ => loaded = false,
+            }
+        }
+        Ok(None)
+    }
+
     /// Whether a rule may lead to the chain `name` (which ends in a zero).
     fn may_name(&self, name: &[u8]) -> bool {
         !name.is_empty()
             && find(&self.attributes, RULE_EXPRESSIONS)
                 .is_some_and(|e| e.windows(name.len()).any(|w| w == name))
     }
+}
+
+/// The elements of a set as they are when `passed` has gone by since they were
+/// listed. One whose time is over gets [`LEAST_LEFT`], and the kernel takes it
+/// away: it knows which other one ends the range that this one begins.
+fn aged(set: &[(u16, Vec<u8>)], passed: Duration) -> Result<Attributes, Refusal> {
+    let passed = u64::try_from(passed.as_millis()).unwrap_or(u64::MAX);
+    let mut set = set.to_vec();
+    for (kind, elements) in &mut set {
+        if *kind & !NOT_TYPE != ELEMENTS {
+            continue;
+        }
+        let mut all = attributes(elements)?;
+        for (_, element) in &mut all {
+            let mut parts = attributes(element)?;
+            for (kind, left) in &mut parts {
+                if *kind & !NOT_TYPE == ELEMENT_EXPIRATION {
+                    let was: [u8; 8] = left.as_slice().try_into().map_err(|_| NOT_COPIED)?;
+                    let now = u64::from_be_bytes(was).saturating_sub(passed);
+                    *left = now.max(LEAST_LEFT).to_be_bytes().to_vec();
+                }
+            }
+            *element = written(&parts)?;
+        }
+        *elements = written(&all)?;
+    }
+    Ok(set)
 }
 
 /// The attributes of the expression `name` as [`Object::takeable`] says.
@@ -729,7 +840,7 @@ mod tests {
     }
 
     fn with(at: usize, objects: Vec<Object>) -> Rules {
-        let mut rules = Rules(Default::default());
+        let mut rules = Rules(Default::default(), Instant::now());
         rules.0[at] = objects;
         rules
     }
@@ -837,6 +948,62 @@ mod tests {
         // Two that lead to each other do not go round for ever.
         rules.0[RULES].push(rule(b"__12\0", b"jump __1\0"));
         assert_eq!(rules.rules_in_order().len(), 5);
+    }
+
+    #[test]
+    fn the_time_of_an_element_goes_on() {
+        let set = |left: [u64; 2]| {
+            let [a, b] = left.map(u64::to_be_bytes);
+            let first = nested(&[(1, b"key a"), (4, b"timeout"), (5, &a)]);
+            let second = nested(&[(1, b"key b"), (5, &b)]);
+            let lasting = nested(&[(1, b"key c")]);
+            let all = nested(&[(0x8001, &first), (0x8001, &second), (0x8001, &lasting)]);
+            vec![(1, b"t\0".to_vec()), (2, b"s\0".to_vec()), (0x8003, all)]
+        };
+        let after = |ms| aged(&set([5000, 1000]), Duration::from_millis(ms)).unwrap();
+        assert_eq!(after(0), set([5000, 1000]));
+        assert_eq!(after(400), set([4600, 600]));
+        // Less than a tick would be its whole time again.
+        assert_eq!(after(995), set([4005, LEAST_LEFT]));
+        assert_eq!(after(60_000), set([LEAST_LEFT, LEAST_LEFT]));
+    }
+
+    #[test]
+    fn a_rule_with_older_parts_says_its_protocol() {
+        let part = |name: &[u8], data: &[u8]| nested(&[(1, name), (0x8002, data)]);
+        let be = u32::to_be_bytes;
+        let rule = |parts: &[Vec<u8>]| {
+            let parts: Vec<(u16, &[u8])> = parts.iter().map(|p| (1, p.as_slice())).collect();
+            object(&[(1, b"t\0"), (2, b"c\0"), (0x8004, &nested(&parts))])
+        };
+        let l4proto = part(b"meta\0", &nested(&[(2, &be(16)), (1, &be(1))]));
+        let mark = part(b"meta\0", &nested(&[(2, &be(3)), (1, &be(1))]));
+        let of_ip = |at| {
+            let place = [(1, be(1)), (2, be(1)), (3, be(at)), (4, be(1))];
+            let place = place.each_ref().map(|(k, v)| (*k, v.as_slice()));
+            part(b"payload\0", &nested(&place))
+        };
+        let is = |op, value: &[u8]| {
+            let data = nested(&[(1, &be(1)), (2, &be(op)), (0x8003, &nested(&[(1, value)]))]);
+            part(b"cmp\0", &data)
+        };
+        let xt = part(b"match\0", &nested(&[(1, b"multiport\0")]));
+        let said = |parts: &[Vec<u8>]| {
+            let mut rule = rule(parts);
+            rule.takeable().unwrap();
+            find(&rule.attributes, RULE_COMPAT).map(<[u8]>::to_vec)
+        };
+        let tcp = Some(nested(&[(1, &be(6)), (2, &be(0))]));
+        assert_eq!(said(&[l4proto.clone(), is(0, &[6]), xt.clone()]), tcp);
+        // With something between, and as the byte of an IPv4 packet.
+        let [load, its, other] = [l4proto.clone(), is(0, &[6]), is(0, &[7; 4])];
+        assert_eq!(said(&[load, its, mark.clone(), other, xt.clone()]), tcp);
+        assert_eq!(said(&[of_ip(9), is(0, &[6]), xt.clone()]), tcp);
+        // No older part, every other protocol, another value, another byte.
+        assert_eq!(said(&[l4proto.clone(), is(0, &[6])]), None);
+        assert_eq!(said(&[l4proto, is(1, &[6]), xt.clone()]), None);
+        assert_eq!(said(&[mark, is(0, &[6]), xt.clone()]), None);
+        assert_eq!(said(&[of_ip(8), is(0, &[6]), xt]), None);
     }
 
     #[test]

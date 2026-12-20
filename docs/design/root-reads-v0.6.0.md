@@ -71,13 +71,16 @@ The kernel asks for `CAP_NET_ADMIN` to list the rules as well as to change them.
 So `nft` never sees the host's network:
 
 1. The helper's own code opens one netfilter socket in the host's network, sends only list requests (tables, chains, sets and their elements, objects, flowtables, rules), keeps the raw answers and closes the socket.
-2. The call's process makes a network namespace, new and empty, inside a user namespace of its own. The helper loads the answers there in one transaction. The kernel's answers have the format it accepts for new objects, so the helper removes the handles and counts that only a listing has. Two kinds of expression are the exception: the kernel lists a field as 0 and then doesn't take it (the timeout of an addition to a set, the flags of a TCP option), so the helper leaves out that 0.
+2. The call's process makes a network namespace, new and empty, inside a user namespace of its own. The helper loads the answers there in one transaction. The kernel's answers have the format it accepts for new objects, so the helper removes the handles and counts that only a listing has. There are three exceptions:
+   - The kernel lists some fields as 0 and then doesn't take the 0 (the timeout of an addition to a set, the flags of a TCP option or of an operating system match). The helper leaves them out.
+   - It doesn't list which protocol a match or target of `iptables` is for, and needs it. The helper takes it from the rule, where `iptables -p` left it.
+   - An element with a timeout has the time that is left to it when the copy is made.
 3. The helper reads the copy back and compares it with what it read from the host.
 4. The command runs in the view with that network. Its `CAP_NET_ADMIN` reaches the copy only. It can change the copy, which is thrown away.
 
 **Why the user namespace.** A network namespace alone isn't enough. Some of what netfilter keeps belongs to the whole kernel, such as its list of operating system fingerprints, and the kernel lets `CAP_NET_ADMIN` change that from any network. The build's test did so from a private network. In its own user namespace the command has the capability over its own network and nothing else, and the same test fails. A host where root can't make user namespaces (`user.max_user_namespaces=0`) refuses this power (`view_failed`).
 
-**All or nothing.** Half a ruleset must not pass for the whole. The call is refused (`firewall_not_copied`) if the kernel refuses any object of the copy, if the answers have an attribute the helper doesn't know, if they are larger than 16 MiB, or if the copy read back isn't the same. The rules are read in several requests, so the helper also compares the ruleset's generation number before and after, and reads again if it changed. If they keep changing for 10 seconds the call is refused (`firewall_changing`).
+**All or nothing.** Half a ruleset must not pass for the whole. The call is refused (`firewall_not_copied`) if the kernel refuses any object of the copy, if the answers have an attribute the helper doesn't know, if they are larger than 16 MiB, or if the copy read back isn't the same. The rules are read in several requests, so the helper also compares the ruleset's generation number before and after, and reads again if it changed. The kernel doesn't count it as a change when a table goes with the program that held it, so the helper also lists the tables twice and compares. If they keep changing for 10 seconds the call is refused (`firewall_changing`).
 
 **What it doesn't show:**
 - **Rules made with the old `iptables-legacy`**, which are not nftables rules. If the host has such tables, the first line of stderr says so.
@@ -85,7 +88,9 @@ So `nft` never sees the host's network:
 - **That a running program holds a table for itself** (`flags owner`). Its rules are shown.
 - **An element that expires** between the reading and the copy.
 
-**What may be refused:** a chain or a flowtable bound to an interface, because the copy has no such interface. Newer kernels take the name of one that isn't there, and then it is shown; kernel 6.18 takes it for a chain. Rules that use an `ipset` are refused, since the sets aren't in nftables.
+**What may be refused:** a chain or a flowtable bound to an interface, because the copy has no such interface. Newer kernels take the name of one that isn't there, and then it is shown; kernel 6.18 takes it for a chain. Two kinds of rule are refused:
+- **Rules that use an `ipset`,** since those sets aren't in nftables.
+- **Rules that write into packets** (`ip ttl set`, `ip dscp set`), on newer kernels. Those take such a rule only in a network that belongs to no user namespace. The helper doesn't give up the namespace for them, because it is what keeps the command from the rest of the kernel's state.
 
 `nft` finds the names of protocols in `/etc/protocols` and shows numbers without it, so a definition should allow that file:
 
@@ -199,7 +204,7 @@ On 2026-12-19, in a throwaway container (x86_64, kernel 6.18 on WSL2, Landlock A
 - each power adds one capability at most, and only its netlink protocols or its three log actions;
 - `ss`, `ip` and `dmesg` work with their own power and not with another, and `ss -p` names no process;
 - a command with `sockets` can't add an address, and one with `firewall` can't change the host's rules or the kernel's fingerprints;
-- the copy of the rules is the same text as the host's, for a ruleset of many kinds, Docker's, one with 23,000 set elements and 3,000 rules, and about 60 kinds of rule one by one;
+- the copy of the rules is the same text as the host's, for a ruleset of many kinds, Docker's, one with 23,000 set elements and 3,000 rules, and about 60 kinds of nftables rule and 45 of `iptables` rule one by one;
 - rules that change while they are read are never shown as a mix of two states.
 
 The suite says which kinds of rule the kernel it runs on doesn't have (`NOT TESTED`).

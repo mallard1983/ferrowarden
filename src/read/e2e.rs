@@ -1598,11 +1598,101 @@ fn e2e_every_kind_of_firewall_rule() {
         tested += 1;
         let host = sh("nft list ruleset");
         let a = lab.says("firewall", NFT);
+        // A newer kernel takes a rule that writes into a packet from nobody in
+        // a user namespace. Then the rules are refused, and not shown in part.
+        let writes = ["ip ttl set", "ip dscp set"]
+            .iter()
+            .any(|w| rule.starts_with(w));
+        let alone = "unshare --user --map-root-user --net nft -f /tmp/rules 2>/dev/null || echo no";
+        if writes && sh(alone) == "no" {
+            println!("REFUSED: this kernel takes it in no user namespace: {rule}");
+            assert_eq!(a.refused(), Some(reason::FIREWALL_NOT_COPIED));
+            continue;
+        }
         if timeless(&a.out) != timeless(&host) {
             wrong.push(format!("{before} {rule}: {}\n{host}\n{}", a.first, a.out));
         }
     }
     println!("{tested} of {} kinds of rules", KINDS_OF_RULES.len());
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// The same for what `iptables` makes, and Docker and many others with it:
+/// matches and targets that nftables takes over from the older kind.
+const KINDS_OF_IPTABLES: &[&str] = &[
+    "-A OUTPUT -m owner --uid-owner 0 -j ACCEPT",
+    "-A OUTPUT -m owner ! --gid-owner 5-9 -j ACCEPT",
+    "-A OUTPUT -m owner --socket-exists -j ACCEPT",
+    "-A INPUT -m recent --name ssh --rcheck --seconds 60 --hitcount 4 -j DROP",
+    "-A INPUT -m hashlimit --hashlimit-upto 5/min --hashlimit-name h --hashlimit-mode srcip -j ACCEPT",
+    "-A INPUT -m limit --limit 5/min -j LOG --log-prefix x",
+    "-A INPUT -p tcp -m multiport --dports 80,443,1000:2000 -j ACCEPT",
+    "-A INPUT -p tcp -m connlimit --connlimit-above 5 -j REJECT --reject-with tcp-reset",
+    "-A INPUT -p tcp -m tcp --tcp-option 5 -j ACCEPT",
+    "-A INPUT -m conntrack --ctstate NEW --ctproto tcp -j ACCEPT",
+    "-A INPUT -m connmark --mark 1/255 -j ACCEPT",
+    "-A INPUT -m statistic --mode nth --every 3 -j ACCEPT",
+    "-A INPUT -m string --string evil --algo bm -j DROP",
+    "-A INPUT -m u32 --u32 0>>22&0x3C@0>>24=0 -j ACCEPT",
+    "-A INPUT -m time --timestart 01:00 --timestop 02:00 -j ACCEPT",
+    "-A INPUT -m iprange --src-range 10.0.0.1-10.0.0.9 -j ACCEPT",
+    "-A INPUT -m mac --mac-source 02:00:00:00:00:01 -j ACCEPT",
+    "-A INPUT -m pkttype --pkt-type broadcast -j DROP",
+    "-A INPUT -m ttl --ttl-lt 5 -j DROP",
+    "-A INPUT -m dscp --dscp 8 -j ACCEPT",
+    "-A INPUT -m length --length 100:200 -j ACCEPT",
+    "-A INPUT -m policy --dir in --pol ipsec -j ACCEPT",
+    "-A INPUT -m cgroup --cgroup 5 -j ACCEPT",
+    "-A INPUT -m bpf --bytecode 1,6.0.0.0 -j ACCEPT",
+    "-A INPUT -m set --match-set known src -j ACCEPT",
+    "-A INPUT -m rpfilter -j ACCEPT",
+    "-A INPUT -j NFLOG --nflog-group 5",
+    "-A INPUT -j NFQUEUE --queue-num 3",
+    "-t raw -A PREROUTING -m rpfilter --invert -j DROP",
+    "-t raw -A PREROUTING -p tcp -j CT --notrack",
+    "-t raw -A PREROUTING -p tcp --dport 21 -j CT --helper ftp",
+    "-t raw -A PREROUTING -p tcp -j TRACE",
+    "-t mangle -A PREROUTING -j TTL --ttl-set 5",
+    "-t mangle -A PREROUTING -j DSCP --set-dscp 8",
+    "-t mangle -A PREROUTING -j TOS --set-tos 16",
+    "-t mangle -A PREROUTING -j MARK --set-xmark 1/255",
+    "-t mangle -A PREROUTING -j CONNMARK --restore-mark",
+    "-t mangle -A PREROUTING -p tcp -j TPROXY --on-port 5 --tproxy-mark 1",
+    "-t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu",
+    "-t mangle -A POSTROUTING -p udp -j CHECKSUM --checksum-fill",
+    "-t mangle -A POSTROUTING -j CLASSIFY --set-class 1:2",
+    "-t mangle -A PREROUTING -j TEE --gateway 10.0.0.1",
+    "-t nat -A PREROUTING -p tcp -j DNAT --to-destination 10.0.0.1:80",
+    "-t nat -A PREROUTING -p tcp -j REDIRECT --to-ports 80-90",
+    "-t nat -A POSTROUTING -j SNAT --to-source 10.0.0.1-10.0.0.9 --persistent",
+    "-t nat -A POSTROUTING -j MASQUERADE --random",
+    "-t nat -A POSTROUTING -j NETMAP --to 10.0.0.0/24",
+];
+
+#[test]
+#[ignore = "needs the host of scripts/read-helper-test.sh"]
+fn e2e_every_kind_of_iptables_rule() {
+    let lab = Lab::new();
+    let mut wrong = Vec::new();
+    let mut tested = 0;
+    for rule in KINDS_OF_IPTABLES {
+        let _rules = rules("");
+        let made = Command::new("iptables-nft").args(rule.split(' ')).output();
+        if !made.unwrap().status.success() {
+            println!("NOT TESTED: this kernel does not know: {rule}");
+            continue;
+        }
+        tested += 1;
+        let host = sh("nft list ruleset");
+        let a = lab.says("firewall", NFT);
+        if timeless(&a.out) != timeless(&host) {
+            wrong.push(format!("{rule}: {}\n{host}\n{}", a.first, a.out));
+        }
+    }
+    println!(
+        "{tested} of {} kinds of iptables rules",
+        KINDS_OF_IPTABLES.len()
+    );
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
@@ -1626,7 +1716,7 @@ fn e2e_a_copy_that_is_not_the_host_is_refused() {
             made.args(["add", "table", "ip", first]);
             let status = match host {
                 Ok(host) if alone && made.status().is_ok_and(|s| s.success()) => {
-                    match host.put_into_this_network(until) {
+                    match host.put_into_this_network(until, || Ok(())) {
                         Ok(()) => 10,
                         Err(why) if why.0 == reason::FIREWALL_NOT_COPIED => 11,
                         Err(_) => 12,
@@ -1645,6 +1735,89 @@ fn e2e_a_copy_that_is_not_the_host_is_refused() {
     // The table that is in the rules too makes no difference.
     assert_eq!(copied("t"), 10);
     assert_eq!(copied("another"), 11);
+}
+
+/// The copy is made some time after the rules are read. An element of a set is
+/// in it no longer than on the host.
+#[test]
+#[ignore = "needs the host of scripts/read-helper-test.sh"]
+fn e2e_the_time_of_an_element_goes_on_before_the_copy() {
+    let _lab = Lab::new();
+    let _rules = rules(
+        "table ip t {\n set s { type ipv4_addr; flags timeout; elements = { \
+         10.0.0.1 timeout 1h expires 30m, 10.0.0.2 timeout 1h expires 2s, 10.0.0.3 }; }\n}",
+    );
+    // SAFETY: the child has one thread, and never returns from here.
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0);
+    if pid == 0 {
+        let until = Instant::now() + Duration::from_secs(20);
+        let host = super::firewall::Rules::of_this_network(until);
+        std::thread::sleep(Duration::from_secs(3));
+        // SAFETY: a plain call with an integer.
+        let alone = unsafe { libc::unshare(libc::CLONE_NEWNET) } == 0;
+        let made = alone && host.is_ok_and(|h| h.put_into_this_network(until, || Ok(())).is_ok());
+        std::thread::sleep(Duration::from_millis(50));
+        let list = Command::new("nft").args(["list", "ruleset"]).output();
+        let list = list.map(|l| String::from_utf8_lossy(&l.stdout).into_owned());
+        let status = match list {
+            Ok(list) if made => {
+                let there = list.contains("10.0.0.1 ") && list.contains("10.0.0.3");
+                let on_time = list.contains("expires 29m5");
+                if there && on_time && !list.contains("10.0.0.2") {
+                    10
+                } else {
+                    11
+                }
+            }
+            _ => 12,
+        };
+        // SAFETY: ends the child.
+        unsafe { libc::_exit(status) };
+    }
+    let mut status = 0;
+    // SAFETY: `status` is valid for the call.
+    assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+    assert_eq!(libc::WEXITSTATUS(status), 10);
+}
+
+/// A table that a program holds goes with the program, and the kernel does not
+/// count that as a change. It is shown with all that is in it or not at all.
+#[test]
+#[ignore = "needs the host of scripts/read-helper-test.sh"]
+fn e2e_a_table_that_goes_while_it_is_read() {
+    let _lab = Lab::new();
+    let mut text = String::from("table ip a {\n");
+    for set in 0..400 {
+        text += &format!("set s{set} {{ type mark; elements = {{ 0x1 }}; }}\n");
+    }
+    let _rules = rules(&format!("{text}}}"));
+    let held = "add table ip held { flags owner; }; add chain ip held c { drop; }\\n";
+    let changes = Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "while :; do for t in 1 2 3 4 5; do (printf '{held}'; sleep 0.0$t) | nft -i >/dev/null 2>&1; done; done"
+        ))
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let changes = Changes(changes);
+    let (mut with, mut without, mut part) = (0, 0, 0);
+    let until = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < until {
+        let Ok(rules) = super::firewall::Rules::of_this_network(until) else {
+            continue;
+        };
+        match rules.named("held") {
+            [0, 0, 0] => without += 1,
+            [1, 1, 1] => with += 1,
+            _ => part += 1,
+        }
+    }
+    drop(changes);
+    println!("a held table: {with} with it, {without} without, {part} with a part");
+    assert_eq!(part, 0);
+    assert!(with > 0);
 }
 
 #[test]

@@ -415,8 +415,11 @@ fn own_network(made: &OwnedFd, go: &OwnedFd, layers: &Layers) -> Result<(), i32>
 const ALL_IDS: &[u8] = b"0 0 4294967295";
 
 /// The helper's part: gives the child's user namespace the IDs of the host,
-/// so that it can read what it could before, enters the child's network, and
-/// makes the rules there.
+/// so that it can read what it could before, and has a process of its own make
+/// the rules in the child's network.
+///
+/// That process enters the child's user namespace too, from which there is no
+/// way back. The helper stays what it is.
 fn fill_network(
     pid: libc::pid_t,
     made: &OwnedFd,
@@ -449,10 +452,55 @@ fn fill_network(
         return Ok(());
     }
     let network = File::open(child.join("ns/net")).map_err(failed)?;
-    // SAFETY: a plain call with a descriptor that is open.
-    rc(unsafe { libc::setns(network.as_raw_fd(), libc::CLONE_NEWNET) }).map_err(failed)?;
-    rules.put_into_this_network(Instant::now() + firewall::COPY_TIME)
+    let user = match view.layers.on(Layer::User) {
+        true => Some(File::open(child.join("ns/user")).map_err(failed)?),
+        false => None,
+    };
+    let enter = |namespace: &File, kind| {
+        // SAFETY: a plain call with a descriptor that is open.
+        rc(unsafe { libc::setns(namespace.as_raw_fd(), kind) }).map_err(failed)
+    };
+    let until = Instant::now() + firewall::COPY_TIME;
+    // SAFETY: the process has one thread, so the child can do anything.
+    let maker = unsafe { libc::fork() };
+    if maker < 0 {
+        return refuse(reason::VIEW_FAILED);
+    }
+    if maker == 0 {
+        let made = enter(&network, libc::CLONE_NEWNET).and_then(|()| {
+            rules.put_into_this_network(until, || match &user {
+                Some(user) => enter(user, libc::CLONE_NEWUSER),
+                None => Ok(()),
+            })
+        });
+        let status = match made {
+            Ok(()) => 0,
+            Err(why) => NOT_FILLED.iter().position(|r| *r == why.0).unwrap_or(0) + 1,
+        };
+        // SAFETY: ends the child at once, with nothing of the helper's run.
+        unsafe { libc::_exit(status as libc::c_int) };
+    }
+    filled(end(maker, until).map(exit_code))
 }
+
+/// What the exit code of the process that makes the rules says. Whatever is
+/// not its word that they are all there is a refusal.
+fn filled(status: Option<i32>) -> Result<(), Refusal> {
+    if status == Some(0) {
+        return Ok(());
+    }
+    let at = status.and_then(|s| usize::try_from(s).ok()?.checked_sub(1));
+    let why = at.and_then(|at| NOT_FILLED.get(at));
+    refuse(why.copied().unwrap_or(reason::FIREWALL_NOT_COPIED))
+}
+
+/// Why the rules may not be in the child's network. The process that makes
+/// them says it with its exit code, 1 for the first.
+const NOT_FILLED: [&str; 3] = [
+    reason::FIREWALL_NOT_COPIED,
+    reason::FIREWALL_CHANGING,
+    reason::VIEW_FAILED,
+];
 
 /// What became of the command's output.
 enum Output {
@@ -833,5 +881,22 @@ fn die_with_helper(helper: &OwnedFd) -> Result<(), i32> {
     match unsafe { libc::poll(&mut p, 1, 0) } {
         0 => Ok(()),
         _ => Err(libc::ESRCH),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rules_are_there_only_if_their_maker_says_so() {
+        assert!(filled(Some(0)).is_ok());
+        let why = |status| filled(status).unwrap_err().0;
+        assert_eq!(why(Some(1)), reason::FIREWALL_NOT_COPIED);
+        assert_eq!(why(Some(2)), reason::FIREWALL_CHANGING);
+        assert_eq!(why(Some(3)), reason::VIEW_FAILED);
+        // Ended by a signal, or too late.
+        assert_eq!(why(Some(128 + 9)), reason::FIREWALL_NOT_COPIED);
+        assert_eq!(why(None), reason::FIREWALL_NOT_COPIED);
     }
 }
