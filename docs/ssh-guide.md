@@ -323,7 +323,7 @@ runtime-via-docker /run/containerd/containerd.sock
 
 **Try each read before you rely on it.** Root reads have not been tried yet on a host with AppArmor or SELinux in force, which is the default on Debian, Ubuntu and RHEL.
 
-What you allow is shown as it is, secrets in a log included. [ferrowarden-read.md](ferrowarden-read.md) has the whole grammar, the powers for `ss`, `dmesg` and `nft`, and what can't be allowed.
+The output is cut at the limits of any run and scrubbed of [what Ferrowarden knows](ferrowarden-read.md#what-it-is-for). Any other secret in a file you allow is shown. [ferrowarden-read.md](ferrowarden-read.md) has the whole grammar, the powers for `ss`, `dmesg` and `nft`, and what can't be allowed.
 
 ### 3.10 Look at the host once
 

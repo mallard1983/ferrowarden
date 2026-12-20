@@ -10,7 +10,7 @@ This page is the reference. [The SSH guide](ssh-guide.md#39-root-reads-for-ferro
 
 A run user can't open `/var/log/nginx/error.log` or run `dmesg` on most hosts, and giving it `sudo` or a group such as `adm` opens far more than that one thing. With this helper, root writes down one command and the paths it may open, and gives it a name. The agent asks for the name. The command runs as root, in a view of the host that holds those paths, the program, the system's shared libraries and [a few things every program needs](#what-the-command-sees), and nothing else.
 
-What is in an allowed file is shown as it is. If a program wrote a password to a log, allowing that log shows the password. Two things can still take it out of the answer: a `ferrowarden_redact` rule on the item of the target's SSH key, and the scrubbing of values that `write-file` put on this host. A rule for a root read can't have a profile, so a profile's `redact` doesn't apply.
+What is in an allowed file is shown. If a program wrote a password to a log, allowing that log shows the password. Two things can still take it out of the answer: a `ferrowarden_redact` rule on the item of the target's SSH key, and the scrubbing of values that `write-file` put on this host. A rule for a root read can't have a profile, so a profile's `redact` doesn't apply.
 
 ## What the host needs
 

@@ -332,7 +332,8 @@ allow /var/log/nginx/error.log
         let (mut reads, mut hosts) = (0, 0);
         for page in pages {
             for block in page.split("\n```text\n").skip(1) {
-                let text = block.split("\n```").next().unwrap();
+                // Only a line that is the fence alone ends the example.
+                let (text, _) = block.split_once("\n```\n").unwrap();
                 if text.lines().any(|l| l.starts_with("run ")) {
                     assert!(Definition::parse(text).is_ok(), "{text}");
                     reads += 1;
