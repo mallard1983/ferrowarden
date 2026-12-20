@@ -267,6 +267,26 @@ struct Span {
     form: usize,
 }
 
+/// Every place of `needle` in `text`, overlapping ones too (`aaaa` twice in
+/// `aaaaa`), so that no part of a second one is left. One that overlaps the
+/// last makes it longer: a text of one repeated character holds as many places
+/// as characters, and they are one span.
+fn places(text: &[u8], needle: &[u8], form: usize) -> Vec<Span> {
+    let mut found: Vec<Span> = Vec::new();
+    let finder = memchr::memmem::Finder::new(needle);
+    let mut from = 0;
+    while let Some(at) = finder.find(&text[from..]) {
+        let start = from + at;
+        let end = start + needle.len();
+        match found.last_mut() {
+            Some(last) if start < last.end => last.end = end,
+            _ => found.push(Span { start, end, form }),
+        }
+        from = start + 1;
+    }
+    found
+}
+
 /// Two lists of spans, each in order and without overlaps, as one such list:
 /// spans that overlap become one, under the earlier form.
 fn merge(a: Vec<Span>, b: Vec<Span>) -> Vec<Span> {
@@ -350,20 +370,7 @@ impl ScrubSet {
             if needle.len() > text.len() {
                 continue;
             }
-            // Every place, overlapping ones too (`aaaa` twice in `aaaaa`), so
-            // that no part of a second one is left.
-            let mut found: Vec<Span> = Vec::new();
-            let finder = memchr::memmem::Finder::new(needle.as_bytes());
-            let mut from = 0;
-            while let Some(at) = finder.find(&text[from..]) {
-                let start = from + at;
-                found.push(Span {
-                    start,
-                    end: start + needle.len(),
-                    form,
-                });
-                from = start + 1;
-            }
+            let found = places(text, needle.as_bytes(), form);
             if !found.is_empty() {
                 spans = merge(spans, found);
             }

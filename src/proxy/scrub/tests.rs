@@ -723,3 +723,12 @@ fn many_values_and_shapes_in_one_body_are_each_replaced() {
     let out = scrub_response(&body, &[&secret]);
     assert_eq!(out, "[REDACTED] Bearer [REDACTED]\n".repeat(2000));
 }
+
+/// A text of one repeated character holds a place of a short value at every
+/// character: they are joined as they are found, into one.
+#[test]
+fn places_that_overlap_are_joined_as_they_are_found() {
+    let spans = places(&b"a".repeat(100_000), b"aaaa", 0);
+    assert_eq!(spans.len(), 1);
+    assert_eq!((spans[0].start, spans[0].end), (0, 100_000));
+}
