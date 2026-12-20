@@ -253,6 +253,15 @@ impl Lab {
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0);
         if pid == 0 {
+            // Another thread of the test may be starting a program just now,
+            // and waits for the end of its output. A copy of that pipe here
+            // would keep it waiting until this call is over.
+            for fd in 3..1024 {
+                if ![caller.input, caller.out, caller.err].contains(&fd) {
+                    // SAFETY: the child goes on with those three alone.
+                    unsafe { libc::close(fd) };
+                }
+            }
             // SAFETY: a plain call with a NUL-terminated string.
             unsafe { libc::open(left_open.as_ptr(), libc::O_RDONLY) };
             // What a login session has, whatever the container's limit is.
