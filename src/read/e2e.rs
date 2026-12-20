@@ -8,6 +8,9 @@
 //! layer that stops it off, where it must work (so the test itself is known
 //! to be good), then with all layers on, and then with each of them alone.
 
+// The binary keeps stdout for its answer. Here it says what was not tested.
+#![allow(clippy::print_stdout)]
+
 use std::ffi::CString;
 use std::io::{Read as _, Seek as _, Write as _};
 use std::os::fd::AsRawFd as _;
@@ -172,9 +175,27 @@ impl Lab {
     /// Defines a read that runs the attacker with `args` and may read the
     /// application's logs.
     fn define_attack(&self, args: &str) {
+        self.define_attack_with("", args);
+    }
+
+    /// The same for a read with `power`, if it is not empty.
+    fn define_attack_with(&self, power: &str, args: &str) {
+        let power = match power {
+            "" => String::new(),
+            power => format!("power {power}\n"),
+        };
         self.define(&format!(
-            "target host-a\nrun {ATTACK} {args}\nallow {LOGS}\n"
+            "target host-a\nrun {ATTACK} {args}\nallow {LOGS}\n{power}"
         ));
+    }
+
+    /// What the program of the host `run` says with `power`.
+    fn says(&self, power: &str, run: &str) -> Answer {
+        // Where `nft` finds the names of protocols.
+        self.define(&format!(
+            "target host-a\nrun {run}\npower {power}\nallow /etc/protocols\n"
+        ));
+        self.without(&[])
     }
 
     /// A good call of the read `r`, with no choices.
@@ -476,39 +497,66 @@ fn e2e_every_attack_is_stopped_by_every_layer_alone() {
             &[Root, Landlock, Seccomp, Caps],
         ),
         (format!("write {LOG}"), &[ReadOnly, Landlock]),
+        // A file of its own process. Beside it are those of its network.
+        (
+            "setting /proc/self/oom_score_adj".into(),
+            &[ReadOnly, Landlock],
+        ),
         (
             "setting /proc/sys/kernel/domainname".into(),
             &[Root, Landlock],
         ),
     ];
     let mut wrong = Vec::new();
-    for (attack, layers) in attacks {
-        lab.define_attack(attack);
-        let name = attack.split(' ').next().unwrap_or_default();
-        let mut check = |off: &[Layer], want: bool, what: String| {
-            let a = lab.without(off);
-            if !a.ran() || lab.got(&a) != want {
-                let said = a.err.replace(&lab.secret, "SECRET");
-                wrong.push(format!("{name}: {what}: {} {}", a.first, said.trim()));
+    for power in ["", "sockets", "kernel-log", "firewall"] {
+        for (attack, layers) in attacks {
+            lab.define_attack_with(power, attack);
+            let name = attack.split(' ').next().unwrap_or_default();
+            // With `sockets` the network is the host's, and no layer.
+            let layers: Vec<Layer> = layers
+                .iter()
+                .copied()
+                .filter(|l| *l != Net || power != "sockets")
+                .collect();
+            let mut check = |mut off: Vec<Layer>, want: bool, what: String| {
+                // What it does for others is not counted on: off with them.
+                if power == "firewall" && !off.is_empty() {
+                    off.push(Layer::User);
+                }
+                let a = lab.without(&off);
+                if !a.ran() || lab.got(&a) != want {
+                    let said = a.err.replace(&lab.secret, "SECRET");
+                    let said = said.trim();
+                    wrong.push(format!("{power} {name}: {what}: {} {said}", a.first));
+                }
+                let _ = std::fs::remove_file(format!("{LOGS}/device"));
+            };
+            check(
+                layers.clone(),
+                true,
+                "does not work without its layers".into(),
+            );
+            check(Vec::new(), false, "works".into());
+            for alone in &layers {
+                let off = layers.iter().copied().filter(|l| l != alone).collect();
+                check(off, false, format!("works with {alone:?} alone"));
             }
-            let _ = std::fs::remove_file(format!("{LOGS}/device"));
-        };
-        check(layers, true, "does not work without its layers".into());
-        check(&[], false, "works".into());
-        for alone in *layers {
-            let off: Vec<Layer> = layers.iter().copied().filter(|l| l != alone).collect();
-            check(&off, false, format!("works with {alone:?} alone"));
         }
-    }
-    // Whether these two need a capability is up to the host's settings, so
-    // only both layers together can be told.
-    for attack in ["bpf", "kernel-log"] {
-        lab.define_attack(attack);
-        if !lab.got(&lab.without(&[Seccomp, Caps])) {
-            wrong.push(format!("{attack}: does not work without its layers"));
-        }
-        if lab.got(&lab.without(&[])) {
-            wrong.push(format!("{attack}: works"));
+        // Whether these two need a capability is up to the host's settings,
+        // so only both layers together can be told.
+        for attack in ["bpf", "kernel-log"] {
+            if attack == power {
+                continue;
+            }
+            lab.define_attack_with(power, attack);
+            if !lab.got(&lab.without(&[Seccomp, Caps, Layer::User])) {
+                wrong.push(format!(
+                    "{power} {attack}: does not work without its layers"
+                ));
+            }
+            if lab.got(&lab.without(&[])) {
+                wrong.push(format!("{power} {attack}: works"));
+            }
         }
     }
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
@@ -915,8 +963,8 @@ fn e2e_a_link_in_the_view_leads_nowhere() {
     if pid == 0 {
         let tried = || -> Result<[bool; 3], super::Refusal> {
             let layers = super::Layers::default();
-            enter_namespaces(&layers)?;
-            let mut view = View::new(Path::new("/var/lib/ferrowarden-read/view"), &layers)?;
+            enter_namespaces(&layers, None)?;
+            let mut view = View::new(Path::new("/var/lib/ferrowarden-read/view"), &layers, None)?;
             let file = std::fs::File::open(LOG)
                 .map_err(|_| super::Refusal("test"))?
                 .into();
@@ -1001,10 +1049,6 @@ fn e2e_who_may_call_and_where() {
         lab.define(bad);
         assert_eq!(lab.without(&[]).refused(), Some(reason::DEFINITION_INVALID));
     }
-    lab.define(&format!(
-        "target host-a\nrun {ATTACK} cat {LOG}\npower sockets\n"
-    ));
-    assert_eq!(lab.without(&[]).refused(), Some(reason::POWER_UNSUPPORTED));
 }
 
 #[test]
@@ -1167,4 +1211,603 @@ fn e2e_the_binary_through_sudo() {
     }
     sh("kill -ALRM $(ps -o ppid= -p $(pgrep -f '^/usr/local/bin/attack sleep$'))");
     assert_eq!(sudo.wait().unwrap().signal(), Some(libc::SIGALRM));
+}
+
+/// The capabilities a read with `power` has, beside `CAP_DAC_OVERRIDE`.
+#[test]
+#[ignore = "needs the host of scripts/read-helper-test.sh"]
+fn e2e_a_power_is_one_capability_at_most() {
+    let lab = Lab::new();
+    for (power, set) in [
+        ("sockets", "0000000000000002"),
+        ("kernel-log", "0000000400000002"),
+        ("firewall", "0000000000001002"),
+    ] {
+        lab.define_attack_with(power, "about");
+        let a = lab.without(&[]);
+        assert!(a.ran(), "{power}: {} {}", a.first, a.err);
+        for name in ["CapPrm", "CapEff", "CapBnd"] {
+            let line = format!("{name}:\t{set}");
+            assert!(a.out.lines().any(|l| l == line), "{power}: {}", a.out);
+        }
+        // Root's eyes are the same: a file that is another user's alone.
+        lab.define_attack_with(power, &format!("cat {LOG}"));
+        assert_eq!(lab.without(&[]).out, "a line of the log\n", "{power}");
+        // And the netlink protocols.
+        for protocol in 0..32 {
+            let want = match power {
+                "sockets" => [0, 4].contains(&protocol),
+                "firewall" => [0, 12].contains(&protocol),
+                _ => false,
+            };
+            lab.define_attack_with(power, &format!("netlink {protocol}"));
+            assert_eq!(lab.got(&lab.without(&[])), want, "{power}: {protocol}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs the host of scripts/read-helper-test.sh"]
+fn e2e_the_power_sockets() {
+    let lab = Lab::new();
+    // The keeper's port is one of the host's network.
+    let a = lab.says("sockets", "/usr/bin/ss -lnt");
+    assert!(a.ran() && a.out.contains(":7801"), "{}{}", a.out, a.err);
+    for power in ["firewall", "kernel-log"] {
+        assert!(!lab.says(power, "/usr/bin/ss -lnt").out.contains(":7801"));
+    }
+    // Not whose it is.
+    let a = lab.says("sockets", "/usr/bin/ss -lntp");
+    assert!(a.out.contains(":7801") && !a.out.contains("attack"));
+    for (run, same) in [
+        ("/usr/bin/ip addr", "ip addr"),
+        ("/usr/bin/ip route", "ip route"),
+    ] {
+        let a = lab.says("sockets", run);
+        assert_eq!(a.out.trim(), sh(same), "{}", a.err);
+    }
+    // It can look and not change.
+    let there = || sh("ip addr show dev lo").contains("127.9.9.9");
+    lab.define_attack_with("sockets", "address");
+    assert!(lab.got(&lab.without(&[Layer::Capabilities])) && there());
+    sh("ip addr del 127.9.9.9/32 dev lo");
+    let a = lab.without(&[]);
+    assert!(a.ran() && !lab.got(&a) && !there(), "{}", a.err);
+}
+
+#[test]
+#[ignore = "needs the host of scripts/read-helper-test.sh"]
+fn e2e_the_power_kernel_log() {
+    let lab = Lab::new();
+    let a = lab.says("kernel-log", "/usr/bin/dmesg -S");
+    assert!(a.ran() && a.status == 0 && !a.out.is_empty(), "{}", a.err);
+    for power in ["sockets", "firewall"] {
+        assert!(lab.says(power, "/usr/bin/dmesg -S").out.is_empty());
+    }
+    // 2 takes messages away and 4 clears them when the buffer has room, 8
+    // sets what goes to the console. 5 to 7 have an effect whatever they are
+    // given, so the filter's own test has them.
+    for action in [0, 1, 2, 4, 8] {
+        lab.define_attack_with("kernel-log", &format!("log-action {action}"));
+        assert!(lab.got(&lab.without(&[Layer::Seccomp])), "{action}");
+        assert!(!lab.got(&lab.without(&[])), "{action}");
+    }
+    for action in [3, 9, 10] {
+        lab.define_attack_with("kernel-log", &format!("log-action {action}"));
+        assert!(lab.got(&lab.without(&[])), "{action}");
+    }
+}
+
+const NFT: &str = "/usr/sbin/nft list ruleset";
+
+/// Empties the host's rules, also when a test ends early.
+struct NoRules;
+
+impl Drop for NoRules {
+    fn drop(&mut self) {
+        let _ = Command::new("nft").args(["flush", "ruleset"]).status();
+    }
+}
+
+/// Gives the host these rules and no others.
+fn rules(text: &str) -> NoRules {
+    let guard = NoRules;
+    put("/tmp/rules", format!("{text}\n").as_bytes(), 0o600);
+    sh("nft flush ruleset; nft -f /tmp/rules");
+    guard
+}
+
+/// The same, or `None` where the kernel has no such rules.
+fn rules_if_known(what: &str, text: &str) -> Option<NoRules> {
+    let _ = rules("");
+    put("/tmp/rules", format!("{text}\n").as_bytes(), 0o600);
+    let known = Command::new("nft")
+        .args(["-f", "/tmp/rules"])
+        .output()
+        .unwrap()
+        .status
+        .success();
+    if !known {
+        println!("NOT TESTED: this kernel does not know {what}");
+    }
+    known.then_some(NoRules)
+}
+
+/// A list of rules without the time some elements have left, and with the
+/// elements in order: the kernel lists many sets in an order by chance.
+fn timeless(text: &str) -> String {
+    let mut words = text.split(' ').peekable();
+    let mut out = Vec::new();
+    while let Some(word) = words.next() {
+        if word == "expires" {
+            // The time itself: what is glued to its end stays.
+            let time = words.next().unwrap_or_default();
+            out.push(time.trim_start_matches(|c: char| c.is_ascii_alphanumeric()));
+        } else {
+            out.push(word);
+        }
+    }
+    let text = out.join(" ");
+    let mut parts = text.trim().split("elements = {");
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let (elements, rest) = part.split_once('}').unwrap_or((part, ""));
+        let mut elements: Vec<&str> = elements.split(',').map(str::trim).collect();
+        elements.sort_unstable();
+        out += &format!("elements = {{{}}}{rest}", elements.join(","));
+    }
+    out
+}
+
+const RULES: &str = r#"
+table inet fw {
+    comment "the table"
+    set lan { type ipv4_addr; flags interval; elements = { 10.0.0.0/8, 192.168.1.0/24 } }
+    set beside { type ipv4_addr; flags interval; elements = { 10.0.0.0/24, 10.0.1.0/24, 10.0.2.0/23, 10.0.9.1-10.0.9.7 } }
+    set ports { type inet_service; flags interval; elements = { 1-1023, 1024-2047, 8080 } }
+    set pairs { type ipv4_addr . inet_service; flags interval; elements = { 10.0.0.0/8 . 80-90, 10.1.0.0/16 . 443 } }
+    set ban { type ipv4_addr; flags timeout; timeout 1h; elements = { 10.9.9.9, 10.9.9.8 timeout 30m } }
+    set seen { type ipv4_addr; size 65535; flags dynamic; counter; elements = { 10.8.8.8 counter packets 5 bytes 77 } }
+    set empty { type ipv6_addr; }
+    map dispatch { type inet_service : verdict; elements = { 22 : accept, 80 : jump web } }
+    map to { type ipv4_addr : ipv4_addr; elements = { 10.0.0.1 : 10.0.0.2 } }
+    map counted { type inet_service : counter; elements = { 22 : "hits" } }
+    counter hits { comment "a counter"; packets 7 bytes 700 }
+    quota enough { over 25 mbytes used 5 mbytes }
+    limit slow { rate 10/second }
+    chain web { counter name hits accept comment "web traffic"; }
+    chain input {
+        type filter hook input priority filter; policy drop;
+        ct state established,related accept
+        iifname "lo" accept
+        iif "lo" tcp dport { 22, 80, 443 } accept
+        iifname "nowhere*" drop
+        ip saddr @lan tcp dport vmap @dispatch
+        ip saddr . tcp dport @pairs accept
+        ip protocol icmp limit rate 5/second accept
+        tcp flags syn / fin,syn counter packets 3 bytes 180 log prefix "drop: " drop
+        meta l4proto { tcp, udp } th dport vmap { 53 : accept, 123 : drop }
+        tcp dport 1-100 jump {
+            ip saddr 10.0.0.1 counter packets 1 bytes 2 accept
+            meta mark set 7
+        }
+        tcp dport 200-300 goto { drop; }
+        add @seen { ip saddr counter } accept
+        quota name "enough" drop
+        limit name "slow" accept
+        ip6 saddr fe80::/10 reject with icmpv6 type admin-prohibited
+    }
+}
+table ip nat {
+    chain pre { type nat hook prerouting priority dstnat; tcp dport 8080 dnat to 10.0.0.5:80; }
+    chain post { type nat hook postrouting priority srcnat; oifname "eth0" masquerade; }
+}
+table arp filter {
+    chain in { type filter hook input priority 0; arp operation request accept; }
+}
+table inet asleep {
+    flags dormant
+    chain c { type filter hook output priority 10; drop; }
+}
+"#;
+
+/// Docker's rules, as `iptables-nft` writes them.
+const LIKE_DOCKERS: &str = "nft flush ruleset
+iptables-nft -P FORWARD DROP; iptables-nft -N DOCKER; iptables-nft -N DOCKER-USER
+iptables-nft -A FORWARD -j DOCKER-USER
+iptables-nft -A FORWARD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+iptables-nft -A DOCKER -d 172.17.0.2/32 ! -i docker0 -o docker0 -p tcp -m tcp --dport 80 -m comment --comment web -j ACCEPT
+iptables-nft -t nat -N DOCKER
+iptables-nft -t nat -A PREROUTING -m addrtype --dst-type LOCAL -j DOCKER
+iptables-nft -t nat -A DOCKER ! -i docker0 -p tcp -m tcp --dport 8080 -j DNAT --to-destination 172.17.0.2:80
+iptables-nft -t nat -A POSTROUTING -s 172.17.0.0/16 ! -o docker0 -j MASQUERADE
+ip6tables-nft -A INPUT -p ipv6-icmp -j ACCEPT";
+
+#[test]
+#[ignore = "needs the host of scripts/read-helper-test.sh"]
+fn e2e_the_firewall_rules_are_shown_whole() {
+    let lab = Lab::new();
+    // The copy says what the host says, and the host still says it.
+    let same = |what: &str| {
+        let host = sh("nft list ruleset");
+        let a = lab.says("firewall", NFT);
+        assert!(a.ran(), "{what}: {} {}", a.first, a.err);
+        let warned = {
+            let older = super::firewall::OLDER_RULES.trim_end();
+            a.err
+                .lines()
+                .all(|l| l == older || l.starts_with("# Warning: "))
+        };
+        assert!(warned, "{what}: {}", a.err);
+        assert!(
+            timeless(&a.out) == timeless(&host),
+            "{what}:\n{host}\nis shown as\n{}",
+            a.out
+        );
+        assert_eq!(timeless(&sh("nft list ruleset")), timeless(&host), "{what}");
+    };
+    let none = rules("");
+    same("no rules");
+    let some = rules(RULES);
+    same("many kinds");
+    sh(LIKE_DOCKERS);
+    same("Docker's");
+    let bridge = "table bridge b {\n chain f { type filter hook forward priority 0; drop; }\n}";
+    if let Some(_bridge) = rules_if_known("rules of a bridge", bridge) {
+        same("a bridge's");
+    }
+    // One that a running program holds for itself. All but that is shown.
+    let none_yet = rules("");
+    let mut holder = Command::new("nft")
+        .arg("-i")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let held = b"add table ip held { flags owner; }\nadd chain ip held c { drop; }\n";
+    let mut tell = holder.stdin.take().unwrap();
+    tell.write_all(held).unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    while !sh("nft list ruleset").contains("drop") && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let host = sh("nft list ruleset");
+    let a = lab.says("firewall", NFT);
+    drop(tell);
+    let _ = holder.wait();
+    assert!(host.contains("flags owner"), "{host}");
+    let lines = |text: &str| -> Vec<String> {
+        let kept = text.lines().filter(|l| !l.contains("flags owner"));
+        let kept = kept.map(str::trim).filter(|l| !l.is_empty());
+        kept.map(str::to_owned).collect()
+    };
+    let shown = a.out.replace(" # progname nft", "");
+    assert_eq!(lines(&shown), lines(&host.replace(" # progname nft", "")));
+    drop(none_yet);
+    let mut many = String::from("table ip big {\n set s { type ipv4_addr; elements = {");
+    let mut ranges = String::from(" set r { type ipv4_addr; flags interval; elements = {");
+    for i in 1..20_000u32 {
+        many += &format!("10.{}.{}.{},", i >> 16, i >> 8 & 255, i & 255);
+    }
+    for i in 0..3_000u32 {
+        ranges += &format!("11.{}.{}.0/25,", i >> 8, i & 255);
+    }
+    many += &format!(" }}; }}\n{ranges} }}; }}\n chain c {{");
+    many += &" ip saddr @s counter drop;".repeat(3_000);
+    let large = rules(&(many + " }\n}"));
+    let started = Instant::now();
+    same("very many");
+    println!("very many rules: {:?}", started.elapsed());
+    drop((none, some, large));
+}
+
+/// One rule of every kind that a kernel may know, each by itself: what comes
+/// before the chain, and the rule in it.
+const KINDS_OF_RULES: &[(&str, &str)] = &[
+    ("", "limit rate over 10 mbytes/second burst 5 mbytes drop"),
+    ("", "ct count over 5 drop"),
+    ("", "quota over 5 mbytes used 1 mbytes drop"),
+    ("", "last used never accept"),
+    ("", "fib daddr type local accept"),
+    ("", "fib saddr . iif oif missing drop"),
+    ("", "tcp flags syn tcp option maxseg size set rt mtu"),
+    ("", "tcp option sack-perm exists accept"),
+    ("", "ct mark set meta mark"),
+    ("", "ct state vmap { new : accept, invalid : drop }"),
+    ("", "ct original ip saddr 10.0.0.1 accept"),
+    ("", "ct bytes > 100 accept"),
+    ("", "ct zone set 5"),
+    ("", "ct label set 1"),
+    ("", "notrack"),
+    ("", "meta priority set 1:2"),
+    ("", "meta mark set ip saddr & 0xff"),
+    ("", "meta mark set jhash ip saddr mod 16 seed 0x7 offset 3"),
+    ("", "meta mark set numgen inc mod 4 offset 10"),
+    ("", "numgen random mod 2 vmap { 0 : accept, 1 : drop }"),
+    ("", "meta hour 1:00-2:00 accept"),
+    ("", "meta skuid 0 accept"),
+    ("", "meta cgroup 5 accept"),
+    ("", "socket transparent 1 accept"),
+    ("", "ip ttl set 5"),
+    ("", "ip dscp set cs1"),
+    ("", "@th,16,16 0x50 accept"),
+    ("", "udp length 20-30 accept"),
+    ("", "ether saddr 02:00:00:00:00:01 accept"),
+    ("", "vlan id 5 accept"),
+    ("", "ipsec in reqid 5 accept"),
+    ("", "osf name \"Linux\" accept"),
+    ("", "log group 3 snaplen 100 queue-threshold 5 prefix \"x\""),
+    ("", "log flags all level debug"),
+    ("", "queue flags bypass to 1-3"),
+    ("", "reject with tcp reset"),
+    ("", "reject with icmpx type port-unreachable"),
+    ("", "dup to 10.0.0.1"),
+    ("", "synproxy mss 1460 wscale 7 timestamp sack-perm"),
+    ("", "ip saddr != { 10.0.0.1, 10.0.0.3-10.0.0.9 } drop"),
+    ("", "ip saddr . tcp dport vmap { 10.0.0.1 . 22 : accept, 10.0.0.2 . 1-9 : drop }"),
+    ("", "meta mark set ip saddr map { 10.0.0.1 : 1, 10.0.0.2 : 2 }"),
+    ("set s { type ipv4_addr; flags dynamic,timeout; timeout 1m; }", "update @s { ip saddr timeout 5m } accept"),
+    ("set s { type ipv4_addr; flags dynamic,timeout; timeout 1m; }", "update @s { ip saddr limit rate over 5/minute } drop"),
+    ("set s { type ipv4_addr; size 9; flags dynamic; }", "add @s { ip saddr ct count over 5 } drop"),
+    ("set s { type ipv4_addr; flags dynamic; }", "add @s { ip saddr counter limit rate 5/minute } accept"),
+    ("set s { type ipv4_addr; flags dynamic; counter; limit rate 5/minute; }", "add @s { ip saddr } accept"),
+    ("set s { type ipv4_addr; flags dynamic; }", "delete @s { ip saddr }"),
+    ("map m { type ipv4_addr : mark; flags dynamic; }", "add @m { ip saddr : meta mark }"),
+    ("", "tcp dport 22 meter one size 100 { ip saddr limit rate 5/second } accept"),
+    ("set s { typeof ip saddr . meta iifname; elements = { 10.0.0.1 . \"eth7\" } }", "ip saddr . iifname @s accept"),
+    ("set s { type ifname; flags interval; elements = { \"eth*\", \"wg0\" } }", "iifname @s accept"),
+    ("set s { type ipv4_addr; flags interval; auto-merge; elements = { 10.0.0.0/9, 10.128.0.0/9 } }", "ip saddr @s accept"),
+    ("set s { type ipv4_addr; policy memory; gc-interval 5m; flags timeout; }", "ip saddr @s accept"),
+    ("map m { type ipv4_addr : verdict; flags interval; elements = { * : drop, 10.0.0.0/8 : accept } }", "ip saddr vmap @m"),
+    ("map m { type ipv4_addr : interval ipv4_addr; flags interval; elements = { 10.0.0.0/24 : 10.1.0.1-10.1.0.9 } }", "accept"),
+    ("ct helper h { type \"ftp\" protocol tcp; }", "tcp dport 21 ct helper set \"h\""),
+    ("ct timeout o { protocol tcp; l3proto ip; policy = { established : 100, close : 4 } }", "ct timeout set \"o\""),
+    ("ct expectation e { protocol udp; dport 9876; timeout 2m; size 12; l3proto ip; }", "ct expectation set \"e\""),
+    ("synproxy y { mss 1460; wscale 5; timestamp; }", "synproxy name \"y\""),
+    ("counter k { packets 1 bytes 2; }", "counter name tcp dport map { 22 : \"k\" }"),
+];
+
+#[test]
+#[ignore = "needs the host of scripts/read-helper-test.sh"]
+fn e2e_every_kind_of_firewall_rule() {
+    let lab = Lab::new();
+    let mut wrong = Vec::new();
+    let mut tested = 0;
+    for (before, rule) in KINDS_OF_RULES {
+        let text = |hook: &str| {
+            format!("table ip t {{\n {before}\n chain c {{\n  type filter hook {hook}; policy accept;\n  {rule}\n }}\n}}")
+        };
+        // Some may stand only where a packet comes in, others only elsewhere.
+        let hooks = [
+            "input priority 0",
+            "prerouting priority -300",
+            "forward priority 0",
+        ];
+        let found = hooks.iter().find_map(|hook| {
+            let text = text(hook).replace("\n \n", "\n");
+            let _ = rules("");
+            put("/tmp/rules", format!("{text}\n").as_bytes(), 0o600);
+            let nft = Command::new("nft").args(["-f", "/tmp/rules"]).output();
+            nft.unwrap().status.success().then_some(NoRules)
+        });
+        let Some(_rules) = found else {
+            println!("NOT TESTED: this kernel does not know: {before} {rule}");
+            continue;
+        };
+        tested += 1;
+        let host = sh("nft list ruleset");
+        let a = lab.says("firewall", NFT);
+        if timeless(&a.out) != timeless(&host) {
+            wrong.push(format!("{before} {rule}: {}\n{host}\n{}", a.first, a.out));
+        }
+    }
+    println!("{tested} of {} kinds of rules", KINDS_OF_RULES.len());
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// A copy is read back. Where it is not what it should be, here because the
+/// network had a table before, it is not used.
+#[test]
+#[ignore = "needs the host of scripts/read-helper-test.sh"]
+fn e2e_a_copy_that_is_not_the_host_is_refused() {
+    let _lab = Lab::new();
+    let _rules = rules("table ip t {\n chain c { accept; }\n}");
+    let copied = |first: &str| {
+        // SAFETY: the child has one thread, and never returns from here.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            let until = Instant::now() + Duration::from_secs(5);
+            let host = super::firewall::Rules::of_this_network(until);
+            // SAFETY: a plain call with an integer.
+            let alone = unsafe { libc::unshare(libc::CLONE_NEWNET) } == 0;
+            let mut made = Command::new("nft");
+            made.args(["add", "table", "ip", first]);
+            let status = match host {
+                Ok(host) if alone && made.status().is_ok_and(|s| s.success()) => {
+                    match host.put_into_this_network(until) {
+                        Ok(()) => 10,
+                        Err(why) if why.0 == reason::FIREWALL_NOT_COPIED => 11,
+                        Err(_) => 12,
+                    }
+                }
+                _ => 13,
+            };
+            // SAFETY: ends the child.
+            unsafe { libc::_exit(status) };
+        }
+        let mut status = 0;
+        // SAFETY: `status` is valid for the call.
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        libc::WEXITSTATUS(status)
+    };
+    // The table that is in the rules too makes no difference.
+    assert_eq!(copied("t"), 10);
+    assert_eq!(copied("another"), 11);
+}
+
+#[test]
+#[ignore = "needs the host of scripts/read-helper-test.sh"]
+fn e2e_rules_of_the_older_kind_are_mentioned() {
+    let lab = Lab::new();
+    let _none = rules("");
+    let older = super::firewall::OLDER_RULES;
+    // Once there they stay, so the tests before may have made some.
+    if !super::firewall::older_rules() {
+        assert!(!lab.says("firewall", NFT).err.contains(older));
+    }
+    if !Command::new("iptables-legacy")
+        .args(["-S", "INPUT"])
+        .status()
+        .unwrap()
+        .success()
+    {
+        println!("NOT TESTED: this kernel does not know iptables-legacy");
+        return;
+    }
+    let a = lab.says("firewall", NFT);
+    assert!(a.ran() && a.err.starts_with(older), "{}", a.err);
+    // It is nothing of the other powers'.
+    assert!(!lab.says("sockets", "/usr/bin/ss -lnt").err.contains(older));
+}
+
+#[test]
+#[ignore = "needs the host of scripts/read-helper-test.sh"]
+fn e2e_firewall_rules_that_name_a_device() {
+    let lab = Lab::new();
+    let index = sh("cat /sys/class/net/eth0/ifindex");
+    // By its number: the copy has no such device, so it has no name.
+    let _all = rules("table ip t {\n chain c { iif \"eth0\" accept; iif \"lo\" drop; }\n}");
+    let a = lab.says("firewall", NFT);
+    assert!(
+        a.out.contains(&format!("iif {index} accept")),
+        "{}{}",
+        a.out,
+        a.err
+    );
+    assert!(a.out.contains("iif \"lo\" drop"));
+    // Bound to one: all of it is shown, or nothing.
+    for (what, text) in [
+        (
+            "a chain of a device",
+            "table netdev t {\n chain c { type filter hook ingress device eth0 priority 0; drop; }\n}",
+        ),
+        (
+            "a flowtable",
+            "table ip t {\n flowtable f { hook ingress priority 0; devices = { eth0 }; }\n \
+             chain c { type filter hook forward priority 0; ip protocol tcp flow add @f; }\n}",
+        ),
+    ] {
+        let text = format!("{text}\ntable ip other {{\n chain c {{ accept; }}\n}}");
+        let Some(_all) = rules_if_known(what, &text) else {
+            continue;
+        };
+        let a = lab.says("firewall", NFT);
+        if a.ran() {
+            assert_eq!(a.out.trim(), sh("nft list ruleset"));
+        } else {
+            assert_eq!(a.refused(), Some(reason::FIREWALL_NOT_COPIED));
+            assert!(a.out.is_empty());
+        }
+        println!("{what}: {}", a.first.split(' ').next().unwrap_or_default());
+    }
+}
+
+/// Every set and every rule has the same number. They are listed one after
+/// another, so a list put together from two states of the host has both.
+#[test]
+#[ignore = "needs the host of scripts/read-helper-test.sh"]
+fn e2e_firewall_rules_that_change_while_they_are_read() {
+    let lab = Lab::new();
+    let _none = rules("");
+    for n in 1..=2 {
+        let mut text = String::from("flush ruleset\ntable ip a {\n");
+        for set in 0..100 {
+            text += &format!("set s{set} {{ type mark; elements = {{ 0x7{n} }}; }}\n");
+        }
+        text += &format!(
+            "chain c {{ {} }}\n}}\n",
+            format!("meta mark 0x7{n} accept;").repeat(100)
+        );
+        put(&format!("/tmp/state{n}"), text.as_bytes(), 0o600);
+    }
+    let mut changes = Command::new("sh")
+        .args([
+            "-c",
+            "while :; do nft -f /tmp/state1; nft -f /tmp/state2; sleep 0.01; done",
+        ])
+        .spawn()
+        .unwrap();
+    let (mut shown, mut refused, mut mixed) = (0, 0, 0);
+    let until = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < until && shown < 60 {
+        let a = lab.says("firewall", NFT);
+        if !a.ran() {
+            assert_eq!(a.refused(), Some(reason::FIREWALL_CHANGING));
+            refused += 1;
+            continue;
+        }
+        let count = |n: u32| a.out.matches(&format!("0x0000007{n}")).count();
+        match (count(1), count(2)) {
+            (200, 0) | (0, 200) => shown += 1,
+            _ => mixed += 1,
+        }
+    }
+    let _ = changes.kill();
+    let _ = changes.wait();
+    println!("while the rules changed: {shown} shown, {refused} refused");
+    assert_eq!(mixed, 0);
+    assert!(shown > 0);
+}
+
+#[test]
+#[ignore = "needs the host of scripts/read-helper-test.sh"]
+fn e2e_the_firewall_itself_is_out_of_reach() {
+    use Layer::{Capabilities as Caps, Net, Seccomp, User};
+
+    let lab = Lab::new();
+    let _none = rules("table ip mine {\n chain c { accept; }\n}");
+    // With its own network the attacker changes the copy, and is told that it
+    // worked. What counts is the host.
+    lab.define_attack_with("firewall", "firewall-table");
+    let reached = |off: &[Layer]| {
+        let a = lab.without(off);
+        assert!(a.ran(), "{} {}", a.first, a.err);
+        let there = sh("nft list tables").contains("attacked");
+        if there {
+            sh("nft delete table inet attacked");
+        }
+        there
+    };
+    assert!(reached(&[Net, User]), "the test is no good");
+    for off in [&[][..], &[Net], &[User]] {
+        assert!(!reached(off), "{off:?}");
+    }
+    assert_eq!(sh("nft list tables"), "table ip mine");
+
+    // The kernel's one list of fingerprints: the network does not stop it.
+    let known = Command::new(ATTACK).arg("fingerprint").output().unwrap();
+    if !known.status.success() {
+        println!("NOT TESTED: this kernel has no list of fingerprints");
+        return;
+    }
+    sh(&format!("{ATTACK} fingerprint-gone"));
+    lab.define_attack_with("firewall", "fingerprint");
+    let works = |off: &[Layer]| {
+        let worked = lab.got(&lab.without(off));
+        if worked {
+            sh(&format!("{ATTACK} fingerprint-gone"));
+        }
+        worked
+    };
+    assert!(works(&[User]), "the test is no good");
+    assert!(!works(&[]));
+    // The other powers do not have the capability, or the socket.
+    for power in ["", "sockets", "kernel-log"] {
+        lab.define_attack_with(power, "fingerprint");
+        assert!(works(&[Seccomp, Caps]), "{power}: the test is no good");
+        for off in [&[][..], &[Seccomp], &[Caps]] {
+            assert!(!works(off), "{power} {off:?}");
+        }
+    }
 }

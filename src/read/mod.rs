@@ -6,11 +6,13 @@
 //! * [`run`]: one call, in order.
 //! * [`defn`]: the definition of a read.
 //! * [`files`]: which files of the host the view shows.
+//! * [`firewall`]: the host's firewall rules, and a copy of them.
 //! * [`view`]: the view, and the command in it.
 //! * [`seccomp`]: the system calls the command may make.
 
 pub(crate) mod defn;
 pub(crate) mod files;
+pub(crate) mod firewall;
 pub(crate) mod run;
 pub(crate) mod seccomp;
 pub(crate) mod sys;
@@ -67,8 +69,6 @@ pub(crate) mod reason {
     pub const DEFINITION_INVALID: &str = "definition_invalid";
     /// The ticket's choices are not ones the definition offers.
     pub const CHOICE_NOT_OFFERED: &str = "choice_not_offered";
-    /// The definition asks for a power this version does not have.
-    pub const POWER_UNSUPPORTED: &str = "power_unsupported";
     /// Ferrowarden or a vault runs on this host.
     pub const VAULT_ON_HOST: &str = "vault_on_host";
     pub const TICKET_EXPIRED: &str = "ticket_expired";
@@ -89,6 +89,11 @@ pub(crate) mod reason {
     pub const TREE_TOO_BIG: &str = "tree_too_big";
     /// Something on the host could not be read or understood.
     pub const HOST_UNREADABLE: &str = "host_unreadable";
+    /// The host's firewall rules kept changing while they were read.
+    pub const FIREWALL_CHANGING: &str = "firewall_changing";
+    /// Some of the host's firewall rules cannot be read or copied, so no part
+    /// of them is shown.
+    pub const FIREWALL_NOT_COPIED: &str = "firewall_not_copied";
     /// A layer of the view could not be made.
     pub const VIEW_FAILED: &str = "view_failed";
     pub const COMMAND_NOT_STARTED: &str = "command_not_started";
@@ -103,6 +108,9 @@ pub(crate) enum Layer {
     Root,
     Pid,
     Net,
+    /// With the power `firewall`: the command's capabilities are those of a
+    /// user namespace of its own, and reach nothing that belongs to the host.
+    User,
     Ipc,
     Landlock,
     Seccomp,

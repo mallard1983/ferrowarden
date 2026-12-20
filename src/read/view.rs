@@ -19,7 +19,9 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use super::defn::Power;
 use super::files::{Show, LIB_DIRS};
+use super::firewall::{self, Rules};
 use super::{reason, refuse, seccomp, sys, Ended, Layer, Layers, Refusal};
 use crate::install::fsx::{self, errno, fstat};
 use crate::landlock::{Access, Domain};
@@ -34,6 +36,8 @@ const ENVIRONMENT: &[&CStr] = &[c"LANG=C.UTF-8", c"PATH=/usr/bin:/bin"];
 
 /// `CAP_DAC_OVERRIDE`: to read what is another user's.
 const CAP_DAC_OVERRIDE: u32 = 1;
+const CAP_NET_ADMIN: u32 = 12;
+const CAP_SYSLOG: u32 = 34;
 
 fn failed<E>(_: E) -> Refusal {
     Refusal(reason::VIEW_FAILED)
@@ -70,15 +74,18 @@ fn mount(
 }
 
 /// Gives the process mounts of its own, which no change on the host reaches
-/// and which reach no one, and its children the other namespaces.
-pub(crate) fn enter_namespaces(layers: &Layers) -> Result<(), Refusal> {
+/// and which reach no one, and its children the other namespaces. The network
+/// stays the host's for the power `sockets`, which is about that one, and for
+/// `firewall` the command makes its own ([`own_network`]).
+pub(crate) fn enter_namespaces(layers: &Layers, power: Option<Power>) -> Result<(), Refusal> {
+    let hosts_network = matches!(power, Some(Power::Sockets | Power::Firewall));
     let mut flags = libc::CLONE_NEWNS | libc::CLONE_NEWUTS;
     for (layer, flag) in [
         (Layer::Pid, libc::CLONE_NEWPID),
         (Layer::Net, libc::CLONE_NEWNET),
         (Layer::Ipc, libc::CLONE_NEWIPC),
     ] {
-        if layers.on(layer) {
+        if layers.on(layer) && !(layer == Layer::Net && hosts_network) {
             flags |= flag;
         }
     }
@@ -95,11 +102,16 @@ pub(crate) struct View<'a> {
     /// What is in it, for Landlock: the second boundary has its own list.
     shown: BTreeMap<String, Access>,
     layers: &'a Layers,
+    power: Option<Power>,
 }
 
 impl<'a> View<'a> {
     /// An empty one, mounted at `base`, a directory of root's alone.
-    pub(crate) fn new(base: &Path, layers: &'a Layers) -> Result<Self, Refusal> {
+    pub(crate) fn new(
+        base: &Path,
+        layers: &'a Layers,
+        power: Option<Power>,
+    ) -> Result<Self, Refusal> {
         let at = CString::new(base.as_os_str().as_bytes()).map_err(failed)?;
         mount(
             Some(c"ferrowarden-read"),
@@ -116,6 +128,7 @@ impl<'a> View<'a> {
             root,
             shown: BTreeMap::new(),
             layers,
+            power,
         };
         view.dir("/proc")?;
         view.null()?;
@@ -275,29 +288,36 @@ fn exit_code(status: libc::c_int) -> i32 {
 const NO_VIEW: u8 = 1;
 const NO_COMMAND: u8 = 2;
 
-/// Runs `argv` in the view, for at most `limit`. `started` is written to
-/// `out` once the command runs, before any of its output. An `Err`
-/// means that it did not start.
+/// Runs `argv` in the view, for at most `limit`. `outputs` are the caller's
+/// stdout and stderr, each with what is written to it once the command runs,
+/// before any of its output. An `Err`
+/// means that it did not start. `rules` are the host's, for the power
+/// `firewall`.
 pub(crate) fn run(
     view: View<'_>,
     argv: &[String],
+    rules: Option<&Rules>,
     limit: Duration,
-    started: &[u8],
-    out: RawFd,
-    err: RawFd,
+    outputs: [(&[u8], RawFd); 2],
 ) -> Result<Ended, Refusal> {
     let argv: Vec<CString> = argv
         .iter()
         .map(|a| CString::new(a.as_str()))
         .collect::<Result<_, _>>()
         .map_err(failed)?;
-    let filter = seccomp::filter();
+    let filter = seccomp::filter(view.power);
     let (out_read, out_write) = pipe()?;
     let (err_read, err_write) = pipe()?;
     // Closed by the `execve` that succeeds; a byte on it is a failure.
     let (fault_read, fault_write) = pipe()?;
     // Never written to: it ends when the helper does.
     let (helper_read, helper_write) = pipe()?;
+    // For a command with a network of its own: it says that it has one, and
+    // waits for the word that the rules are in it.
+    let (made_read, made_write) = pipe()?;
+    let (go_read, go_write) = pipe()?;
+    let own_network = view.power == Some(Power::Firewall)
+        && (view.layers.on(Layer::Net) || view.layers.on(Layer::User));
 
     // SAFETY: the process has one thread, so the child can do anything.
     let pid = unsafe { libc::fork() };
@@ -305,11 +325,12 @@ pub(crate) fn run(
         return refuse(reason::VIEW_FAILED);
     }
     if pid == 0 {
-        drop(helper_write);
+        drop((helper_write, go_write));
         let fds = ChildFds {
             out: out_write,
             err: err_write,
             helper: helper_read,
+            network: own_network.then_some((made_write, go_read)),
         };
         let fault = match become_command(&view, &filter, &fds, &argv) {
             Ok(never) => match never {},
@@ -321,12 +342,23 @@ pub(crate) fn run(
         unsafe { libc::_exit(127) };
     }
     drop((out_write, err_write, fault_write, helper_read));
+    drop((made_write, go_read));
+    if own_network {
+        let rules = rules.ok_or(Refusal(reason::VIEW_FAILED));
+        let filled = rules.and_then(|rules| fill_network(pid, &made_read, rules, &view));
+        if let Err(refusal) = filled {
+            end(pid, Instant::now());
+            return Err(refusal);
+        }
+        // It may have ended already, which `fault` tells.
+        let _ = File::from(go_write).write_all(&[1]);
+    }
 
     let until = Instant::now() + limit;
     let mut fault = Vec::new();
     let read = File::from(fault_read).read_to_end(&mut fault);
     let result = match (read, fault.as_slice()) {
-        (Ok(_), []) => Ok(hand_on(started, [(out_read, out), (err_read, err)], until)),
+        (Ok(_), []) => Ok(hand_on(outputs, [out_read, err_read], until)),
         (Ok(_), [NO_COMMAND]) => refuse(reason::COMMAND_NOT_STARTED),
         _ => refuse(reason::VIEW_FAILED),
     };
@@ -343,6 +375,83 @@ pub(crate) fn run(
         (Output::Whole, Some(status)) => Ended::Status(exit_code(status)),
         _ => Ended::CutShort,
     })
+}
+
+/// The child's part of a network of its own: makes it, and waits until
+/// [`fill_network`] has put the rules there.
+///
+/// It is made in a user namespace of its own as well. Some of what netfilter
+/// keeps is not of one network but of the whole kernel, such as the known
+/// fingerprints of operating systems, and the kernel lets whoever has
+/// `CAP_NET_ADMIN` change it from any network. In the new namespace the
+/// command has that capability over its own network, and over nothing else.
+fn own_network(made: &OwnedFd, go: &OwnedFd, layers: &Layers) -> Result<(), i32> {
+    let mut flags = 0;
+    for (layer, flag) in [
+        (Layer::User, libc::CLONE_NEWUSER),
+        (Layer::Net, libc::CLONE_NEWNET),
+    ] {
+        if layers.on(layer) {
+            flags |= flag;
+        }
+    }
+    let mut word = [1u8];
+    // SAFETY: plain calls; `word` is valid for its one byte. The read ends
+    // without one when the helper has ended.
+    unsafe {
+        rc(libc::unshare(flags))?;
+        if libc::write(made.as_raw_fd(), word.as_ptr().cast(), 1) != 1 {
+            return Err(errno());
+        }
+        match libc::read(go.as_raw_fd(), word.as_mut_ptr().cast(), 1) {
+            1 => Ok(()),
+            _ => Err(libc::ESRCH),
+        }
+    }
+}
+
+/// Every ID of the host as itself: the first inside, the first outside, and
+/// how many.
+const ALL_IDS: &[u8] = b"0 0 4294967295";
+
+/// The helper's part: gives the child's user namespace the IDs of the host,
+/// so that it can read what it could before, enters the child's network, and
+/// makes the rules there.
+fn fill_network(
+    pid: libc::pid_t,
+    made: &OwnedFd,
+    rules: &Rules,
+    view: &View<'_>,
+) -> Result<(), Refusal> {
+    let mut word = [0u8];
+    // SAFETY: `word` is valid for its one byte. Nothing comes when the child
+    // has ended.
+    if unsafe { libc::read(made.as_raw_fd(), word.as_mut_ptr().cast(), 1) } != 1 {
+        return refuse(reason::VIEW_FAILED);
+    }
+    // The child has not been waited for, so the number is still its own.
+    let child = PathBuf::from(format!("/proc/{pid}"));
+    if view.layers.on(Layer::User) {
+        for map in ["uid_map", "gid_map"] {
+            // In one write: the kernel takes no second one.
+            // data-inventory: read-helper-ids
+            let wrote = std::fs::OpenOptions::new()
+                .write(true)
+                .open(child.join(map))
+                .and_then(|mut file| file.write(ALL_IDS))
+                .map_err(failed)?;
+            if wrote != ALL_IDS.len() {
+                return refuse(reason::VIEW_FAILED);
+            }
+        }
+    }
+    if !view.layers.on(Layer::Net) {
+        return Ok(());
+    }
+    let network = File::open(child.join("ns/net")).map_err(failed)?;
+    // SAFETY: a plain call with a descriptor that is open.
+    rc(unsafe { libc::setns(network.as_raw_fd(), libc::CLONE_NEWNET) }).map_err(failed)?;
+    rules.put_into_this_network(Instant::now() + firewall::COPY_TIME)
 }
 
 /// What became of the command's output.
@@ -416,10 +525,13 @@ fn write_all(fd: RawFd, mut data: &[u8], until: Instant) -> Result<(), Output> {
 }
 
 /// Copies the two outputs until both are closed, `until`, or a write fails.
-fn hand_on(started: &[u8], pairs: [(OwnedFd, RawFd); 2], until: Instant) -> Output {
-    let mut open: Vec<(OwnedFd, RawFd)> = pairs.into_iter().collect();
-    if let Err(why) = write_all(open[0].1, started, until) {
-        return why;
+fn hand_on(outputs: [(&[u8], RawFd); 2], from: [OwnedFd; 2], until: Instant) -> Output {
+    let mut open: Vec<(OwnedFd, RawFd)> = Vec::new();
+    for (from, (first, to)) in from.into_iter().zip(outputs) {
+        if let Err(why) = write_all(to, first, until) {
+            return why;
+        }
+        open.push((from, to));
     }
     let mut buf = vec![0u8; 64 * 1024];
     while !open.is_empty() {
@@ -468,6 +580,7 @@ struct ChildFds {
     out: OwnedFd,
     err: OwnedFd,
     helper: OwnedFd,
+    network: Option<(OwnedFd, OwnedFd)>,
 }
 
 enum Stop {
@@ -499,6 +612,9 @@ fn become_command(
     let name = b"read";
     // SAFETY: `name` is valid for its length.
     rc(unsafe { libc::sethostname(name.as_ptr().cast(), name.len()) })?;
+    if let Some((made, go)) = &fds.network {
+        own_network(made, go, layers)?;
+    }
     if layers.on(Layer::Landlock) {
         let rules: Vec<(&Path, Access)> = view
             .shown
@@ -509,7 +625,7 @@ fn become_command(
         domain.enter()?;
     }
     limits(layers)?;
-    capabilities(layers)?;
+    capabilities(layers, view.power)?;
     // After the capabilities: a change of credentials may clear it.
     die_with_helper(&fds.helper)?;
     if layers.on(Layer::Seccomp) {
@@ -540,11 +656,18 @@ fn new_root(view: &View<'_>) -> Result<(), i32> {
         let proc_at = CString::new(view.base.join("proc").as_os_str().as_bytes())
             .map_err(|_| libc::EINVAL)?;
         // Only the processes: nothing of the kernel's that `/proc` also shows.
+        // Each of them shows its network, which is the host's for `sockets`,
+        // and some of those files can be written.
+        let read_only = if view.layers.on(Layer::ReadOnly) {
+            libc::MS_RDONLY
+        } else {
+            0
+        };
         mount(
             Some(c"proc"),
             &proc_at,
             Some(c"proc"),
-            quiet,
+            quiet | read_only,
             Some(c"subset=pid"),
         )?;
         // SAFETY: plain calls with NUL-terminated strings. With both names
@@ -638,9 +761,16 @@ struct CapData {
     inheritable: u32,
 }
 
-/// Root without its powers: every capability but `CAP_DAC_OVERRIDE` is gone,
-/// and from the bounding set too, so no program can bring one back.
-fn capabilities(layers: &Layers) -> Result<(), i32> {
+/// Root without its powers: every capability but `CAP_DAC_OVERRIDE` and the
+/// one of the read's power is gone, and from the bounding set too, so no
+/// program can bring one back.
+fn capabilities(layers: &Layers, power: Option<Power>) -> Result<(), i32> {
+    let own: u64 = match power {
+        Some(Power::KernelLog) => 1 << CAP_SYSLOG,
+        Some(Power::Firewall) => 1 << CAP_NET_ADMIN,
+        Some(Power::Sockets) | None => 0,
+    };
+    let kept = own | 1 << CAP_DAC_OVERRIDE;
     // SAFETY: plain calls with integers, and two structs of the layout the
     // kernel documents for version 3 of `capset`.
     unsafe {
@@ -661,7 +791,7 @@ fn capabilities(layers: &Layers) -> Result<(), i32> {
             0,
         ))?;
         for cap in 0..64 {
-            if cap == CAP_DAC_OVERRIDE {
+            if kept & (1 << cap) != 0 {
                 continue;
             }
             match rc(libc::prctl(libc::PR_CAPBSET_DROP, cap, 0, 0, 0)) {
@@ -675,19 +805,12 @@ fn capabilities(layers: &Layers) -> Result<(), i32> {
             version: 0x2008_0522,
             pid: 0,
         };
-        let only = 1u32 << CAP_DAC_OVERRIDE;
-        let data = [
-            CapData {
-                effective: only,
-                permitted: only,
-                inheritable: 0,
-            },
-            CapData {
-                effective: 0,
-                permitted: 0,
-                inheritable: 0,
-            },
-        ];
+        // The low half of the set, and the high one.
+        let data = [kept as u32, (kept >> 32) as u32].map(|half| CapData {
+            effective: half,
+            permitted: half,
+            inheritable: 0,
+        });
         rc(libc::syscall(libc::SYS_capset, &header, data.as_ptr()) as libc::c_int)
     }
 }

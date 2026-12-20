@@ -20,14 +20,16 @@
 //! 2. the ticket and the list (`bad_input`, the ticket's own reasons,
 //!    `list_mismatch`), that the ticket is for this host (`wrong_target`),
 //!    and the definition (`not_defined`, `definition_invalid`,
-//!    `wrong_target`, `choice_not_offered`, `power_unsupported`);
+//!    `wrong_target`, `choice_not_offered`);
 //! 3. that no vault runs here (`vault_on_host`);
 //! 4. the locks: the helper's own while it changes its state, and the host's
 //!    protected-file lock, shared, until the command has ended, so no
 //!    protected file is put anywhere meanwhile (`lock_busy`);
 //! 5. the clock floor, the ticket is spent, and its list becomes the
 //!    target's (`ticket_expired`, `ticket_spent`, `list_not_adopted`);
-//! 6. the view ([`super::files`], [`super::view`]), and the command.
+//! 6. for the power `firewall`, the host's rules ([`super::firewall`]:
+//!    `firewall_changing`, `firewall_not_copied`);
+//! 7. the view ([`super::files`], [`super::view`]), and the command.
 
 use std::os::fd::{OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
@@ -35,8 +37,9 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha384};
 
-use super::defn::{self, Definition};
+use super::defn::{self, Definition, Power};
 use super::files::{self, Guard, Walk};
+use super::firewall::{self, Rules};
 use super::view::{self, View};
 use super::{reason, refuse, Ended, Layers, Refusal};
 use crate::compose_list::{self, ProtectedList};
@@ -56,6 +59,8 @@ const _: () = assert!(
     INPUT_TIME.as_secs()
         + LOCK_TIME.as_secs()
         + files::WALK_TIME.as_secs()
+        // Read once, and copied once.
+        + 2 * firewall::COPY_TIME.as_secs()
         + view::COMMAND_TIME.as_secs()
         < CALL_MAX_SECS
 );
@@ -174,9 +179,6 @@ pub(crate) fn run(cfg: &Config, caller: &Caller) -> Result<Ended, Refusal> {
     let argv = definition
         .argv(&ticket.choices)
         .map_err(|()| Refusal(reason::CHOICE_NOT_OFFERED))?;
-    if definition.power.is_some() {
-        return refuse(reason::POWER_UNSUPPORTED);
-    }
     if files::vault_runs(&fs)? {
         return refuse(reason::VAULT_ON_HOST);
     }
@@ -197,7 +199,21 @@ pub(crate) fn run(cfg: &Config, caller: &Caller) -> Result<Ended, Refusal> {
     let base = cfg.state.join("view");
     fs.open_private_dir(&base, true).map_err(not_prepared)?;
 
-    view::enter_namespaces(&cfg.layers)?;
+    // In the host's network, where this process may list and change them. It
+    // only lists, and the command is given a copy.
+    let (rules, note) = match definition.power {
+        Some(Power::Firewall) => {
+            let until = Instant::now() + firewall::COPY_TIME;
+            let older = firewall::older_rules();
+            (
+                Some(Rules::of_this_network(until)?),
+                if older { firewall::OLDER_RULES } else { "" },
+            )
+        }
+        _ => (None, ""),
+    };
+
+    view::enter_namespaces(&cfg.layers, definition.power)?;
     // The mounts as this process has them now: they change no more.
     let mounts = fs
         .read_plain(Path::new("/proc/self/mountinfo"), mountinfo::MAX_BYTES)
@@ -206,7 +222,7 @@ pub(crate) fn run(cfg: &Config, caller: &Caller) -> Result<Ended, Refusal> {
         .and_then(|text| Mounts::parse(&text).ok())
         .ok_or(Refusal(reason::HOST_UNREADABLE))?;
     let guard = Guard::new(&lists, &written, &mounts, &cfg.layers)?;
-    let mut view = View::new(&base, &cfg.layers)?;
+    let mut view = View::new(&base, &cfg.layers, definition.power)?;
     let mut walk = Walk {
         guard: &guard,
         fs: &fs,
@@ -230,10 +246,12 @@ pub(crate) fn run(cfg: &Config, caller: &Caller) -> Result<Ended, Refusal> {
     view::run(
         view,
         &argv,
+        rules.as_ref(),
         cfg.command_time,
-        started.as_bytes(),
-        caller.out,
-        caller.err,
+        [
+            (started.as_bytes(), caller.out),
+            (note.as_bytes(), caller.err),
+        ],
     )
 }
 

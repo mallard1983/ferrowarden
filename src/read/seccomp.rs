@@ -6,12 +6,17 @@
 //! that can do without falls back (glibc does for `clone3`). A call by
 //! another architecture's numbers ends the program.
 //!
-//! Not on the list, and so out of reach: sockets, keyrings, `io_uring`,
+//! A power ([`Power`]) adds the few calls it is for: netlink sockets of the
+//! protocols it names and no others, or three questions about the kernel log.
+//!
+//! Not on the list, and so out of reach: all other sockets, keyrings, `io_uring`,
 //! `bpf`, `ptrace` and the memory of other processes, mounts, namespaces,
-//! file handles, System V and POSIX shared memory, the kernel log, modules,
+//! file handles, System V and POSIX shared memory, modules,
 //! and every call that makes, changes or removes a file.
 
 use libc::sock_filter;
+
+use super::defn::Power;
 
 #[cfg(target_arch = "x86_64")]
 const ARCH: u32 = 0xc000_003e;
@@ -24,6 +29,7 @@ const AT_NR: u32 = 0;
 const AT_ARCH: u32 = 4;
 const AT_ARG0: u32 = 16;
 const AT_ARG1: u32 = 24;
+const AT_ARG2: u32 = 32;
 
 const ALLOW: u32 = 0x7fff_0000;
 const KILL_PROCESS: u32 = 0x8000_0000;
@@ -215,6 +221,31 @@ const PRCTLS: &[u32] = &[
     0x5356_4d41,
 ];
 
+/// What a netlink socket is used with. The command has no other socket, and
+/// cannot make one: every descriptor it did not open itself is closed.
+const SOCKET_CALLS: &[libc::c_long] = &[
+    libc::SYS_bind,
+    libc::SYS_getsockname,
+    libc::SYS_getsockopt,
+    libc::SYS_setsockopt,
+    libc::SYS_sendto,
+    libc::SYS_sendmsg,
+    libc::SYS_recvfrom,
+    libc::SYS_recvmsg,
+];
+
+/// Links, addresses and routes; and the sockets of the network.
+const SOCKETS: &[u32] = &[libc::NETLINK_ROUTE as u32, libc::NETLINK_SOCK_DIAG as u32];
+
+/// The rules; and the links, because `nft` looks up the names of interfaces.
+/// Both are those of the call's own network.
+const FIREWALL: &[u32] = &[libc::NETLINK_ROUTE as u32, libc::NETLINK_NETFILTER as u32];
+
+/// What may be asked of the kernel log: to read all that is there, and two
+/// sizes. The other actions take messages away from the host's logger (2),
+/// clear the log (4, 5) or change what goes to the console (6 to 8).
+const LOG_ACTIONS: &[u32] = &[3, 9, 10];
+
 /// Every flag of `clone` that makes a namespace, but `CLONE_NEWTIME`, which
 /// `clone` has no room for (it is a part of the exit signal there).
 const NAMESPACES: u32 = (libc::CLONE_NEWNS
@@ -241,8 +272,22 @@ fn with_argument(out: &mut Vec<sock_filter>, call: libc::c_long, offset: u32, va
     out.push(op(RETURN, NOT_THERE, 0, 0));
 }
 
-/// The filter.
-pub(crate) fn filter() -> Vec<sock_filter> {
+/// Allows `socket` for netlink with one of `protocols`.
+fn netlink(out: &mut Vec<sock_filter>, protocols: &[u32]) {
+    let refusal = 2 * protocols.len() as u8;
+    out.push(op(IF_EQ, libc::SYS_socket as u32, 0, refusal + 4));
+    out.push(op(LOAD, AT_ARG0, 0, 0));
+    out.push(op(IF_EQ, libc::AF_NETLINK as u32, 0, refusal + 1));
+    out.push(op(LOAD, AT_ARG2, 0, 0));
+    for protocol in protocols {
+        out.push(op(IF_EQ, *protocol, 0, 1));
+        out.push(op(RETURN, ALLOW, 0, 0));
+    }
+    out.push(op(RETURN, NOT_THERE, 0, 0));
+}
+
+/// The filter of a command with `power`.
+pub(crate) fn filter(power: Option<Power>) -> Vec<sock_filter> {
     let mut out = vec![
         op(LOAD, AT_ARCH, 0, 0),
         op(IF_EQ, ARCH, 1, 0),
@@ -253,12 +298,28 @@ pub(crate) fn filter() -> Vec<sock_filter> {
         op(IF_GE, 0x4000_0000, 0, 1),
         op(RETURN, KILL_PROCESS, 0, 0),
     ];
-    for call in CALLS.iter().chain(OLDER) {
+    let protocols = match power {
+        Some(Power::Sockets) => SOCKETS,
+        Some(Power::Firewall) => FIREWALL,
+        Some(Power::KernelLog) | None => &[],
+    };
+    let more = if protocols.is_empty() {
+        &[]
+    } else {
+        SOCKET_CALLS
+    };
+    for call in CALLS.iter().chain(OLDER).chain(more) {
         out.push(op(IF_EQ, *call as u32, 0, 1));
         out.push(op(RETURN, ALLOW, 0, 0));
     }
     with_argument(&mut out, libc::SYS_ioctl, AT_ARG1, IOCTLS);
     with_argument(&mut out, libc::SYS_prctl, AT_ARG0, PRCTLS);
+    if !protocols.is_empty() {
+        netlink(&mut out, protocols);
+    }
+    if power == Some(Power::KernelLog) {
+        with_argument(&mut out, libc::SYS_syslog, AT_ARG0, LOG_ACTIONS);
+    }
     // `clone`, for a new process or thread in the same namespaces.
     out.push(op(IF_EQ, libc::SYS_clone as u32, 0, 3));
     out.push(op(LOAD, AT_ARG0, 0, 0));
@@ -297,7 +358,7 @@ mod tests {
     use super::*;
 
     /// What the filter answers: the few instructions it uses, interpreted.
-    fn answer(filter: &[sock_filter], arch: u32, nr: libc::c_long, args: [u32; 2]) -> u32 {
+    fn answer(filter: &[sock_filter], arch: u32, nr: libc::c_long, args: [u32; 3]) -> u32 {
         let mut a = 0;
         let mut pc = 0;
         loop {
@@ -311,6 +372,7 @@ mod tests {
                         AT_ARCH => arch,
                         AT_ARG0 => args[0],
                         AT_ARG1 => args[1],
+                        AT_ARG2 => args[2],
                         other => panic!("a load of offset {other}"),
                     }
                 }
@@ -324,8 +386,15 @@ mod tests {
     }
 
     fn here(nr: libc::c_long, args: [u32; 2]) -> u32 {
-        answer(&filter(), ARCH, nr, args)
+        answer(&filter(None), ARCH, nr, [args[0], args[1], 0])
     }
+
+    const POWERS: [Option<Power>; 4] = [
+        None,
+        Some(Power::Sockets),
+        Some(Power::KernelLog),
+        Some(Power::Firewall),
+    ];
 
     #[test]
     fn every_listed_call_is_allowed_and_no_other() {
@@ -393,7 +462,57 @@ mod tests {
             libc::SYS_userfaultfd,
             libc::SYS_seccomp,
         ] {
-            assert_eq!(here(nr, [0, 0]), NOT_THERE, "call {nr}");
+            for power in POWERS {
+                // These two are judged by their arguments.
+                let mine = match power {
+                    Some(Power::KernelLog) => nr == libc::SYS_syslog,
+                    // `connect` stays out, though a netlink socket has it.
+                    Some(_) => nr == libc::SYS_socket,
+                    None => false,
+                };
+                if !mine {
+                    let got = answer(&filter(power), ARCH, nr, [0; 3]);
+                    assert_eq!(got, NOT_THERE, "call {nr} with {power:?}");
+                }
+            }
+        }
+    }
+
+    /// What each power allows, and that it allows nothing else that the plain
+    /// view does not.
+    #[test]
+    fn a_power_adds_its_own_calls_alone() {
+        for power in POWERS {
+            let f = filter(power);
+            let protocols: &[u32] = match power {
+                Some(Power::Sockets) => &[0, 4],
+                Some(Power::Firewall) => &[0, 12],
+                _ => &[],
+            };
+            for family in 0..50 {
+                for protocol in 0..40 {
+                    let netlink = family == libc::AF_NETLINK as u32;
+                    let want = netlink && protocols.contains(&protocol);
+                    for kind in [libc::SOCK_RAW, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC] {
+                        let args = [family, kind as u32, protocol];
+                        let got = answer(&f, ARCH, libc::SYS_socket, args) == ALLOW;
+                        assert_eq!(got, want, "{power:?}: {args:?}");
+                    }
+                }
+            }
+            for action in 0..20 {
+                let want = power == Some(Power::KernelLog) && [3, 9, 10].contains(&action);
+                let got = answer(&f, ARCH, libc::SYS_syslog, [action, 0, 0]) == ALLOW;
+                assert_eq!(got, want, "{power:?}: the log, {action}");
+            }
+            for nr in 0..1000 {
+                if [libc::SYS_socket, libc::SYS_syslog].contains(&nr) {
+                    continue;
+                }
+                let added = !protocols.is_empty() && SOCKET_CALLS.contains(&nr);
+                let want = if added { ALLOW } else { here(nr, [0, 0]) };
+                assert_eq!(answer(&f, ARCH, nr, [0; 3]), want, "{power:?}: call {nr}");
+            }
         }
     }
 
@@ -431,13 +550,13 @@ mod tests {
 
     #[test]
     fn other_numbers_end_the_program() {
-        let f = filter();
+        let f = filter(None);
         assert_eq!(
-            answer(&f, 0x4000_0003, libc::SYS_read, [0, 0]),
+            answer(&f, 0x4000_0003, libc::SYS_read, [0; 3]),
             KILL_PROCESS
         );
         assert_eq!(
-            answer(&f, ARCH, 0x4000_0000 + libc::SYS_read, [0, 0]),
+            answer(&f, ARCH, 0x4000_0000 + libc::SYS_read, [0; 3]),
             KILL_PROCESS
         );
     }
