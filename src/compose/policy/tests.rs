@@ -722,6 +722,24 @@ fn cases() -> Vec<Case> {
         case("network called host", Some(NETWORK_NAME), |t| {
             t.put("/networks", "h", json!({"name": "host", "external": true}))
         }),
+        case("network by its id", Some(NETWORK_NAME), |t| {
+            let id = "0a1b2c3d4e5f".repeat(5) + "0a1b";
+            t.put("/networks", "h", json!({"name": id, "external": true}))
+        }),
+        case("network by a short id", Some(NETWORK_NAME), |t| {
+            t.put(
+                "/networks",
+                "h",
+                json!({"name": "0a1b2c3d4e5f", "external": true}),
+            )
+        }),
+        case("network with a name like a word in hex", None, |t| {
+            t.put(
+                "/networks",
+                "h",
+                json!({"name": "facade", "external": true}),
+            )
+        }),
         case("network called container:x", Some(NETWORK_NAME), |t| {
             t.put(
                 "/networks",

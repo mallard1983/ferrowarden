@@ -682,6 +682,41 @@ fn e2e_a_protected_file_is_not_shown_under_any_name() {
     assert_eq!(lab.without(&[]).refused(), Some(reason::FILE_PROTECTED));
 }
 
+/// A protected path, or a directory no read may have, can be a link or go
+/// through one. One directory further down its inode tells nothing.
+#[test]
+#[ignore = "needs the host of scripts/read-helper-test.sh"]
+fn e2e_what_a_protected_link_leads_to_is_protected() {
+    let lab = Lab::new();
+    let none = protecting(&[]);
+    sh(&format!(
+        "mkdir -p /srv/keeper/deep /srv/alias && cp {KEY} /srv/keeper/deep/ && \
+         ln -s /srv/keeper /srv/link && mount --bind /srv/keeper /srv/alias"
+    ));
+    // The state of a container runtime, moved to another disk.
+    let state = "/var/lib/rancher";
+    for dir in ["/srv/keeper/deep", "/srv/alias/deep"] {
+        lab.define(&format!(
+            "target host-a\nrun {ATTACK} cat {dir}/key\nallow {dir}\n"
+        ));
+        let with = |list: &str| {
+            lab.make(&Call {
+                list: list.to_owned(),
+                ..lab.call()
+            })
+        };
+        assert!(lab.got(&with(&none)), "{dir}: nothing protects it yet");
+        for path in ["/srv/link", "/srv/link/deep", "/srv/link/deep/key"] {
+            let a = with(&protecting(&[path]));
+            assert_eq!(a.refused(), Some(reason::FILE_PROTECTED), "{dir} {path}");
+        }
+        sh(&format!("ln -s /srv/keeper {state}"));
+        let a = with(&none);
+        sh(&format!("rm {state}"));
+        assert_eq!(a.refused(), Some(reason::FILE_PROTECTED), "{dir} {state}");
+    }
+}
+
 #[test]
 #[ignore = "needs the host of scripts/read-helper-test.sh"]
 fn e2e_only_plain_files_of_the_directory_are_shown() {

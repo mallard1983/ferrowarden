@@ -44,7 +44,7 @@ data /srv/app-data
 | Line | How many | Meaning |
 |---|---|---|
 | `target <name>` | 1 or more | A Ferrowarden target, by its **name** (not its `host`, which is what `install.conf` names), whose tickets may act on the project |
-| `write-user <user>` | 0 or 1 | The one account besides root that may be able to change the project's files: a write target's run user, whose every change a person approved |
+| `write-user <user>` | 0 or 1 | The one account besides root that may be able to change the project's files: a write target's run user, whose every change a person approved. It may not own a directory above a bind source ([Bind mounts](#bind-mounts)) |
 | `directory <path>` | 1 | The project directory |
 | `compose <path>` | 1 | The compose file |
 | `include <path>` | any | Another compose file that it includes or extends |
@@ -114,7 +114,7 @@ The check is an allow-list at every level: a key, a type or a value that it does
 - **Images** are pinned by digest, `name@sha256:…` (`image_not_pinned`); `build` is refused.
 - **No way into another container or the host**: no `privileged`, added capabilities, devices, shared PID, IPC, network, UTS, user or cgroup namespace, host networking, `volumes_from`, other runtime, provider, lifecycle hook, Docker socket, added group, or security option besides `no-new-privileges`. A `sysctls` key must start with `net.`.
 - **Volumes** are the project's own, with Docker's `local` driver and no options. An external one, or one with a `name`, is refused.
-- **Networks** use the `bridge` driver and no driver options. An external network is allowed, but not one called `host` or `container:…`.
+- **Networks** use the `bridge` driver and no driver options. An external network is allowed, but not one called `host` or `container:…`, and not by its ID: a name of 12 or more hexadecimal digits is refused, because it can be the ID of the host's network (`network_name`).
 - **Secrets and configs** come from a registered `file`, or, for a config, from `content`.
 - **Logging** drivers are `json-file`, `local` and `none`, which keep the output on the host (`logging_driver`). A service that names none gets the default of the Docker daemon, so where that is another driver every service must name one of these.
 - `container_name` may not look like Ferrowarden or a vault, and a project may not set a label that starts with `com.docker.compose.` or `dev.ferrowarden.` (`label_reserved`).
@@ -142,12 +142,24 @@ The search finds a value as it is. One that the project's author encodes, or wri
 
 ### Bind mounts
 
-A source must exist, lie under one of the registration's roots (`mount_outside_roots`), and be reached through directories that only root and the write user can change, with no link on the way (`mount_source_unsafe`). It may not
+A source must exist (`mount_source_missing`), lie under one of the registration's roots (`mount_outside_roots`), and be reached with no link on the way (`mount_source_unsafe`).
 
-- be, hold or lie in a protected path, under any name that the host's mounts give it (`mount_protected`), nor a system directory or one of the helper's own (`mount_system`);
+**Every directory above a source must be root's, and nobody else may be able to change it: not by its owner, its mode or an ACL** (`mount_parent_not_root`). That goes for the write user too. Docker opens the source by its name and follows a link, at every start, so whoever can change a directory above it could put a link to `/` there. The source itself may belong to the write user, and what is in it: only its name must be out of reach. With `root /srv/app/conf` and a bind of `/srv/app/conf/html`, `/srv`, `/srv/app` and `/srv/app/conf` must be root's.
+
+**v0.5.0 let the write user own those directories.** If it does on your host, change the layout before you install a later version, because the first call or recheck after that removes the containers of such a project:
+
+1. Find who owns what is above each source: `namei -l /srv/app/conf/html`.
+2. Give those directories to root, writable by nobody else: `chown root:root /srv/app /srv/app/conf && chmod 0755 /srv/app /srv/app/conf`. Look for links there that you didn't make.
+3. The write user can keep its files, such as `compose.yml`, and the sources themselves. In a directory that is root's it can change a file, but can't make one or rename another over it. A tool that replaces files that way needs a directory of its own for the inputs, with no bind source below it.
+
+If the containers are gone already, do the same and run `up`.
+
+A source may not
+
+- be, hold or lie in a protected path, under any name that the host's mounts give it (`mount_protected`), nor a system directory or one of the helper's own (`mount_system`). A path that goes through a link counts where it leads too: with `/home` a link to `/srv/home`, no source may be in `/srv/home`. A pattern with a wildcard is only matched against names, so write it for the real path;
 - be named by a systemd unit, a cron entry or a sudoers entry (`mount_run_by_system`). This is a search for the path in those files, so a comment counts;
-- lie inside a directory that another mount lets a container write to (`mount_in_writable_mount`): a process there could put a link in its place;
-- hold a registered input, of this project or another, unless it is read-only (`mount_covers_input`). `up` is refused with the same reason while a container of another project, running or stopped, can write to one of this project's inputs;
+- lie inside a directory that another mount lets a container write to (`mount_in_writable_mount`): a process there could put a link in its place. Every container that is there counts, running or stopped: those of other projects, and those of this project's earlier versions, which run on until Compose has replaced them (an `up` that was cut short can leave some too). So a version that binds a directory inside one the running version can write to, or that can write to one that holds a directory the running version binds, is refused until a `down`. A version that keeps the directories of the last one isn't;
+- hold a registered input, of this project or another, unless it is read-only (`mount_covers_input`). `up` is refused with the same reason while a container of another project or of an earlier version of this one, running or stopped, can write to one of this project's inputs;
 - hold anything that a run user other than the write user can change (`mount_changeable_by_run_user`), or a socket, pipe or device (`mount_special_file`). To see that, the helper looks at every file in it, up to 200,000 in all (`mount_tree_too_big`);
 - be writable when it is not on a `nosuid` mount, or when any mount under it that the path reaches is not `nosuid` (`bind_not_nosuid`; a mount hidden under another, which a bind cannot show, does not count). A container that can write to a directory of the host can leave a program there that is set-user-ID root, or has a file capability. A run of `ferrowarden-exec` could not use it (every run is `no_new_privs`), but an operator's login or another service of the host could. On a `nosuid` mount the kernel ignores both. The helper reads the flag of the mount itself in `/proc/self/mountinfo` (an option of the file system does not count), for the mount the source is on, for every mount below it, and for every other name the host has for the same files: another mount of the same file system that shows them, such as the disk a `nosuid` bind was made from (a program left in `/srv/app/data` would run set-user-ID from `/mnt/disk/data` if `/mnt/disk` were mounted without the flag), where a walk reaches it. A read-only bind needs none. The flags are read at every call and every recheck; a remount without `nosuid` made between the check and the start of the containers, or between two rechecks, is found by the next recheck.
 
@@ -157,11 +169,12 @@ The look at every file (`mount_changeable_by_run_user`, `mount_special_file`, `m
 
 Before every action, and as a call of its own with `--recheck`, the helper looks at every generation that has containers, of every project. It removes the containers, running or stopped, of each one that would now be refused because
 
-- a protected path is now in, above or under one of its bind sources, or
+- a protected path, or what a link in one leads to, is now in, above or under one of its bind sources (so don't protect a path in a directory where someone you don't trust can make a link), or
 - the source of one of its writable binds, a mount under it, or another name of its files, is no longer `nosuid`, or
+- a bind source, or a directory above it, is a link now (`mount_source_unsafe`), or someone other than root can change a directory above it (`mount_parent_not_root`). Each source is walked to again without following a link. One that is gone is left alone, since only root could put something in its place, or
 - a file it was made from has become protected since, or is protected and no longer one that Ferrowarden wrote. This is judged by the host and port that the generation's own `up` or `pull` ticket named, which the generation records, and not by those of the ticket of the call that rechecks: one machine listed under two host names would otherwise lose a generation to a recheck made through the other name. A generation record without a host (made by a build from before this field) cannot be read, and is treated as any unreadable record is: nothing is removed by it, the call ends with the fault once the others are checked.
 
-So a change to the protected list reaches containers that already run. The generation stays until the next `up` or `down` (or, when its project is no longer registered, until the next recheck). A project that cannot be checked (`recheck_incomplete`, or another reason that says what is wrong) keeps its containers, and the call is refused once the other projects are checked. Their containers may have been removed by then; a refused call lists what it removed. A recheck does not look again at who can change the files in a mount: that was settled when the project came up.
+So a change to the protected list reaches containers that already run. The generation stays until the next `up` or `down` (or, when its project is no longer registered, until the next recheck). A project that cannot be checked (`recheck_incomplete`, or another reason that says what is wrong) keeps its containers, and the call is refused once the other projects are checked. Their containers may have been removed by then; a refused call lists what it removed. A recheck does not look again at who can change the files in a mount: that was settled when the project came up. A `start` or `restart` whose containers the recheck of the same call removed is refused with the reason it removed them for.
 
 **A file of a running project that becomes protected therefore takes the project down at the next call**, whether the operator lists it or `write-file` writes it for the first time. The containers were started with what was in the file before, which Ferrowarden may not know, and their services were not checked as ones that hold a secret. Its volumes stay. Bring it up again with `up`, which needs the file to be one that `write-file` wrote. Writing a new version of a file that was protected already removes nothing.
 

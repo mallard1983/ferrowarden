@@ -340,6 +340,66 @@ fn e2e_a_runtime_that_cannot_be_asked_refuses() {
     std::fs::remove_file(other).unwrap();
 }
 
+/// Any account can start a program that calls itself `dockerd` and name a file
+/// for it. Only a daemon of the host is believed, and its file is opened only
+/// when it is one that is kept.
+#[test]
+#[ignore = "needs the host of scripts/read-helper-test.sh"]
+fn e2e_only_the_hosts_own_daemon_names_a_configuration() {
+    let lab = Lab::new();
+    lab.define_attack(&format!("cat {LOG}"));
+    let judge = || lab.without(&[]).refused().map(str::to_owned);
+    let unknown = Some(reason::CONTAINERS_UNKNOWN.to_owned());
+    put("/srv/d/dockerd", b"#!/bin/sh\nsleep 600 & wait\n", 0o755);
+    put("/srv/d/good.json", b"{}", 0o644);
+    sh("mkfifo -m 0644 /srv/d/fifo");
+    // Started by `run`, with the configuration file `file`.
+    let daemon = |run: &[&str], file: &str| {
+        let mut words = run.to_vec();
+        words.extend(["/srv/d/dockerd", "--config-file", file]);
+        let child = Command::new(words[0])
+            .args(&words[1..])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let comm = format!("/proc/{}/comm", child.id());
+        let until = Instant::now() + Duration::from_secs(10);
+        while std::fs::read_to_string(&comm).unwrap() != "dockerd\n" {
+            assert!(Instant::now() < until, "the program did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        child
+    };
+    let end = |mut child: Child| {
+        // SAFETY: a plain call for the group the child leads.
+        unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+        child.wait().unwrap();
+    };
+    let root: &[&str] = &["env"];
+    let user: &[&str] = &[
+        "setpriv",
+        "--reuid",
+        "fwapp",
+        "--regid",
+        "fwapp",
+        "--clear-groups",
+    ];
+    let container: &[&str] = &["unshare", "--mount"];
+    for (run, file, expected) in [
+        (root, "/srv/d/good.json", None),
+        (root, "/srv/d/fifo", unknown.clone()),
+        (root, "/proc/kmsg", unknown.clone()),
+        (user, "/srv/d/good.json", unknown.clone()),
+        (container, "/srv/d/good.json", unknown.clone()),
+    ] {
+        let child = daemon(run, file);
+        let judged = judge();
+        end(child);
+        assert_eq!(judged, expected, "{run:?} {file}");
+    }
+    assert_eq!(judge(), None);
+}
+
 #[test]
 #[ignore = "needs the host of scripts/read-helper-test.sh"]
 fn e2e_what_a_users_own_runtime_says_takes_nothing_away() {

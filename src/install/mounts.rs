@@ -7,7 +7,9 @@
 //! For each runtime socket that exists: a Docker-API one (Docker, Podman) is
 //! asked, as root, for `GET /containers/json?all=1`, and every container's
 //! `Mounts[].Source` is compared with the path: a source that is the path or
-//! any directory above it (`/` included) covers it. A socket that exists but
+//! any directory above it (`/` included) covers it, and so is one that shows
+//! the path under another name: a directory of the host can be mounted in two
+//! places ([`super::mountinfo`]). A socket that exists but
 //! cannot be asked, and one that speaks gRPC only (containerd, CRI-O,
 //! BuildKit, cri-dockerd), cannot be listed, so the answer is "unknown" and
 //! the write is refused, unless the operator has said in `install.conf` that
@@ -55,7 +57,8 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 
 use super::daemons::{self, Declared};
-use super::fsx::Fs;
+use super::fsx::{leads_to, Fs};
+use super::mountinfo::{self, Mounts};
 use super::reason;
 use super::stores::{self, Stores};
 use crate::sockets::{parse_net_unix, NET_UNIX_MAX_BYTES, NET_UNIX_MAX_LINES};
@@ -196,16 +199,33 @@ fn lexically_covers(source: &str, dest: &str) -> bool {
     s.len() <= d.len() && s.iter().zip(&d).all(|(a, b)| a == b)
 }
 
-/// [`lexically_covers`], and the same for where `source` really leads (a
-/// symlink for a directory above the path is still that directory).
-fn covers(source: &str, dest: &str) -> bool {
-    if lexically_covers(source, dest) {
-        return true;
+/// Whether a container that has `source` mounted can see `dest`: by the name
+/// of `source`, by where it really leads (a symlink for a directory above the
+/// path is still that directory), and by any other name either has in the
+/// mount table. What cannot be told is "unknown".
+fn covers(mounts: &Mounts, source: &str, dest: &str) -> Result<bool, &'static str> {
+    if !source.starts_with('/') || lexically_covers(source, dest) {
+        return Ok(source.starts_with('/'));
     }
-    std::fs::canonicalize(source)
+    let named = format!("/{}", normal(source).join("/"));
+    // One that cannot be followed is judged by its name.
+    let real = leads_to(Path::new(source)).ok();
+    for at in std::iter::once(named).chain(real) {
+        if mounts.holds(&at, dest).ok_or(reason::MOUNTS_UNKNOWN)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The mount table of this process. One that cannot be read or is not
+/// understood is "unknown".
+fn mount_table(fs: &Fs, path: &Path) -> Result<Mounts, &'static str> {
+    fs.read_plain(path, mountinfo::MAX_BYTES)
         .ok()
-        .and_then(|p| p.to_str().map(str::to_owned))
-        .is_some_and(|real| lexically_covers(&real, dest))
+        .flatten()
+        .and_then(|text| Mounts::parse(&text).ok())
+        .ok_or(reason::MOUNTS_UNKNOWN)
 }
 
 fn exists(path: &Path) -> bool {
@@ -235,6 +255,7 @@ fn encode_segment(name: &str) -> String {
 /// One named volume of a container: is it a host directory that covers
 /// `dest`? See the module comment.
 fn check_volume(
+    mounts: &Mounts,
     socket: &Path,
     name: &str,
     dest: &str,
@@ -262,7 +283,7 @@ fn check_volume(
     // A bind-backed volume: its `device` is the host directory.
     match options.get("device") {
         Some(device) if device.starts_with('/') => {
-            if covers(device, dest) {
+            if covers(mounts, device, dest)? {
                 return Err(reason::PATH_IN_CONTAINER_MOUNT);
             }
             Ok(())
@@ -313,6 +334,7 @@ fn root_of(socket: &Path, peer: u32, deadline: Instant) -> Result<PathBuf, &'sta
 }
 
 fn check_docker(
+    mounts: &Mounts,
     socket: &Path,
     dest: &str,
     peer: u32,
@@ -335,8 +357,10 @@ fn check_docker(
     let mut volumes: Vec<String> = Vec::new();
     for c in containers.unwrap_or_default() {
         for m in c.mounts.unwrap_or_default() {
-            if m.source.as_deref().is_some_and(|s| covers(s, dest)) {
-                return Err(reason::PATH_IN_CONTAINER_MOUNT);
+            if let Some(source) = m.source {
+                if covers(mounts, &source, dest)? {
+                    return Err(reason::PATH_IN_CONTAINER_MOUNT);
+                }
             }
             if m.kind.as_deref() == Some("volume") {
                 // A volume without a name cannot be looked at.
@@ -348,7 +372,7 @@ fn check_docker(
         }
     }
     for name in &volumes {
-        check_volume(socket, name, dest, peer, deadline)?;
+        check_volume(mounts, socket, name, dest, peer, deadline)?;
     }
     Ok(())
 }
@@ -447,6 +471,7 @@ pub(super) fn check_all(
     group_install: bool,
     limit: Duration,
 ) -> Result<(), &'static str> {
+    let mounts = Mounts::parse(b"1 0 8:1 / / rw - ext4 x rw\n").unwrap();
     check_sockets(
         Instant::now() + limit,
         Stores::default(),
@@ -454,7 +479,7 @@ pub(super) fn check_all(
         found,
         declared,
         via_docker,
-        &mut |socket, by, until| check_docker(socket, dest, by, until),
+        &mut |socket, by, until| check_docker(&mounts, socket, dest, by, until),
         peer,
         group_install,
     )
@@ -589,6 +614,7 @@ pub(super) fn check_with(
 /// Where the installer looks for runtimes besides the fixed list.
 pub(super) struct Places<'a> {
     pub net_unix: &'a Path,
+    pub mountinfo: &'a Path,
     pub proc_root: &'a Path,
     pub daemon_json: &'a Path,
     /// Docker's data root when `daemon.json` sets none.
@@ -661,14 +687,16 @@ pub(super) fn check(
     group_install: bool,
     limit: Duration,
 ) -> Result<(), &'static str> {
+    let deadline = Instant::now() + limit;
+    let mounts = mount_table(fs, places.mountinfo)?;
     ask_all(
         fs,
         places,
         sockets,
-        &mut |socket, by, until| check_docker(socket, dest, by, until),
+        &mut |socket, by, until| check_docker(&mounts, socket, dest, by, until),
         peer,
         group_install,
-        Instant::now() + limit,
+        deadline,
     )
 }
 
@@ -859,8 +887,46 @@ mod tests {
         std::os::unix::fs::symlink(real.join("data"), real.join("link")).unwrap();
         let dest = format!("{}/data/app/f", real.display());
         let source = format!("{}/link", real.display());
-        assert!(covers(&source, &dest));
-        assert!(!covers(&source, "/elsewhere/f"));
+        let mounts = Mounts::parse(b"1 0 8:1 / / rw - ext4 x rw\n").unwrap();
+        assert_eq!(covers(&mounts, &source, &dest), Ok(true));
+        assert_eq!(covers(&mounts, &source, "/elsewhere/f"), Ok(false));
+    }
+
+    #[test]
+    fn a_source_that_shows_the_path_under_another_name_counts() {
+        let table = |lines: &str| {
+            Mounts::parse(format!("1 0 8:1 / / rw - ext4 x rw\n{lines}").as_bytes()).unwrap()
+        };
+        let dest = "/srv/app/f";
+        // The directory bound to another place.
+        let mounts = table("2 1 8:1 /srv/app /mnt/w rw - ext4 x rw\n");
+        for source in ["/mnt/w", "/mnt/w/", "/mnt", "/mnt/w/f", "/x/../mnt/w"] {
+            assert_eq!(covers(&mounts, source, dest), Ok(true), "{source}");
+        }
+        for source in ["/mnt/w/other", "/mnt/w2", "/srv/other", "a-volume", ""] {
+            assert_eq!(covers(&mounts, source, dest), Ok(false), "{source}");
+        }
+        // The other way round: it is the path that is in the second place.
+        let mounts = table("2 1 8:1 /data/app /srv/app rw - ext4 x rw\n");
+        assert_eq!(covers(&mounts, "/data", dest), Ok(true));
+        assert_eq!(covers(&mounts, "/data/app2", dest), Ok(false));
+        // The same path on another file system.
+        let mounts = table("2 1 8:2 /srv/app /mnt/w rw - ext4 y rw\n");
+        assert_eq!(covers(&mounts, "/mnt/w", dest), Ok(false));
+        // No one root: nothing can be told.
+        let mounts = Mounts::parse(b"1 0 8:1 / /srv rw - ext4 x rw\n").unwrap();
+        assert_eq!(covers(&mounts, "/mnt/w", dest), Err(reason::MOUNTS_UNKNOWN));
+        // The device of a volume is judged the same way.
+        let d = tempfile::tempdir().unwrap();
+        let sock = d.path().join("docker.sock");
+        let options = r#"{"type":"none","o":"bind","device":"/mnt/w"}"#;
+        let server = serve(&sock, 1, volume("local", options));
+        let mounts = table("2 1 8:1 /srv/app /mnt/w rw - ext4 x rw\n");
+        assert_eq!(
+            check_volume(&mounts, &sock, "v", dest, uid(), Instant::now() + T),
+            Err(reason::PATH_IN_CONTAINER_MOUNT)
+        );
+        server.join().unwrap();
     }
 
     #[test]
@@ -1103,6 +1169,7 @@ mod tests {
     fn places(net_unix: &str) -> Places<'_> {
         Places {
             net_unix: Path::new(net_unix),
+            mountinfo: Path::new("/proc/self/mountinfo"),
             proc_root: Path::new("/proc"),
             daemon_json: Path::new("/daemon.json"),
             docker_root: Path::new("/var/lib/docker"),
@@ -1133,7 +1200,9 @@ mod tests {
         let root = std::fs::canonicalize(d.path()).unwrap();
         std::fs::write(root.join(file), text).unwrap();
         std::fs::set_permissions(root.join(file), std::fs::Permissions::from_mode(0o644)).unwrap();
-        std::fs::create_dir_all(root.join("proc")).unwrap();
+        std::fs::create_dir_all(root.join("proc/self")).unwrap();
+        let table = "1 0 8:1 / / rw - ext4 x rw\n";
+        std::fs::write(root.join("proc/self/mountinfo"), table).unwrap();
         (d, Fs::new(root, uid()))
     }
 
