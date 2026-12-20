@@ -18,7 +18,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use serde_json::{json, Value};
 
 use super::age::decrypt::{decrypt, Identity};
-use super::review::{self, Origin, Record, Report, Segment, Verifier};
+use super::review::{self, ArchiveKey, Origin, Record, Report, Segment, Verifier};
 use super::s3;
 use crate::config::secrets::{load_secret, Both};
 
@@ -305,8 +305,8 @@ enum Source {
         path: PathBuf,
         day: Option<(i32, u32, u32)>,
     },
-    /// An archived object.
-    Archive { key: String, day: (i32, u32, u32) },
+    /// An archived object: its key, and what the key says.
+    Archive { key: String, named: ArchiveKey },
 }
 
 /// Every journal's segments by number, each with its copies; and the
@@ -428,24 +428,19 @@ async fn plan(args: &Args, archive: Option<&Archive>) -> Result<Plan, Fail> {
 
     if let Some(a) = archive {
         let under = format!("{}journal/", a.prefix);
-        let listing = a
-            .client
-            .list(&under, REQUEST_TIMEOUT)
-            .await
-            .map_err(|e| Fail::Read(format!("the archive cannot be listed: {e}")))?;
-        for object in listing {
+        for object in list(a, &under).await? {
             let Some(key) = review::parse_key(&a.prefix, &object.key) else {
                 plan.stray.push(object.key);
                 continue;
             };
             plan.journals
-                .entry(key.journal_id)
+                .entry(key.journal_id.clone())
                 .or_default()
                 .entry(key.seq)
                 .or_default()
                 .push(Source::Archive {
                     key: object.key,
-                    day: key.day,
+                    named: key,
                 });
         }
     }
@@ -466,9 +461,17 @@ async fn plan(args: &Args, archive: Option<&Archive>) -> Result<Plan, Fail> {
     Ok(plan)
 }
 
+/// The archive's objects whose key starts with `under`.
+async fn list(a: &Archive, under: &str) -> Result<Vec<s3::Object>, Fail> {
+    a.client
+        .list(under, REQUEST_TIMEOUT)
+        .await
+        .map_err(|e| Fail::Read(format!("the archive cannot be listed: {e}")))
+}
+
 /// Fetch and decrypt one archived object. One that does not decrypt is a
 /// copy that cannot be read (a problem of its journal), not a failure.
-async fn fetch(a: &Archive, seq: u64, key: &str, day: (i32, u32, u32)) -> Result<Segment, Fail> {
+async fn fetch(a: &Archive, key: &str, named: &ArchiveKey) -> Result<Segment, Fail> {
     let body = a
         .client
         .get(key, MAX_OBJECT, REQUEST_TIMEOUT)
@@ -479,10 +482,11 @@ async fn fetch(a: &Archive, seq: u64, key: &str, day: (i32, u32, u32)) -> Result
         Err(f) => (Vec::new(), Some(format!("cannot be decrypted: {f}"))),
     };
     Ok(Segment {
-        seq,
+        seq: named.seq,
         origin: Origin::Archive(key.to_string()),
         data,
-        key_day: Some(day),
+        key_day: Some(named.day),
+        key_hash: named.hash,
         unreadable,
     })
 }
@@ -505,9 +509,9 @@ async fn load(
     let mut copies = Vec::with_capacity(sources.len());
     for source in sources {
         match source {
-            Source::Archive { key, day } => {
+            Source::Archive { key, named } => {
                 let a = archive.expect("archive sources come from an archive");
-                copies.push(fetch(a, seq, key, *day).await?);
+                copies.push(fetch(a, key, named).await?);
             }
             Source::Local { path, day } => {
                 let read = std::fs::File::open(path).and_then(|f| {
@@ -527,27 +531,36 @@ async fn load(
                         origin: Origin::Local(path.display().to_string()),
                         data,
                         key_day: None,
+                        key_hash: None,
                         unreadable: None,
                     }),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                         // Archived and deleted since it was listed: its
-                        // copy is under the day of its first record.
+                        // copy is under the day of its first record, in a
+                        // name that ends in its hash.
                         let (Some(a), Some(day)) = (archive, day) else {
                             return Err(vanished(path));
                         };
-                        let key = format!(
-                            "{}journal/{journal_id}/{:04}/{:02}/{:02}/segment-{seq:020}.jsonl.age",
+                        let under = format!(
+                            "{}journal/{journal_id}/{:04}/{:02}/{:02}/segment-{seq:020}",
                             a.prefix, day.0, day.1, day.2
                         );
-                        if planned(&key) {
-                            continue;
+                        let mut there = false;
+                        for object in list(a, &under).await? {
+                            let Some(named) = review::parse_key(&a.prefix, &object.key)
+                                .filter(|_| object.key.starts_with(&under))
+                            else {
+                                continue;
+                            };
+                            there = true;
+                            if !planned(&object.key) {
+                                copies.push(fetch(a, &object.key, &named).await?);
+                            }
                         }
-                        match fetch(a, seq, &key, *day).await {
-                            Ok(copy) => copies.push(copy),
-                            // Not there, but another archived copy (under
-                            // another day, a problem of its own) is read.
-                            Err(_) if archived => {}
-                            Err(e) => return Err(e),
+                        // Not there, but another archived copy (under
+                        // another day, a problem of its own) is read.
+                        if !there && !archived {
+                            return Err(vanished(path));
                         }
                     }
                     Err(e) => {

@@ -50,6 +50,7 @@ fn segments(dir: &Path, archived: usize) -> Vec<Segment> {
                     seq,
                     origin: Origin::Archive(format!("journal/x/segment-{seq:020}.jsonl.age")),
                     key_day: Some(day_of(&data)),
+                    key_hash: Some(sha384(&data)),
                     data,
                     unreadable: None,
                 }
@@ -58,6 +59,7 @@ fn segments(dir: &Path, archived: usize) -> Vec<Segment> {
                     seq,
                     origin: Origin::Local(path.display().to_string()),
                     key_day: None,
+                    key_hash: None,
                     data,
                     unreadable: None,
                 }
@@ -322,9 +324,24 @@ fn archive_keys_are_read_strictly() {
         ArchiveKey {
             journal_id: "0a1b".into(),
             day: (2026, 12, 16),
-            seq: 42
+            seq: 42,
+            hash: None
         }
     );
+    let hash = crate::digest::hex(&sha384(b"x"));
+    let named = format!(
+        "ferrowarden/journal/0a1b/2026/12/16/segment-00000000000000000042-{hash}.jsonl.age"
+    );
+    let key = parse_key("ferrowarden/", &named).unwrap();
+    assert_eq!((key.seq, key.hash), (42, Some(sha384(b"x"))));
+    for bad in [
+        named.replace(&hash, &hash[1..]),
+        named.replace(&hash, &hash.to_ascii_uppercase()),
+        named.replace(&hash, ""),
+        named.replace("0042-", "0042_"),
+    ] {
+        assert_eq!(parse_key("ferrowarden/", &bad), None, "{bad}");
+    }
     for bad in [
         "ferrowarden/journal/0a1b/2026/12/16/segment-42.jsonl.age",
         "ferrowarden/journal/0a1b/2026/13/16/segment-00000000000000000042.jsonl.age",
@@ -337,6 +354,22 @@ fn archive_keys_are_read_strictly() {
     }
     assert_eq!(segment_seq("segment-00000000000000000007.jsonl"), Some(7));
     assert_eq!(segment_seq("segment-7.jsonl"), None);
+}
+
+#[tokio::test]
+async fn an_object_named_for_other_content_is_a_problem() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = journal(dir.path()).await;
+    let mut segs = segments(dir.path(), 4);
+    // As 0.5.0 named it, with no hash: nothing to compare.
+    segs[0].key_hash = None;
+    let (report, _) = verify(&id, segs.clone());
+    assert!(report.ok(), "{:?}", problems(&report));
+    segs[1].key_hash = segs[2].key_hash;
+    let (report, _) = verify(&id, segs);
+    assert!(problems(&report)
+        .iter()
+        .any(|p| p.contains("hash in the object's key")));
 }
 
 #[tokio::test]
@@ -433,6 +466,7 @@ fn the_highest_record_number_is_a_problem_not_a_panic() {
         origin: Origin::Local("x".into()),
         data: line.into_bytes(),
         key_day: None,
+        key_hash: None,
         unreadable: None,
     }];
     let (report, _) = verify("ab", segs);

@@ -284,14 +284,82 @@ async fn fake_store(objects: Vec<(String, Vec<u8>)>) -> crate::test_tls::TlsServ
     .await
 }
 
-/// The archive's key for a segment, dated by its first record.
+/// The archive's key for a segment, dated by its first record: with its
+/// hash, or for segment 0 without, as 0.5.0 named it.
 fn object_key(id: &str, seq: u64, data: &[u8]) -> String {
     let first: Value = serde_json::from_slice(data.split(|&b| b == b'\n').next().unwrap()).unwrap();
     let t: DateTime<Utc> = first["ts"].as_str().unwrap().parse().unwrap();
+    let hash = match seq {
+        0 => String::new(),
+        _ => format!("-{}", crate::digest::hex(&crate::digest::sha384(data))),
+    };
     format!(
-        "ferrowarden/journal/{id}/{}/segment-{seq:020}.jsonl.age",
+        "ferrowarden/journal/{id}/{}/segment-{seq:020}{hash}.jsonl.age",
         t.format("%Y/%m/%d")
     )
+}
+
+/// A segment the server archived and deleted after the directory was listed
+/// is read from the archive, whichever way its object is named; one that is
+/// not there is an error.
+#[tokio::test]
+async fn a_segment_archived_while_the_tool_runs_is_found_by_its_number() {
+    use crate::archive::age::{decrypt::Identity, encrypt};
+    let (dir, id) = journal_dir().await;
+    let seed = crate::test_values::random_bytes::<32>();
+    let recipient = Identity::from_seed(&seed).unwrap().recipient();
+    let list = crate::journal::list_segments(dir.path()).unwrap();
+    let mut objects = Vec::new();
+    let mut gone = Vec::new();
+    for (seq, path) in &list[..2] {
+        let data = std::fs::read(path).unwrap();
+        let (_, day) = open_note(&first_line(path).ok().flatten().unwrap());
+        let body = encrypt(std::slice::from_ref(&recipient), &data).unwrap();
+        objects.push((object_key(&id, *seq, &data), body));
+        gone.push((
+            *seq,
+            Source::Local {
+                path: path.clone(),
+                day,
+            },
+            data,
+        ));
+        std::fs::remove_file(path).unwrap();
+    }
+    let store = fake_store(objects).await;
+    let files = tempfile::tempdir().unwrap();
+    let ca = files.path().join("ca.pem");
+    std::fs::write(&ca, &store.ca_pem).unwrap();
+    let a = Archive {
+        client: s3::Client {
+            bucket: s3::Bucket {
+                endpoint: format!("https://localhost:{}", store.addr.port())
+                    .parse()
+                    .unwrap(),
+                region: "us-east-1".into(),
+                name: "audit".into(),
+                path_style: true,
+            },
+            credentials: s3::Credentials {
+                access_key_id: "reader".into(),
+                secret_access_key: zeroize::Zeroizing::new(crate::test_values::random_secret()),
+            },
+            http: s3::https_client(Some(&ca), crate::tls::Profile::default()).unwrap(),
+        },
+        prefix: "ferrowarden/".into(),
+        identities: vec![Identity::from_seed(&seed).unwrap()],
+    };
+    for (seq, source, data) in gone {
+        let copies = load(&id, seq, &[source], Some(&a)).await.ok().unwrap();
+        assert_eq!(copies.len(), 1);
+        assert!(copies[0].data == data);
+        assert_eq!(copies[0].key_hash.is_some(), seq != 0);
+    }
+    let missing = Source::Local {
+        path: dir.path().join("gone"),
+        day: Some((2026, 1, 1)),
+    };
+    assert!(load(&id, 999, &[missing], Some(&a)).await.is_err());
 }
 
 #[tokio::test]

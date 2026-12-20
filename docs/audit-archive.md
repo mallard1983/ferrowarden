@@ -72,12 +72,13 @@ Setting both the variable and its `_FILE` is an error. Each value must be printa
 One object per complete journal segment, at
 
 ```text
-{prefix}journal/{journal_id}/{yyyy}/{mm}/{dd}/segment-{seq:020}.jsonl.age
+{prefix}journal/{journal_id}/{yyyy}/{mm}/{dd}/segment-{seq:020}-{sha384}.jsonl.age
 ```
 
 - `journal_id` is 32 hex characters, made when the journal was first created and written in the note of every segment's first (`open`) record, so it survives restarts. It names this journal; a second Ferrowarden with its own journal has its own.
 - `yyyy/mm/dd` is the UTC date of the segment's first record.
 - `seq` is the number of the segment's first record, zero-padded to 20 digits, so a listing sorts in order.
+- `sha384` is the SHA-384 of the segment file, in hex (96 characters). Two different segments can't have the same name, even when they have the same number ([after a restore](#after-a-restore)). The name gives nothing of the content away: every segment holds hashes and random ids nobody can guess. Objects uploaded by 0.5.0 have no hash in their name; `ferrowarden audit` reads both.
 
 The body is the segment file, byte for byte, encrypted as an age v1 file to every recipient in the file.
 
@@ -85,7 +86,7 @@ The body is the segment file, byte for byte, encrypted as an age v1 file to ever
 
 - At start, and then every `upload_interval_secs`, Ferrowarden **ends the segment being written** if it holds more than its first (`open`) record, and starts a new one. A journal with nothing new in it is not rotated.
 - It then uploads every **complete** segment, **oldest first**. Each is read, encrypted in memory and put with `If-None-Match: *`, an `x-amz-checksum-sha256` the store checks before it keeps the object, and, under Object Lock, the compliance-mode headers. One upload may take up to 5 minutes.
-- A segment is **deleted from the disk only after** the store answered success, or answered `412 Precondition Failed`, which means an object is already under that key (an earlier upload whose answer was lost). Ferrowarden cannot check that object (the writer has no read access): the key holds the journal's random id and the segment's number, so only this journal makes it, but anyone holding the writer's credentials could place an object there first. The review tool (#35 part c) checks the chain across the stored objects, which shows such a substitution. The deletion is synced to the disk.
+- A segment is **deleted from the disk only after** the store answered success, or answered `412 Precondition Failed`, which means an object is already under that key (an earlier upload whose answer was lost). Ferrowarden can't read that object back (the writer has no read access), but the key holds the segment's own hash, so it was made for exactly this segment. Someone who holds the writer's credentials and has read the segment on the host could place another object there first. `ferrowarden audit verify` compares the content with the hash in the key and checks the chain, and shows such a substitution. The deletion is synced to the disk.
 - A failure stops the round: the failed segment and the ones after it stay on the disk, in order. The next round comes after 30 seconds, then 60, doubling up to `upload_interval_secs`. The first round that uploads everything resets that.
 - The stop cuts off an upload in progress. It is redone at the next start; if the store had already kept it, the answer is `412` and the local file is deleted then.
 
@@ -204,7 +205,7 @@ ferrowarden audit verify \
 
 `verify` prints, for each journal, how many segments and records there are, the time span, how the journal ends, and then:
 
-- **Problems** (the journal cannot be trusted as it is; exit status 1): a record that does not link to the one before it (changed, removed or inserted); records missing between two segments; a segment whose name, journal or first record does not fit; a line that is not a record; a cut-off line that no later start reported; an outcome with no intent before it (0.5.0 and earlier also wrote one after an intent whose write had failed, so in a journal of theirs check whether `journal_failed` was reported at that time; later versions write an `event` with the note `"intent":"not_written"` there); an archived copy that differs from the local one; an object that cannot be decrypted with the identity, or that sits under another day than its first record; an object under `journal/` that is not an archived segment (a problem of the archive, not of one journal).
+- **Problems** (the journal cannot be trusted as it is; exit status 1): a record that does not link to the one before it (changed, removed or inserted); records missing between two segments; a segment whose name, journal or first record does not fit; a line that is not a record; a cut-off line that no later start reported; an outcome with no intent before it (0.5.0 and earlier also wrote one after an intent whose write had failed, so in a journal of theirs check whether `journal_failed` was reported at that time; later versions write an `event` with the note `"intent":"not_written"` there); an archived copy that differs from the local one, or from another archived copy (changed, or [a restored backup](#after-a-restore)); an object that cannot be decrypted with the identity, that sits under another day than its first record, or whose content does not have the hash in its name; an object under `journal/` that is not an archived segment (a problem of the archive, not of one journal).
 - **Notes**: where the chain is checked from when the oldest segments are gone (removed after their retention by a lifecycle rule, or missing: the tool cannot tell which, so look at the date); a segment both archived and still local (an upload whose local delete did not happen; the copies must match); a cut-off line the next start reported (the process stopped during a write); a cut-off line at the very end of what was read, with no later segment to say why: on the newest local segment a write in progress, on the newest archived one (when the local segments are not given) a stop whose start is in the segment not read. Give `--journal-dir` too to have it checked.
 - **Outcome unknown**: the changes whose intent was written but whose outcome was not, because the process stopped in between; the next start closed each with an `unknown` record. The change may or may not have been made: check it.
 - **Still open at the end**: intents with no outcome yet, in the newest segment. On a running server these are changes in progress; on a stopped one, the next start will close them as unknown.
@@ -220,12 +221,21 @@ The tool cannot prove that the newest records have not been held back: a host th
 Download the object with your S3 tool, then decrypt it with the identity:
 
 ```sh
-age -d -i key.txt segment-00000000000000000001.jsonl.age > segment-00000000000000000001.jsonl
+age -d -i key.txt segment-00000000000000000001-<sha384>.jsonl.age > segment-00000000000000000001.jsonl
+sha384sum segment-00000000000000000001.jsonl   # the hash in the object's name
 ```
 
 The result is the JSON-lines segment described in [events.md](events.md#the-audit-journal): one record per line (`v`, `seq`, `ts`, `prev`, `kind`, `op`, `event`, `note`). Each record's `prev` is the SHA-384 of the line before it, across segments, so a missing or changed segment breaks the chain. `ferrowarden audit verify` checks that across every object and the local segments.
 
 After segments have been archived, the **local** chain no longer starts at the first record ever written. The start does not check every segment still on the disk: it checks from the newest segment that begins with an `open` record (the last start), linked to the last line of the segment before it, or, when no segment is left before it, to that `open` record's own `prev` (segment 0 is always linked to the fixed start of the chain). A change in an older local segment, for example one of several left by an upload outage, is not found at the start. Checking the complete chain, the archive plus what is local, is what `ferrowarden audit verify` does.
+
+## After a restore
+
+A backup of the `/data` volume holds the journal as it was then. If you put it back, the journal goes on from that point and gives numbers to new records that the archive already has, from the time between the backup and the restore. Nothing is lost: the new segments have other hashes, so they're uploaded beside the old ones. But there are then two journals under one `journal_id` that part at the backup, and `ferrowarden audit verify` reports that as a problem (a copy that differs, a chain that doesn't hold), because it can't tell a restore from tampering.
+
+To keep the archive clean, start a new journal after a restore. With Ferrowarden stopped, move the restored journal directory (`/data/audit` by default) aside, and don't put it back. The next start makes a new journal with its own `journal_id`. What was in the directory is in the archive, except the segments that weren't uploaded yet at the time of the backup: keep the directory you moved, so that they can be checked with `--journal-dir`. Write down when you restored, and from which backup: the old journal ends there with no `seal`, and nothing in it says why.
+
+If you've already started with the restored directory, do the same now. The reports of that `journal_id` stay as they are; the new journal is checked on its own (`--journal ID`).
 
 ## When it fails
 

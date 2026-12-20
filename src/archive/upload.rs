@@ -5,6 +5,13 @@
 //! it holds it; a failed upload leaves it, and the ones after it, for the
 //! next round (they keep their order). The journal on the disk stays the
 //! durable record in the meantime: an upload failure refuses nothing.
+//!
+//! The object's name holds the SHA-384 of the segment. The writer may not
+//! read the bucket, so when the store says an object is already there the
+//! name is all there is to go by, and only the same segment has that name.
+//! Without the hash, a journal restored from a backup would count up through
+//! numbers the archive already has, and its new segments would be deleted as
+//! if they had been archived.
 
 use chrono::{DateTime, Datelike, Utc};
 use std::path::{Path, PathBuf};
@@ -15,6 +22,7 @@ use std::time::{Duration, Instant};
 use super::age::Recipient;
 use super::s3::{self, Put, Retention};
 use crate::config::ArchiveConfig;
+use crate::digest::{hex, sha384, Digest};
 use crate::events::{Action, EventLog, Outcome, SecurityEvent};
 use crate::journal::Journal;
 
@@ -202,8 +210,8 @@ impl Archive {
     /// Run a round at once and then every interval (sooner after a failure),
     /// until `stop` turns true. A round in progress is cut off then: an
     /// upload cut off is made again at the next start, and a segment the
-    /// store got but that was not deleted yet is found there (`412`) and
-    /// deleted then. Nothing runs after the task ends, so the journal's
+    /// store got but that was not deleted yet is found there (`412`, under a
+    /// name that holds its hash) and deleted then. Nothing runs after the task ends, so the journal's
     /// last records (the stop and the seal) are written after it.
     pub fn spawn(
         self: Arc<Self>,
@@ -301,27 +309,29 @@ impl Archive {
         Ok(())
     }
 
-    /// The object key of segment `seq` whose first record is dated `day`.
-    pub fn key(&self, seq: u64, day: DateTime<Utc>) -> String {
+    /// The object key of segment `seq` whose first record is dated `day` and
+    /// whose bytes have the SHA-384 `hash`.
+    fn key(&self, seq: u64, day: DateTime<Utc>, hash: &Digest) -> String {
         format!(
-            "{}journal/{}/{:04}/{:02}/{:02}/segment-{seq:020}.jsonl.age",
+            "{}journal/{}/{:04}/{:02}/{:02}/segment-{seq:020}-{}.jsonl.age",
             self.prefix,
             self.journal.id(),
             day.year(),
             day.month(),
-            day.day()
+            day.day(),
+            hex(hash)
         )
     }
 
     async fn upload(&self, seq: u64, path: &Path) -> Result<Put, String> {
         let recipients = self.recipients.clone();
         let read = path.to_path_buf();
-        let (day, sealed) = tokio::task::spawn_blocking(move || {
+        let (day, hash, sealed) = tokio::task::spawn_blocking(move || {
             let data = std::fs::read(&read)
                 .map_err(|e| format!("the segment could not be read: {}", e.kind()))?;
             let day = first_record_day(&data).unwrap_or_else(Utc::now);
             let sealed = super::age::encrypt(&recipients, &data).map_err(|e| e.to_string())?;
-            Ok::<_, String>((day, sealed))
+            Ok::<_, String>((day, sha384(&data), sealed))
         })
         .await
         .map_err(|_| "the encryption task failed".to_string())??;
@@ -329,7 +339,7 @@ impl Archive {
             until: Utc::now() + chrono::Duration::days(i64::from(self.retention_days)),
         });
         self.client
-            .put_new(&self.key(seq, day), sealed, retention, PUT_TIMEOUT)
+            .put_new(&self.key(seq, day, &hash), sealed, retention, PUT_TIMEOUT)
             .await
             .map_err(|e| e.to_string())
     }
