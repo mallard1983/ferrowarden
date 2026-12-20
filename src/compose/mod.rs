@@ -19,7 +19,7 @@ pub(crate) mod generation;
 pub(crate) mod hostfs;
 pub(crate) mod landlock;
 pub(crate) mod list;
-pub(crate) mod mountinfo;
+pub(crate) use crate::install::mountinfo;
 pub(crate) mod policy;
 pub(crate) mod run;
 

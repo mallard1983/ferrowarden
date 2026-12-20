@@ -1355,6 +1355,68 @@ fn e2e_an_upgrade_is_checked_against_every_version_that_has_containers() {
     );
 }
 
+/// The installer asks the same Docker: a container that has the directory of a
+/// protected file under another name of the host's would see what it writes.
+#[test]
+#[ignore = "needs the host of scripts/compose-helper-test.sh"]
+fn e2e_the_installer_sees_a_container_mount_under_another_name() {
+    use crate::install::{self, reason as r};
+    use crate::ticket::Ticket;
+    let lab = Lab::new();
+    sh("mkdir -p -m 0700 /var/lib/ferrowarden-install/spent; mkdir -p /mnt/fw-other");
+    // Docker's own containerd, under whichever name it listens on.
+    let via: String = sh("awk '$8 ~ /containerd.sock$/ {print $8}' /proc/net/unix | sort -u")
+        .lines()
+        .map(|path| format!("runtime-via-docker {path}\n"))
+        .collect();
+    put(
+        "/etc/ferrowarden-exec/install.conf",
+        format!("{INSTALL_CONF}{via}").as_bytes(),
+        0o644,
+    );
+    let write = || {
+        let mut ticket_id = [0u8; 16];
+        fsx::fill_random(&mut ticket_id).unwrap();
+        let now = now_unix().ok().unwrap();
+        let ticket = Ticket {
+            target: "host-a.lab".into(),
+            port: 22,
+            path: "/srv/app/new".into(),
+            group: None,
+            sha384: Sha384::digest(b"x").into(),
+            size: 1,
+            ticket_id,
+            not_before: now - 1,
+            expires: now + 300,
+            approval_id: "approval".into(),
+        }
+        .encode_signed(&lab.key);
+        let mut stdin = tempfile::tempfile().unwrap();
+        stdin
+            .write_all(&(ticket.len() as u32).to_be_bytes())
+            .unwrap();
+        stdin.write_all(&ticket).unwrap();
+        stdin.write_all(b"x").unwrap();
+        stdin.rewind().unwrap();
+        install::run(&install::Config::fixed(), 0, stdin.as_raw_fd()).map_err(|e| e.0)
+    };
+    sh(&format!(
+        "mount --bind /srv/app /mnt/fw-other && \
+         docker run -d --name other -v /mnt/fw-other:/x:ro {IMAGE} sleep 600"
+    ));
+    let refused = write();
+    assert!(!Path::new("/srv/app/new").exists() || refused.is_ok());
+    sh("docker rm -f other; umount /mnt/fw-other");
+    assert_eq!(refused, Err(r::PATH_IN_CONTAINER_MOUNT));
+    // The same container, when the name shows something else.
+    sh(&format!(
+        "docker run -d --name other -v /mnt/fw-other:/x:ro {IMAGE} sleep 600"
+    ));
+    let written = write();
+    sh("docker rm -f other");
+    assert_eq!(written, Ok(()));
+}
+
 #[test]
 #[ignore = "needs the host of scripts/compose-helper-test.sh"]
 fn e2e_a_stranger_in_the_project_stops_it() {

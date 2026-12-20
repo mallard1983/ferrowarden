@@ -53,9 +53,7 @@ mod install;
 mod compose_list;
 
 #[cfg(target_os = "linux")]
-#[path = "../compose/mountinfo.rs"]
-#[allow(dead_code)]
-mod mountinfo;
+use install::mountinfo;
 
 #[cfg(target_os = "linux")]
 #[path = "../compose/landlock.rs"]

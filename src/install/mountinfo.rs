@@ -184,8 +184,6 @@ impl Mounts {
     }
 
     /// Whether something is mounted at `path` itself.
-    // For `ferrowarden-read`, which shares this file.
-    #[allow(dead_code)]
     pub(crate) fn is_point(&self, path: &str) -> bool {
         self.on(path).is_some_and(|m| m.point == path)
     }
@@ -238,6 +236,19 @@ impl Mounts {
         Some(out)
     }
 
+    /// Whether a bind of `dir` shows `path` itself, under whatever name. `None`
+    /// when it cannot be answered.
+    pub(crate) fn holds(&self, dir: &str, path: &str) -> Option<bool> {
+        let place = self.place(path)?;
+        let shown = self.shown(dir)?;
+        Some(
+            at_or_under(path, dir)
+                || shown
+                    .iter()
+                    .any(|s| s.dev == place.dev && at_or_under(&place.path, &s.path)),
+        )
+    }
+
     /// Whether a bind of `dir` shows `path`, or a part of it, or lies inside
     /// it, under whatever name. A question that cannot be answered is `true`.
     pub(crate) fn shows(&self, dir: &str, path: &str) -> bool {
@@ -257,8 +268,6 @@ impl Mounts {
     /// it. `None` when it cannot be answered. A name that another mount covers
     /// now is one of them, on purpose: whoever protected the file by that name
     /// did not mean to give it up by mounting something over it.
-    // For `ferrowarden-read`, which shares this file.
-    #[allow(dead_code)]
     pub(crate) fn aliases(&self, path: &str) -> Option<Vec<String>> {
         let place = self.place(path)?;
         let mut out = vec![path.to_owned()];
@@ -374,7 +383,7 @@ mod tests {
         ] {
             let m = Mounts::parse(text.as_bytes()).unwrap();
             assert!(m.shows("/a", "/b"));
-            assert!(m.names("/a").is_none());
+            assert!(m.names("/a").is_none() && m.holds("/a", "/b").is_none());
         }
         // The root may say it is its own parent.
         let m = Mounts::parse(b"1 1 8:1 / / rw - ext4 x rw\n").unwrap();
@@ -398,6 +407,12 @@ mod tests {
         assert!(!m.shows("/mnt/alias/data", "/srv/app/.env"));
         // A directory that only holds the alias shows it too.
         assert!(m.shows("/mnt", "/srv/app/.env"));
+        // A part of a directory does not hold the directory.
+        let holds = |dir: &str, path: &str| m.holds(dir, path).unwrap();
+        assert!(holds("/mnt", "/srv/app/.env") && holds("/mnt/alias", "/srv/app"));
+        assert!(holds("/srv/app", "/srv/app") && holds("/srv", "/mnt/alias/x"));
+        assert!(!holds("/mnt/alias/sub", "/srv/app"));
+        assert!(m.shows("/mnt/alias/sub", "/srv/app"));
     }
 
     #[test]
