@@ -50,12 +50,15 @@ use russh::{ChannelMsg, Disconnect};
 use tokio::io::AsyncWriteExt;
 use zeroize::Zeroizing;
 
-use super::frame::{ExitStatus, FrameError, Request, ResponseDecoder, ResponseFrame, TargetKind};
+use super::frame::{
+    ExitStatus, FrameError, ReasonCode, Request, ResponseDecoder, ResponseFrame, TargetKind,
+};
 use super::targets::Target;
 use super::{connect, Negotiated, Params, SshError, TargetClass};
 use crate::error::FerroError;
 use crate::proxy::scrub::{
-    cards, cut_off_at, scrub_bytes_with, scrub_json_body, scrub_response_with, variants, Secret,
+    cards, cut_off_at, scrub_bytes_with, scrub_json_body, scrub_response_with, variants,
+    whole_shapes, Secret,
 };
 use crate::proxy::substitute::{substitute_str, Budget, ResolvedValues, SessionValues};
 use crate::redact::RedactSet;
@@ -378,6 +381,7 @@ fn class_of(key: &SshKeyMaterial) -> TargetClass {
 }
 
 /// What came back from the channel, before it is scrubbed.
+#[derive(Default)]
 struct Raw {
     stdout: Zeroizing<Vec<u8>>,
     stderr: Zeroizing<Vec<u8>>,
@@ -840,8 +844,8 @@ const ROLLBACK_BUDGET: usize = 1 << 20;
 
 /// How much of a stream that the time limit cut off can be given out: all of
 /// it but what might be the beginning of a secret or of a credential shape
-/// ([`cut_off_at`]), and but any secret that runs across the end of what would
-/// be given out.
+/// ([`cut_off_at`]), and but any secret or shape that runs across the end of
+/// what would be given out.
 ///
 /// The first and the last are decided on the same uncut stream. Taken apart they leak: for the
 /// secret `abcdabcd`, a stream that ends with all of it also ends with its own
@@ -861,6 +865,11 @@ fn releasable_len(bytes: &[u8], secrets: &[Secret<'_>]) -> Option<usize> {
     if let Some(start) = cut_off_at(bytes) {
         cut = cut.min(start);
     }
+    // Nothing is left out: nothing can run across the end.
+    if cut == bytes.len() {
+        return Some(cut);
+    }
+    let shapes = whole_shapes(bytes);
     loop {
         let mut earliest = cut;
         for form in &forms {
@@ -874,6 +883,12 @@ fn releasable_len(bytes: &[u8], secrets: &[Secret<'_>]) -> Option<usize> {
             budget = budget.checked_sub((cut - first).max(1))?;
             if let Some(start) = (first..cut).find(|&s| bytes[s..].starts_with(needle)) {
                 earliest = earliest.min(start);
+            }
+        }
+        budget = budget.checked_sub(shapes.len())?;
+        for shape in &shapes {
+            if shape.start < cut && cut < shape.end {
+                earliest = earliest.min(shape.start);
             }
         }
         if earliest == cut {
@@ -951,8 +966,20 @@ fn take(frame: ResponseFrame, raw: &mut Raw, secrets: &[Secret<'_>]) {
         }
         ResponseFrame::Refused { reason, message } => {
             raw.refused = Some(ExecError::Refused {
-                reason: scrub_response_with(reason.as_str(), secrets),
-                message: scrub_response_with(&message, secrets),
+                // A word of the protocol says nothing of the target, and what
+                // happens next goes by it: a value that is a part of the word
+                // must not change it.
+                message: if reason == ReasonCode::ReadRefused
+                    && super::root_read::REASONS.contains(&message.as_str())
+                {
+                    message
+                } else {
+                    scrub_response_with(&message, secrets)
+                },
+                reason: match &reason {
+                    ReasonCode::Other(word) => scrub_response_with(word, secrets),
+                    known => known.as_str().to_string(),
+                },
             })
         }
     }

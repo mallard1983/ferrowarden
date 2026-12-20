@@ -74,6 +74,22 @@ pub(crate) fn cut_off_at(bytes: &[u8]) -> Option<usize> {
     .min()
 }
 
+/// Every whole match of [`SCRUB_PATTERNS`] in `bytes`. Text that ends inside
+/// one has the front of a value that the pattern no longer finds.
+pub(crate) fn whole_shapes(bytes: &[u8]) -> Vec<std::ops::Range<usize>> {
+    static COMPILED: OnceLock<Vec<regex::bytes::Regex>> = OnceLock::new();
+    COMPILED
+        .get_or_init(|| {
+            SCRUB_PATTERNS
+                .iter()
+                .map(|(p, _)| regex::bytes::Regex::new(p).expect("scrub pattern compiles"))
+                .collect()
+        })
+        .iter()
+        .flat_map(|re| re.find_iter(bytes).map(|m| m.range()))
+        .collect()
+}
+
 /// Where the last private key block of `bytes` begins, when it has no end.
 fn open_private_key(bytes: &[u8]) -> Option<usize> {
     static EDGE: OnceLock<regex::bytes::Regex> = OnceLock::new();

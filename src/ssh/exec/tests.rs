@@ -1145,6 +1145,11 @@ fn a_credential_shape_that_is_cut_off_is_held_back() {
         );
         assert!(cut);
     }
+    // A whole one that the cut would run through is left out with it.
+    let text = format!(r#"log: {{"password":"{half}https://me:{half}"}}"#);
+    let (stream, cut) = render_cut_short(text.as_bytes(), true, &[], &cut_opts(false));
+    assert!(cut && !stream.body.contains(half));
+    assert_eq!(stream.body, "log: {");
     // Half a character at the cut changes nothing.
     let mut bytes = format!(r#"{{"api_key":"{half}"#).into_bytes();
     bytes.push(0xc3);
@@ -1158,6 +1163,35 @@ fn a_credential_shape_that_is_cut_off_is_held_back() {
     ] {
         assert_eq!(cut_off_at(whole.as_bytes()), None, "{whole}");
     }
+}
+
+/// What Ferrowarden does about a refusal goes by its words, so a value that
+/// happens to be a part of one does not change them. Any other text is
+/// scrubbed.
+#[test]
+fn the_words_of_a_refusal_are_not_scrubbed() {
+    let secrets = [Secret::redacted("read"), Secret::redacted("list")];
+    let refused = |reason: ReasonCode, message: &str| {
+        let mut raw = Raw::default();
+        let message = message.to_string();
+        take(
+            ResponseFrame::Refused { reason, message },
+            &mut raw,
+            &secrets,
+        );
+        match raw.refused {
+            Some(ExecError::Refused { reason, message }) => (reason, message),
+            _ => panic!("not a refusal"),
+        }
+    };
+    let got = refused(ReasonCode::ReadRefused, "list_not_adopted");
+    assert_eq!(got, ("read_refused".into(), "list_not_adopted".into()));
+    let got = refused(ReasonCode::ReadRefused, "a list of mine");
+    assert_eq!(got, ("read_refused".into(), "a [REDACTED] of mine".into()));
+    let got = refused(ReasonCode::BadRequest, "list_not_adopted");
+    assert_eq!(got.1, "[REDACTED]_not_adopted");
+    let got = refused(ReasonCode::Other("read_it".into()), "");
+    assert_eq!(got.0, "[REDACTED]_it");
 }
 
 #[test]

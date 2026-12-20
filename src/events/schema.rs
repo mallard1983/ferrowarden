@@ -778,6 +778,7 @@ impl Reason {
                 | Reason::ProtectedContainer
                 | Reason::SshNoRule
                 | Reason::SshRefused
+                | Reason::SshReadRefused
                 | Reason::SshWriteNotAllowed
         )
     }

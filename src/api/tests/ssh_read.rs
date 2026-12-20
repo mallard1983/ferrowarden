@@ -275,6 +275,9 @@ async fn a_refusal_of_the_helper_is_an_error_with_its_reason() {
         events_of(&r.state, "ssh_exec")[0]["event"]["reason"],
         "ssh_read_refused"
     );
+    // As for a refusal of the wrapper: a filter for denials finds it.
+    let types = &events_of(&r.state, "ssh_exec")[0]["event"]["type"];
+    assert!(types.to_string().contains("denied"), "{types}");
 
     // The wrapper is on the host: a word the helper does not have is not
     // passed on.

@@ -257,8 +257,9 @@ impl Lab {
             // and waits for the end of its output. A copy of that pipe here
             // would keep it waiting until this call is over.
             for fd in 3..1024 {
-                if ![caller.input, caller.out, caller.err].contains(&fd) {
-                    // SAFETY: the child goes on with those three alone.
+                let kept = [caller.input, caller.out, caller.err, out.as_raw_fd()];
+                if !kept.contains(&fd) {
+                    // SAFETY: the child goes on with those alone.
                     unsafe { libc::close(fd) };
                 }
             }
