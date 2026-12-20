@@ -183,6 +183,13 @@ impl Mounts {
         Some(m)
     }
 
+    /// Whether something is mounted at `path` itself.
+    // For `ferrowarden-read`, which shares this file.
+    #[allow(dead_code)]
+    pub(crate) fn is_point(&self, path: &str) -> bool {
+        self.on(path).is_some_and(|m| m.point == path)
+    }
+
     /// Whether what a bind of `dir` shows can hold no set-user-ID or
     /// file-capability program that would work, under any name of this host:
     /// the mount `dir` is on is `nosuid`, so is every mount under it that a
@@ -407,6 +414,8 @@ mod tests {
         let m = mounts(&[("8:1", "/", "/"), ("8:2", "/", "/srv/media")]);
         assert!(!m.shows("/srv/media", "/etc"));
         assert!(!m.shows("/srv/media", "/srv/app/.env"));
+        assert!(m.is_point("/srv/media") && m.is_point("/"));
+        assert!(!m.is_point("/srv") && !m.is_point("/srv/media/x"));
     }
 
     #[test]

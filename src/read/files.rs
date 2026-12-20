@@ -89,7 +89,7 @@ pub(crate) const LIB_DIRS: &[&str] = &[
 ];
 const LOADER_CACHE: &str = "/etc/ld.so.cache";
 const LOCAL_TIME: &str = "/etc/localtime";
-const ZONES: &str = "/usr/share/zoneinfo";
+pub(crate) const ZONES: &str = "/usr/share/zoneinfo";
 
 /// Where a checked file goes.
 pub(crate) trait Show {
@@ -133,6 +133,9 @@ pub(crate) struct Guard<'a> {
     lists: &'a [ProtectedList],
     /// Every path the installer has written.
     written: BTreeSet<&'a str>,
+    /// What this host keeps from every read, with all that is under it
+    /// ([`super::vaults`]): each path, and where it leads if it is a link.
+    places: BTreeSet<String>,
     mounts: &'a Mounts,
     /// The protected files and directories that are there now.
     inodes: HashSet<(u64, u64)>,
@@ -143,6 +146,7 @@ impl<'a> Guard<'a> {
     pub(crate) fn new(
         lists: &'a [ProtectedList],
         written: &'a [String],
+        places: &'a [String],
         mounts: &'a Mounts,
         layers: &'a Layers,
     ) -> Result<Self, Refusal> {
@@ -152,6 +156,7 @@ impl<'a> Guard<'a> {
         let literal = lists.iter().flat_map(ProtectedList::literal_paths);
         let all = literal
             .chain(written.iter().cloned())
+            .chain(places.iter().cloned())
             .chain(NEVER.iter().map(|n| (*n).to_owned()));
         for path in all {
             match std::fs::metadata(&path) {
@@ -172,9 +177,18 @@ impl<'a> Guard<'a> {
                 Err(e) => return Err(unreadable(e)),
             }
         }
+        let mut kept: BTreeSet<String> = places.iter().cloned().collect();
+        for path in places {
+            // What is not there leads nowhere. Anything else that is wrong
+            // with it has been refused above.
+            if let Ok(real) = std::fs::canonicalize(path) {
+                kept.insert(real.into_os_string().into_string().map_err(unreadable)?);
+            }
+        }
         Ok(Self {
             lists,
             written: written.iter().map(String::as_str).collect(),
+            places: kept,
             mounts,
             inodes,
             layers,
@@ -194,7 +208,19 @@ impl<'a> Guard<'a> {
     fn name_protected(&self, path: &str) -> bool {
         self.lists.iter().any(|l| l.covers(path))
             || self.written.contains(path)
+            || self.places.iter().any(|p| at_or_under(path, p))
             || NEVER.iter().any(|n| at_or_under(path, n))
+    }
+
+    /// Whether one of the host's `places` lies under the directory `path`, be
+    /// it there now or not: what is mounted there would not be shown, but a
+    /// read that names such a directory is a mistake to hear of.
+    fn holds_place(&self, path: &str) -> Result<bool, Refusal> {
+        let names = self.names(path)?;
+        Ok(self
+            .places
+            .iter()
+            .any(|p| names.iter().any(|n| at_or_under(p, n))))
     }
 
     /// Whether the file or directory `path`, whose `fstat` is `st`, is
@@ -290,7 +316,7 @@ impl<S: Show> Walk<'_, S> {
         )
         .map_err(|_| Refusal(reason::ALLOW_UNUSABLE))?;
         let st = fstat(fd.as_raw_fd()).map_err(unreadable)?;
-        if self.guard.protected(path, &st)? {
+        if self.guard.protected(path, &st)? || self.guard.holds_place(path)? {
             return refuse(reason::FILE_PROTECTED);
         }
         match kind(&st) {
@@ -544,42 +570,6 @@ fn links_to_dir(dir: &OwnedFd, name: &str) -> bool {
 
 fn link_target(dir: &OwnedFd, name: &str) -> Option<PathBuf> {
     std::fs::read_link(format!("/proc/self/fd/{}/{name}", dir.as_raw_fd())).ok()
-}
-
-/// The names of programs that hold secrets: while one runs on the host, every
-/// call is refused.
-const VAULTS: &[&str] = &["ferrowarden", "vaultwarden", "vault", "bao"];
-const MAX_PROCESSES: usize = 1_000_000;
-
-/// Whether a process of one of these programs runs on the host, in a
-/// container or outside one: by the name of its file and by the name the
-/// kernel shows for it. A renamed program is not found.
-pub(crate) fn vault_runs(fs: &fsx::Fs) -> Result<bool, Refusal> {
-    let named = |name: &OsStr| VAULTS.iter().any(|v| name == *v);
-    let pids = fs
-        .list_plain(Path::new("/proc"), MAX_PROCESSES)
-        .map_err(unreadable)?;
-    for pid in pids {
-        if fsx::numbered(&pid).is_none() {
-            continue;
-        }
-        let dir = Path::new("/proc").join(&pid);
-        // A kernel thread has no program, and a process may have ended.
-        if let Some(exe) = fs.read_link_plain(&dir.join("exe")).map_err(unreadable)? {
-            let text = exe.to_string_lossy();
-            let plain = text.strip_suffix(" (deleted)").unwrap_or(&text);
-            if Path::new(plain).file_name().is_some_and(named) {
-                return Ok(true);
-            }
-        }
-        if let Some(comm) = fs.read_plain(&dir.join("comm"), 4096).map_err(unreadable)? {
-            let text = String::from_utf8_lossy(&comm);
-            if named(OsStr::new(text.trim_end_matches('\n'))) {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
 }
 
 #[cfg(test)]

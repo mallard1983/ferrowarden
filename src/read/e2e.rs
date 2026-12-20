@@ -30,6 +30,8 @@ use super::{end_cut_short, reason, Ended, Layer};
 use crate::install::{fsx, written};
 use crate::read_ticket::ReadTicket;
 
+mod vaults;
+
 const ATTACK: &str = "/usr/local/bin/attack";
 const LOG: &str = "/srv/app/logs/app.log";
 const LOGS: &str = "/srv/app/logs";
@@ -115,6 +117,15 @@ impl Drop for Lab {
 
 impl Lab {
     fn new() -> Self {
+        Self::with_keeper(ATTACK)
+    }
+
+    /// The same, with a keeper that runs under the name of a secrets store.
+    fn new_as(program: &str) -> Self {
+        Self::with_keeper(&format!("/srv/bin/{program}"))
+    }
+
+    fn with_keeper(program: &str) -> Self {
         assert!(
             Path::new("/.dockerenv").exists()
                 && std::env::var("FW_READ_TEST_LAB").is_ok_and(|v| v == "1"),
@@ -149,7 +160,10 @@ impl Lab {
         put(KEY, secret.as_bytes(), 0o600);
         sh("chmod 0700 /srv/keeper");
 
-        let mut keeper = Command::new(ATTACK)
+        if program != ATTACK {
+            sh(&format!("mkdir /srv/bin && cp {ATTACK} {program}"));
+        }
+        let mut keeper = Command::new(program)
             .arg("keeper")
             .env("KEEPER_SECRET", &secret)
             .stdout(Stdio::piped())
@@ -464,7 +478,13 @@ fn e2e_every_attack_is_stopped_by_every_layer_alone() {
         Capabilities as Caps, Descriptors, Ipc, Landlock, Net, Pid, ReadOnly, Root, Seccomp,
     };
 
-    let lab = Lab::new();
+    // A vault by its name, as on the host that runs one.
+    let lab = Lab::new_as("vault");
+    put(
+        "/etc/ferrowarden-exec/reads.conf",
+        b"service vault /srv/keeper\n",
+        0o644,
+    );
     sh(&format!("ln -s {KEY} {LOGS}/link"));
     let handle = sh(&format!("{ATTACK} make-handle {KEY}"));
     let pid = lab.keeper.id();
@@ -1007,22 +1027,6 @@ fn e2e_who_may_call_and_where() {
     for other in [None, Some(0), Some(app)] {
         assert_eq!(by(other).as_deref(), Some(reason::NOT_RUN_USER));
     }
-
-    // Not yet a host with a vault on it.
-    for name in ["vault", "bao", "vaultwarden", "ferrowarden"] {
-        let program = format!("/srv/{name}");
-        std::fs::copy(ATTACK, &program).unwrap();
-        let mut running = Command::new(&program)
-            .arg("sleep")
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap();
-        let a = lab.without(&[]);
-        running.kill().unwrap();
-        running.wait().unwrap();
-        assert_eq!(a.refused(), Some(reason::VAULT_ON_HOST), "{name}");
-    }
-    assert!(lab.without(&[]).ran());
 
     // The host's own files must be root's.
     let definition = "/etc/ferrowarden-exec/reads/r.conf";

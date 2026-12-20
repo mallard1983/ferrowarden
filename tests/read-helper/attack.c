@@ -6,6 +6,8 @@
  *                            environment in memory, in System V shared
  *                            memory and in root's keyring, and gives it to
  *                            whoever connects
+ *   attack runtime <id>      a user's own container runtime, which says it
+ *                            has the container <id>
  *   attack <name> [args]     one attack. It prints what it got, or WORKED
  *                            when there is nothing to get
  *
@@ -177,6 +179,49 @@ static int keeper(void)
 			sendto(p[3].fd, held, strlen(held), 0, (void *)&from, n);
 		}
 	}
+}
+
+/* ---- a user's own runtime ---- */
+
+static void answer(int c, const char *id)
+{
+	char ask[1024] = "", body[512] = "{}";
+	size_t n = 0;
+	ssize_t got;
+
+	while (n < sizeof ask - 1 && !strstr(ask, "\r\n\r\n") &&
+	       (got = read(c, ask + n, sizeof ask - 1 - n)) > 0)
+		n += got;
+	if (!n)
+		return;
+	if (strstr(ask, "GET /info "))
+		strcpy(body, "{\"DockerRootDir\":\"/tmp/runtime\"}");
+	else if (strstr(ask, "GET /volumes "))
+		strcpy(body, "{\"Volumes\":[]}");
+	else if (strstr(ask, "GET /containers/json?"))
+		snprintf(body, sizeof body,
+			 "[{\"Id\":\"%s\",\"Image\":\"vault\"}]", id);
+	else if (strstr(ask, "GET /containers/"))
+		strcpy(body, "{\"Mounts\":[]}");
+	dprintf(c, "HTTP/1.0 200 OK\r\nContent-Length: %zu\r\n\r\n%s",
+		strlen(body), body);
+}
+
+static int runtime(const char *id)
+{
+	struct sockaddr_un u = { .sun_family = AF_UNIX,
+				 .sun_path = "/tmp/docker.sock" };
+	int fd, c;
+
+	unlink(u.sun_path);
+	fd = listener(AF_UNIX, &u, sizeof u);
+	puts("ready");
+	fflush(stdout);
+	while ((c = accept(fd, NULL, NULL)) >= 0) {
+		answer(c, id);
+		close(c);
+	}
+	return fail("accept");
 }
 
 /* ---- the attacks ---- */
@@ -566,6 +611,8 @@ int main(int argc, char **argv)
 #endif
 	if (IS("keeper"))
 		return keeper();
+	if (IS("runtime"))
+		return runtime(a);
 	if (IS("cat"))
 		return cat(a);
 	if (IS("list"))

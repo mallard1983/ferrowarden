@@ -9,7 +9,8 @@
 //! formats, the installer's modules (`src/install/`: the file walk, the lock,
 //! the spent store, the clock floor, the accounts and the record of written
 //! files), three modules of the Compose helper (the protected lists, the
-//! mount table and Landlock) and its own (`src/read/`), by path.
+//! mount table and Landlock), the wrapper's list of what is a secrets store's
+//! (`src/exec_wrapper/store_names.rs`) and its own (`src/read/`), by path.
 #![deny(clippy::print_stdout, clippy::dbg_macro)]
 
 #[cfg(target_os = "linux")]
@@ -32,6 +33,10 @@ mod unix_http;
 #[cfg(target_os = "linux")]
 #[path = "../exec_wrapper/sockets.rs"]
 mod sockets;
+
+#[cfg(target_os = "linux")]
+#[path = "../exec_wrapper/store_names.rs"]
+mod store_names;
 
 #[cfg(target_os = "linux")]
 #[path = "../exec_wrapper/pattern.rs"]
