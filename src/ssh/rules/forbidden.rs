@@ -159,6 +159,21 @@ pub const OPTION_RUNNERS: &[(&[&str], &[char], &[&str])] = &[
         &['e', 'c'],
         &["--exec", "--sh-exec", "--lua-exec"],
     ),
+    // Another host's systemd is reached by starting `ssh`, a container's by
+    // starting a program in it.
+    (
+        &[
+            "systemctl",
+            "loginctl",
+            "hostnamectl",
+            "timedatectl",
+            "localectl",
+            "busctl",
+            "systemd-analyze",
+        ],
+        &['H', 'M'],
+        &["--host", "--machine"],
+    ),
 ];
 
 /// Programs that take their program text as an argument, so a rule cannot
@@ -351,7 +366,7 @@ pub const ZIP_LONG_OPTIONS: &[&str] = &["--unzip-command"];
 
 const PRIVILEGE: Reason = "a program that runs as another user (sudo, doas, su, runuser, pkexec): there are no sudo rules in v0.5.0";
 const RUNNER: Reason = "a program that runs another program from its arguments (env, xargs, timeout, nohup, ssh and the like)";
-const OPTION_RUNNER: Reason = "an option that runs a program (sort --compress-program, split --filter, rg --pre, fd -x, tcpdump -z, nc -e and the like)";
+const OPTION_RUNNER: Reason = "an option that runs a program (sort --compress-program, split --filter, rg --pre, fd -x, tcpdump -z, nc -e, systemctl --host and the like)";
 const IP: Reason =
     "ip with netns exec or vrf exec, which run a program, or -batch, whose commands no rule saw";
 const PROGRAM_ARG: Reason =

@@ -543,7 +543,7 @@ kind    = "read"
 reads   = ["/etc/systemd/system"]
 ```
 
-**Put `--` before a wildcard that stands for a name.** A `*` takes an option as readily as a name: `systemctl status *` also takes `--host=NAME`, which makes `systemctl` start `ssh`. After `--` the program reads every word as a name. The `*` of the `journalctl` rule needs none, because it is the value of `-u`. Not every program knows `--`, so try the rule.
+**Put `--` before a wildcard that stands for a name.** A `*` takes an option as readily as a name: `systemctl status *` also takes every option of `systemctl`. Ferrowarden refuses the ones it knows to start a program, such as `--host`, but it can't know them all. After `--` the program reads every word as a name. The `*` of the `journalctl` rule needs none, because it is the value of `-u`. Not every program knows `--`, so try the rule.
 
 `journalctl` shows only what the run user may read: giving it the `systemd-journal` group is your decision, and a group that owns files is exactly what to keep a run user out of. `ls **` over a directory that holds a protected file lists its name and nothing of its content. Avoid `cat **`, `grep **` and their kind on a host where secrets are on disk under paths you did not list as protected; the host layer holds only for paths it is told about.
 

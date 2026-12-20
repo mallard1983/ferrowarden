@@ -537,6 +537,19 @@ fn the_lists_are_what_the_documentation_says() {
             &['e', 'c'],
             &["--exec", "--sh-exec", "--lua-exec"],
         ),
+        (
+            &[
+                "systemctl",
+                "loginctl",
+                "hostnamectl",
+                "timedatectl",
+                "localectl",
+                "busctl",
+                "systemd-analyze",
+            ],
+            &['H', 'M'],
+            &["--host", "--machine"],
+        ),
     ];
     assert_eq!(OPTION_RUNNERS, option_runners);
     assert_eq!(PROGRAM_ARG_PROGRAMS, ["awk", "gawk", "mawk", "nawk", "sed"]);
@@ -891,6 +904,11 @@ fn options_of_other_programs_that_run_one_are_refused() {
         "fd --exec id",
         "fd --exec-batch id",
         "tcpdump -i eth0 -z id",
+        "systemctl status --host=evil",
+        "systemctl --ho evil status",
+        "systemctl -lHevil status",
+        "loginctl -M box list-sessions",
+        "systemd-analyze -H evil blame",
         "ncat -e /bin/id host 1",
         "ncat --sh-exec id host 1",
         "nc -lc id",
@@ -915,6 +933,8 @@ fn options_of_other_programs_that_run_one_are_refused() {
         "rg --pre-glob=*.gz x",
         "fd -H name /srv",
         "tcpdump -c 1 -i eth0",
+        "systemctl status --no-pager -- sshd",
+        "systemctl status --lines=5 sshd",
         "nc -z -w 1 host 22",
         "ip netns list",
         "ip -br addr",
