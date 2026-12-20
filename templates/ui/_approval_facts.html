@@ -49,7 +49,7 @@
 <dd>{{ d.expires }}</dd>
 </dl>
 {% else if d.is_card %}
-<p class="alert warn" role="note">An agent asks to use a <strong>payment card</strong>. The request is shown as the agent sent it, with placeholders: Ferrowarden has not read any card value, and none is shown here. If you approve, Ferrowarden sends <strong>this one request</strong> now, with the card's values filled in at the target; the agent never sees them. The approval is used up by that request. <strong>There is no approval window for a card</strong>: the next use, even of an identical request, asks again.</p>
+<p class="alert warn" role="note">An agent asks to use a <strong>payment card</strong>. The whole request is shown below <strong>as the agent wrote it</strong>, with placeholders: Ferrowarden has not read any card value, and none is shown here. Text in it can be meant to persuade you: judge what the request does, not what it says. If you approve, Ferrowarden sends <strong>this one request</strong> now, with the card's values filled in at the target; the agent never sees them. The approval is used up by that request. <strong>There is no approval window for a card</strong>: the next use, even of an identical request, asks again.</p>
 <dl class="facts">
 <dt>Kind</dt>
 <dd><code>{{ d.kind }}</code></dd>
@@ -65,7 +65,7 @@
 <dd><code>{{ d.target }}</code></dd>
 <dt>Path</dt>
 <dd><code>{{ d.path }}</code></dd>
-<dt>Request id</dt>
+{% include "ui/_approval_request.html" %}<dt>Request id</dt>
 <dd><code>{{ d.request_id }}</code></dd>
 <dt>Approval id</dt>
 <dd><code>{{ d.id }}</code></dd>
@@ -76,7 +76,7 @@
 </dl>
 {% else if d.is_ssh %}
 {% if d.ssh.is_write_file %}<p class="alert warn" role="note">An agent asks to <strong>write one file</strong> on the SSH target <code>{{ d.ssh.target }}</code>, as root. The path and the template are shown below exactly as the agent sent them: the vault placeholders in it are replaced with the credentials' values only when the file is written, and the values are not shown. If you approve, <strong>this one write</strong> is allowed, and the approval is used up by it: the next write, even an identical one, asks again.</p>
-{% else if d.ssh.one_shot %}<p class="alert warn" role="note">An agent asks to <strong>run one command</strong> on the SSH target <code>{{ d.ssh.target }}</code>. The command is shown below exactly as the agent sent it. If you approve, <strong>this one command</strong> is allowed, and the approval is used up by it: the next command, even an identical one, asks again.</p>
+{% else if d.ssh.one_shot %}<p class="alert warn" role="note">An agent asks to <strong>run one command</strong> on the SSH target <code>{{ d.ssh.target }}</code>. The command and its input are shown below as the agent sent them, with placeholders. If you approve, <strong>this one command</strong> is allowed, and the approval is used up by it: the next command, even an identical one, asks again.</p>
 {% else %}<p class="alert warn" role="note">An agent is waiting to use the credentials below on the SSH target <code>{{ d.ssh.target }}</code>. Approving lets <strong>this key</strong> run <strong>any read rule of <code>{{ d.ssh.target }}</code> that runs{% if d.ssh.has_profile %} with the profile <code>{{ d.ssh.profile }}</code>{% else %} with no profile{% endif %} and needs only these credentials</strong>, for the minutes you choose. That is not only the command shown here, and not only the rule it matched (rule {{ d.ssh.rule_index }}, <code>{{ d.ssh.rule }}</code>): another read rule of the target with the same profile and credentials is covered too. A write rule always asks again.</p>
 {% endif %}<dl class="facts">
 <dt>Kind</dt>
@@ -105,6 +105,8 @@
 <dd>{{ d.ssh.arg_count }} after the program{% if d.ssh.stdin_bytes > 0 %}, and {{ d.ssh.stdin_bytes }} bytes of stdin{% endif %}</dd>
 {% endif %}{% if d.ssh.has_argv %}<dt>Command as sent</dt>
 <dd><ol class="argv">{% for a in d.ssh.argv %}<li><code>{{ a.text }}</code>{% if a.cut %} <span class="muted">(cut: this argument is longer than what is shown)</span>{% endif %}</li>{% endfor %}</ol>{% if d.ssh.argv_omitted > 0 %}<span class="muted">and {{ d.ssh.argv_omitted }} more arguments, not shown</span>{% endif %}</dd>
+{% endif %}{% if d.ssh.has_stdin %}<dt>Input (stdin) as sent</dt>
+<dd><pre class="plan">{{ d.ssh.stdin.text }}</pre>{% if d.ssh.stdin.cut %}<p class="alert error" role="note"><strong>Not all of the input is shown.</strong> This is the beginning of its {{ d.ssh.stdin.bytes }} bytes. Approving sends all of it. The SHA-384 of the whole text is <code>{{ d.ssh.stdin.sha384 }}</code>.</p>{% endif %}</dd>
 {% endif %}{% if d.ssh.has_plan %}<dt>Plan</dt>
 <dd>The file <code>{{ d.ssh.plan.path }}</code>, made by <code>{{ d.ssh.plan.made_by }}</code> at {{ d.ssh.plan.made_at }}, by a run of agent key {{ d.ssh.plan.key_name }} <span class="muted">(<code>{{ d.ssh.plan.key_id }}</code>)</span>. Approving applies exactly this file: its SHA-384 is <code>{{ d.ssh.plan.sha384 }}</code>, and the target refuses the command if the file has changed since.</dd>
 <dt>Plan output</dt>
@@ -119,7 +121,7 @@
 <dd>{{ d.expires }}</dd>
 </dl>
 {% else if d.is_once %}
-<p class="alert warn" role="note">An agent is waiting to use credentials that need <strong>approval for every use</strong>. The request is shown as the agent sent it, with placeholders: Ferrowarden has not read any credential value. If you approve, Ferrowarden sends <strong>this one request</strong> now; the agent never sees the values. The approval is used up by that request. <strong>There is no approval window for it</strong>: the next use, even of an identical request, asks again.</p>
+<p class="alert warn" role="note">An agent is waiting to use credentials that need <strong>approval for every use</strong>. The whole request is shown below <strong>as the agent wrote it</strong>, with placeholders: Ferrowarden has not read any credential value. Text in it can be meant to persuade you: judge what the request does, not what it says. If you approve, Ferrowarden sends <strong>this one request</strong> now; the agent never sees the values. The approval is used up by that request. <strong>There is no approval window for it</strong>: the next use, even of an identical request, asks again.</p>
 <dl class="facts">
 <dt>Kind</dt>
 <dd><code>{{ d.kind }}</code></dd>
@@ -137,9 +139,7 @@
 <dd><code>{{ d.target }}</code></dd>
 <dt>Path</dt>
 <dd><code>{{ d.path }}</code></dd>
-<dt>Full URL as sent</dt>
-<dd><code>{{ d.url }}</code></dd>
-<dt>Request id</dt>
+{% include "ui/_approval_request.html" %}<dt>Request id</dt>
 <dd><code>{{ d.request_id }}</code></dd>
 <dt>Approval id</dt>
 <dd><code>{{ d.id }}</code></dd>
@@ -149,7 +149,7 @@
 <dd>{{ d.expires }}</dd>
 </dl>
 {% else %}
-<p class="alert warn" role="note">An agent is waiting to use the credentials below. The request is shown as the agent sent it, with placeholders: Ferrowarden has not read any credential value. Approving lets <strong>this key</strong> use these credentials at <strong>this target</strong> until the grant ends, for any request, not only this one.</p>
+<p class="alert warn" role="note">An agent is waiting to use the credentials below. The method and the URL are shown as the agent sent them, with placeholders: Ferrowarden has not read any credential value. Its headers and body are not shown, since approving covers more than this request. Approving lets <strong>this key</strong> use these credentials at <strong>this target</strong> until the grant ends, for any request, not only this one.</p>
 <dl class="facts">
 <dt>Kind</dt>
 <dd><code>{{ d.kind }}</code></dd>

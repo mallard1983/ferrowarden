@@ -1,0 +1,9 @@
+<dt>Full URL as sent</dt>
+<dd><code>{{ d.request.url.text }}</code>{% if d.request.url.cut %}<p class="alert error" role="note"><strong>Not all of the URL is shown.</strong> This is the beginning of its {{ d.request.url.bytes }} bytes. Approving sends all of it. The SHA-384 of the whole text is <code>{{ d.request.url.sha384 }}</code>.</p>{% endif %}</dd>
+<dt>Headers as sent</dt>
+<dd>{% for h in d.request.headers %}<code>{{ h.name }}: {{ h.value }}</code><br>{% endfor %}{% if d.request.headers.is_empty() %}<span class="muted">none</span>{% endif %}</dd>
+<dt>Body as sent</dt>
+<dd>{% if d.request.has_body %}<pre class="plan">{{ d.request.body.text }}</pre>{% if d.request.body.cut %}<p class="alert error" role="note"><strong>Not all of the body is shown.</strong> This is the beginning of its {{ d.request.body.bytes }} bytes. Approving sends all of it. The SHA-384 of the whole text is <code>{{ d.request.body.sha384 }}</code>.</p>{% else %}<span class="muted">{{ d.request.body.bytes }} bytes</span>{% endif %}{% else %}<span class="muted">none</span>{% endif %}</dd>
+{% if !d.request.captures.is_empty() %}<dt>Kept from the answer</dt>
+<dd>{% for c in d.request.captures %}<code>{{ c.from }}</code> <span class="muted">as session</span> <code>{{ c.name }}</code><br>{% endfor %}</dd>
+{% endif %}

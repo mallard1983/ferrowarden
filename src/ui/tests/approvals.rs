@@ -1712,6 +1712,15 @@ const CARD_URL: &str = "https://shop.example.com/pay?order=QUERYMARK";
 
 /// Open a card-use approval as the gate does, without holding a request.
 fn open_card(h: &Harness, key: &str, name: &str) -> String {
+    open_card_for(h, key, name, &shown_request(CARD_URL))
+}
+
+fn open_card_for(
+    h: &Harness,
+    key: &str,
+    name: &str,
+    shown: &crate::approvals::RequestShown,
+) -> String {
     let detail = crate::approvals::CardDetail {
         uses: std::collections::BTreeMap::from([(
             name.to_string(),
@@ -1730,6 +1739,7 @@ fn open_card(h: &Harness, key: &str, name: &str) -> String {
         method: "POST",
         url: CARD_URL,
         detail: &detail,
+        shown,
     };
     let cfg = crate::config::ApprovalConfig {
         max_pending_per_key: 50,
@@ -1784,14 +1794,10 @@ async fn a_card_use_is_listed_and_shown_with_the_card_and_which_values_never_the
     ] {
         assert!(r.body.contains(want), "missing {want:?}");
     }
-    assert!(!r.body.contains("QUERYMARK"), "no query on the page");
-    // No duration to choose, and no full URL.
-    for absent in [
-        "name=\"preset\"",
-        "name=\"minutes\"",
-        "How long",
-        "Full URL as sent",
-    ] {
+    assert_whole_request(&r.body);
+    assert!(r.body.contains("order=QUERYMARK"));
+    // No duration to choose.
+    for absent in ["name=\"preset\"", "name=\"minutes\"", "How long"] {
         assert!(!r.body.contains(absent), "unexpected {absent:?}");
     }
     assert!(r
@@ -2115,6 +2121,7 @@ fn open_every_use(h: &Harness, items: &[&str]) -> String {
         origin: &origin,
         method: "POST",
         url: "https://pve.example.com:8006/api2/json/nodes",
+        shown: &shown_request("https://pve.example.com:8006/api2/json/nodes"),
         required: &required,
         limits: &limits,
         global_max: 480,
@@ -2150,6 +2157,7 @@ async fn an_every_use_forward_has_no_duration_and_approving_it_makes_no_grant() 
     assert!(r.body.contains("Approve this one request"));
     assert!(r.body.contains("no approval window"));
     assert!(r.body.contains("pve_ticket") && r.body.contains("pve_write"));
+    assert_whole_request(&r.body);
     // No duration to choose.
     assert!(!r.body.contains("name=\"preset\"") && !r.body.contains("name=\"minutes\""));
     let csrf = r.csrf();
@@ -3478,6 +3486,7 @@ fn open_ssh_with(
     one_shot: bool,
     plan: Option<crate::approvals::PlanShown>,
 ) -> String {
+    let stdin = format!("<b>{{{{vault:x}}}}</b>{}", "s".repeat(16 * 1024));
     let sent: Vec<String> = argv.iter().map(|a| a.to_string()).collect();
     let detail = crate::approvals::SshDetail {
         target: "docker1-ro".to_string(),
@@ -3491,7 +3500,8 @@ fn open_ssh_with(
         program: "docker".to_string(),
         profile: Some("free".to_string()),
         arg_count: sent.len().saturating_sub(1),
-        stdin_bytes: 0,
+        stdin_bytes: stdin.len(),
+        stdin: one_shot.then(|| crate::approvals::ShownText::new(&stdin)),
         argv: one_shot.then(|| crate::approvals::ShownArgv::new(&sent)),
         plan,
         write_file: None,
@@ -4001,4 +4011,90 @@ async fn a_not_before_typed_is_kept_when_the_form_is_shown_again_after_an_error(
         "the time is kept: {}",
         r.body
     );
+}
+
+// ── The whole request on the page ────────────────────────────────────────────
+
+/// A request with something in every part the page shows, and a body that
+/// tries to be markup.
+fn shown_request(url: &str) -> crate::approvals::RequestShown {
+    let request = serde_json::from_value(serde_json::json!({
+        "method": "POST",
+        "url": url,
+        "headers": { "X-Ask": "Bearer {{vault:x}}" },
+        "body": { "amount": "<b>12</b>" },
+    }))
+    .unwrap();
+    let capture: Vec<crate::sessions::CaptureSpec> =
+        serde_json::from_value(serde_json::json!([{ "from": "json:/tok", "as": "kept" }])).unwrap();
+    crate::approvals::RequestShown::new(&request, Some(&capture))
+}
+
+/// The page shows every part of [`shown_request`], escaped.
+fn assert_whole_request(body: &str) {
+    for want in [
+        "Full URL as sent",
+        "Headers as sent",
+        "<code>X-Ask: Bearer {{vault:x}}</code>",
+        "Body as sent",
+        "&#60;b&#62;12&#60;/b&#62;",
+        "Kept from the answer",
+        "<code>json:/tok</code>",
+        "<code>kept</code>",
+        "judge what the request does",
+    ] {
+        assert!(body.contains(want), "missing {want:?}");
+    }
+    assert!(!body.contains("<b>12"), "not escaped");
+    assert!(!body.contains("Not all of the"), "nothing was cut");
+}
+
+#[tokio::test]
+async fn the_link_page_shows_the_whole_request_of_a_one_shot() {
+    let h = harness(full_opts()).await;
+    let id = open_card(&h, "agent-a", "Visa");
+    let r = link_page(&h, &mut Browser::new(), &id).await;
+    assert_whole_request(&r.body);
+    h.assert_no_leaks(&[]);
+}
+
+#[tokio::test]
+async fn the_input_of_an_ssh_one_shot_is_shown_escaped_and_says_when_it_is_cut() {
+    let h = harness(full_opts()).await;
+    let id = open_ssh(&h, "agent-a", &["docker", "ps"], true);
+    let mut b = signed_in(&h).await;
+    let page = b.get(&h, &format!("/ui/approvals/{id}")).await;
+    let link = link_page(&h, &mut Browser::new(), &id).await;
+    for r in [page, link] {
+        assert!(r.body.contains("Input (stdin) as sent"));
+        assert!(r.body.contains("&#60;b&#62;{{vault:x}}&#60;/b&#62;"));
+        assert!(r.body.contains("Not all of the input is shown."));
+        assert!(!r.body.contains("<b>{{vault:x}}"), "not escaped");
+    }
+    let grant = open_ssh(&h, "agent-b", &["docker", "ps"], false);
+    let r = b.get(&h, &format!("/ui/approvals/{grant}")).await;
+    assert!(!r.body.contains("as sent</dt>"), "a grant shows no input");
+}
+
+#[tokio::test]
+async fn a_body_or_url_that_is_cut_says_so_in_red() {
+    let h = harness(full_opts()).await;
+    let long = "a".repeat(16 * 1024);
+    let request = serde_json::from_value(serde_json::json!({
+        "method": "POST",
+        "url": format!("{CARD_URL}{long}"),
+        "body": format!("{long}THE_END"),
+    }))
+    .unwrap();
+    let shown = crate::approvals::RequestShown::new(&request, None);
+    let id = open_card_for(&h, "agent-a", "Visa", &shown);
+    let r = link_page(&h, &mut Browser::new(), &id).await;
+    for what in ["body", "URL"] {
+        let says = format!(
+            "<p class=\"alert error\" role=\"note\"><strong>Not all of the {what} is shown."
+        );
+        assert!(r.body.contains(&says), "{what}");
+    }
+    assert!(r.body.contains(&format!("its {} bytes", long.len() + 7)));
+    assert!(!r.body.contains("THE_END"));
 }

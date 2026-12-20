@@ -83,6 +83,9 @@
 //! `api::approval_service`, which only the admin API and the admin UI call.
 //! No agent route reaches them.
 
+mod shown;
+pub use shown::{visible, RequestShown, ShownText};
+
 use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use chrono_tz::Tz;
 use serde_json::{json, Value};
@@ -458,7 +461,8 @@ pub struct ShownArgv {
 
 impl ShownArgv {
     /// The argv as the agent sent it (placeholders are refused in argv, so
-    /// there are none to show), cut for display.
+    /// there are none to show), cut for display, with characters that would
+    /// hide or reorder text written as their codes ([`visible`]).
     pub fn new(argv: &[String]) -> Self {
         let mut truncated = Vec::new();
         let args = argv
@@ -470,7 +474,7 @@ impl ShownArgv {
                 if shown.len() < a.len() {
                     truncated.push(i);
                 }
-                shown
+                visible(&shown)
             })
             .collect();
         Self {
@@ -564,6 +568,8 @@ pub struct SshDetail {
     pub stdin_bytes: usize,
     /// The command as sent: a one-shot only.
     pub argv: Option<ShownArgv>,
+    /// The stdin template as sent, with its placeholders: a one-shot only.
+    pub stdin: Option<ShownText>,
     /// The plan the approval is bound to: a one-shot of a `bind_file` rule
     /// only.
     pub plan: Option<PlanShown>,
@@ -615,6 +621,7 @@ impl SshDetail {
     pub fn without_argv(&self) -> Self {
         Self {
             argv: None,
+            stdin: None,
             plan: None,
             ..self.clone()
         }
@@ -651,6 +658,9 @@ impl SshDetail {
                 "truncated": argv.truncated,
                 "omitted": argv.omitted,
             });
+        }
+        if let Some(stdin) = &self.stdin {
+            body["stdin"] = stdin.to_json();
         }
         if let Some(plan) = &self.plan {
             body["plan"] = plan.to_json();
@@ -832,6 +842,10 @@ pub struct PendingView {
     /// What an `ssh_exec` approval is for (`None` otherwise). Its `argv` is
     /// set only for a one-shot.
     pub ssh: Option<SshDetail>,
+    /// The whole request as the agent sent it, for a forward that the approval
+    /// lets through once (`None` for a grant, which covers any request, and
+    /// for every other kind).
+    pub request: Option<RequestShown>,
     pub method: String,
     pub scheme: String,
     /// Host, with `:port` when it is not the scheme's default. For an
@@ -899,13 +913,16 @@ impl PendingView {
             body["one_shot"] = json!(self.is_one_shot());
             return body;
         }
+        if let Some(request) = &self.request {
+            body["request"] = request.to_json();
+        }
         match (&self.create, &self.rotate, &self.card) {
             // A create or a rotation has no method, origin or URL: it is not
             // a request to a target.
             (Some(create), _, _) => body["create"] = create.to_json(),
             (None, Some(rotate), _) => body["rotate"] = rotate.to_json(),
-            // A card use shows the target's host and path, not the query (a
-            // query can hold anything the agent put there).
+            // The query of a card use is in `request` alone, and not here: it
+            // can hold anything the agent put there.
             (None, None, Some(card)) => {
                 body["card_use"] = card.to_json();
                 body["method"] = json!(self.method);
@@ -940,12 +957,15 @@ pub fn path_of(url: &str) -> String {
     truncate(&path, MAX_PATH_CHARS)
 }
 
-/// The whole of `url` **as it is sent**, placeholders as written, cut to
-/// [`MAX_URL_CHARS`] characters. A URL that does not parse is refused by the
-/// forwarder; it is shown as written.
+/// The whole of `url` **as it is sent**, placeholders as written. A URL that
+/// does not parse is refused by the forwarder; it is shown as written.
+fn whole_url_as_sent(url: &str) -> String {
+    Marked::parse(url).map_or_else(|| url.to_string(), |m| m.display())
+}
+
+/// [`whole_url_as_sent`], cut to [`MAX_URL_CHARS`] characters.
 pub fn url_as_sent(url: &str) -> String {
-    let shown = Marked::parse(url).map_or_else(|| url.to_string(), |m| m.display());
-    truncate(&shown, MAX_URL_CHARS)
+    truncate(&whole_url_as_sent(url), MAX_URL_CHARS)
 }
 
 /// One live grant, as the UI and the admin API show it.
@@ -1361,6 +1381,8 @@ pub struct CardRequest<'a> {
     /// The URL as the agent sent it.
     pub url: &'a str,
     pub origin: &'a Origin,
+    /// The request as the approver sees it.
+    pub shown: &'a RequestShown,
 }
 
 /// The card-use request an approval is asked for.
@@ -1377,6 +1399,8 @@ pub struct CardAsk<'a> {
     /// The URL as the agent sent it (placeholders, never values).
     pub url: &'a str,
     pub detail: &'a CardDetail,
+    /// The request as the approver sees it.
+    pub shown: &'a RequestShown,
 }
 
 /// What a check does when it opens a new approval: record `approval_requested`
@@ -1414,6 +1438,8 @@ struct OneShot<'a> {
     target: Option<(&'a str, &'a Origin, &'a str)>,
     /// The SSH command an `ssh_exec` approval is for.
     ssh: Option<SshDetail>,
+    /// The forward request as the approver sees it.
+    request: Option<RequestShown>,
     /// The item that allows no grant (a forward for every use), and the
     /// sessions the request uses.
     max_item: Option<String>,
@@ -1455,6 +1481,8 @@ pub struct OnceAsk<'a> {
     pub required: &'a Required,
     pub limits: &'a Limits,
     pub global_max: u32,
+    /// The request as the approver sees it.
+    pub shown: &'a RequestShown,
 }
 
 /// The request a forward gate for every use decides on.
@@ -1465,6 +1493,8 @@ pub struct OnceRequest<'a> {
     pub method: &'a str,
     pub url: &'a str,
     pub origin: &'a Origin,
+    /// The request as the approver sees it.
+    pub shown: &'a RequestShown,
 }
 
 /// A held request counts against its key's `max_waiters_per_key` until this
@@ -1853,6 +1883,7 @@ impl ApprovalStore {
                     rotate: None,
                     card: None,
                     ssh: ask.ssh.map(SshDetail::without_argv),
+                    request: None,
                     method: truncate(ask.method, MAX_METHOD_CHARS),
                     scheme,
                     host,
@@ -1912,6 +1943,7 @@ impl ApprovalStore {
             rotate: None,
             card: None,
             ssh: None,
+            request: None,
             target: None,
             max_item: None,
             max_item_label: None,
@@ -1944,6 +1976,7 @@ impl ApprovalStore {
             rotate: Some(ask.detail.clone()),
             card: None,
             ssh: None,
+            request: None,
             target: None,
             max_item: None,
             max_item_label: None,
@@ -1986,6 +2019,7 @@ impl ApprovalStore {
             rotate: None,
             card: Some(ask.detail.clone()),
             ssh: None,
+            request: Some(ask.shown.clone()),
             target: Some((ask.method, ask.origin, ask.url)),
             max_item: None,
             max_item_label: None,
@@ -2020,6 +2054,7 @@ impl ApprovalStore {
             rotate: None,
             card: None,
             ssh: None,
+            request: Some(ask.shown.clone()),
             target: Some((ask.method, ask.origin, ask.url)),
             max_item,
             max_item_label: None,
@@ -2069,6 +2104,7 @@ impl ApprovalStore {
             rotate: None,
             card: None,
             ssh: Some(ask.detail.clone()),
+            request: None,
             target: None,
             max_item,
             max_item_label,
@@ -2157,6 +2193,7 @@ impl ApprovalStore {
                     rotate: ask.rotate.clone(),
                     card: ask.card.clone(),
                     ssh: ask.ssh.clone(),
+                    request: ask.request.clone(),
                     method: ask
                         .target
                         .map(|(m, _, _)| truncate(m, MAX_METHOD_CHARS))
@@ -2515,6 +2552,7 @@ impl ApprovalStore {
                 .map(|s| (s.target.clone(), s.target_version.clone())),
             view: PendingView {
                 ssh: pending.view.ssh.as_ref().map(SshDetail::without_argv),
+                request: None,
                 ..pending.view.clone()
             },
             until: start + ChronoDuration::from_std(ttl).unwrap_or(ChronoDuration::zero()),
@@ -3547,6 +3585,7 @@ pub async fn gate_card_use(
         method: request.method,
         url: request.url,
         detail: request.detail,
+        shown: request.shown,
     };
     let opened = |view: &PendingView, token: &LinkToken| announce(state, ctx, view, token);
     let run = || {
@@ -3584,6 +3623,7 @@ pub async fn gate_forward_once(
         required: request.required,
         limits: request.limits,
         global_max: state.config.approval.max_grant_minutes,
+        shown: request.shown,
     };
     let opened = |view: &PendingView, token: &LinkToken| announce(state, ctx, view, token);
     let run = || {
