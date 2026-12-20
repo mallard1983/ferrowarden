@@ -326,7 +326,7 @@ git pull
 docker compose up -d --build
 ```
 
-The state (agent keys, approvers, the id key) is on the `ferrowarden-data` volume and stays. [CHANGELOG.md](../CHANGELOG.md) lists what to do for a given release. Back the volume up with the rest of your Docker volumes; it holds hashes of agent keys and the approvers' authenticator secrets, never a credential.
+The state (agent keys, approvers, the id key) is on the `ferrowarden-data` volume and stays. [CHANGELOG.md](../CHANGELOG.md) lists what to do for a given release. Back the volume up, but keep the copy with your secret files: it holds no credential of the store, but it does hold the approvers' authenticator secrets and the key that signs tickets for SSH hosts ([what it holds and what a restore brings back](operations.md#backup-and-recovery)).
 
 ### Backups and the store
 
