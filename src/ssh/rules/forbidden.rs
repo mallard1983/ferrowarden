@@ -65,6 +65,100 @@ pub const RUNNER_PROGRAMS: &[&str] = &[
     "systemd-run",
     "machinectl",
     "ssh",
+    // Limits, scheduling, CPUs and the architecture a program is told it has
+    // (`setarch` and the names it is installed under).
+    "prlimit",
+    "chrt",
+    "uclampset",
+    "choom",
+    "numactl",
+    "setarch",
+    "linux32",
+    "linux64",
+    "uname26",
+    "i386",
+    "i486",
+    "i586",
+    "i686",
+    "x86_64",
+    "cgexec",
+    "cpulimit",
+    // Another group, user, label, capability set or sandbox.
+    "sg",
+    "newgrp",
+    "runcon",
+    "aa-exec",
+    "capsh",
+    "gosu",
+    "su-exec",
+    "setuidgid",
+    "chpst",
+    "run0",
+    "bwrap",
+    "firejail",
+    "fakeroot",
+    "proot",
+    "systemd-nspawn",
+    // Services, sessions and terminals.
+    "start-stop-daemon",
+    "daemonize",
+    "tini",
+    "dumb-init",
+    "catatonit",
+    "dbus-run-session",
+    "dbus-launch",
+    "systemd-inhibit",
+    "systemd-cat",
+    "systemd-socket-activate",
+    "screen",
+    "tmux",
+    "dtach",
+    "expect",
+    "unbuffer",
+    "rlwrap",
+    "ssh-agent",
+    "sshpass",
+    "autossh",
+    "slogin",
+    "proxychains",
+    "proxychains4",
+    "torsocks",
+    "socat",
+    // Run many, or run on a change.
+    "run-parts",
+    "run-one",
+    "sem",
+    "entr",
+    // Debuggers and profilers.
+    "gdbserver",
+    "lldb",
+    "perf",
+    "valgrind",
+    "bpftrace",
+    // The dynamic loader, started by name: it runs the program after it.
+    "ld.so",
+];
+
+/// The dynamic loader under the names it is installed as
+/// (`ld-linux-x86-64.so.2`, `ld-musl-aarch64.so.1`), a runner like those in
+/// [`RUNNER_PROGRAMS`].
+pub const RUNNER_PREFIXES: &[&str] = &["ld-linux", "ld-musl"];
+
+/// Programs with an option that runs a program or a command line: their
+/// names, the letters of the option in a single-dash bundle (conservative: a
+/// bundle such as fd's `-exml` is refused for its `x`), and its long names,
+/// refused by abbreviation.
+pub const OPTION_RUNNERS: &[(&[&str], &[char], &[&str])] = &[
+    (&["sort"], &[], &["--compress-program"]),
+    (&["split"], &[], &["--filter"]),
+    (&["rg"], &[], &["--pre", "--hostname-bin"]),
+    (&["fd", "fdfind"], &['x', 'X'], &["--exec", "--exec-batch"]),
+    (&["tcpdump"], &['z'], &[]),
+    (
+        &["nc", "ncat", "netcat"],
+        &['e', 'c'],
+        &["--exec", "--sh-exec", "--lua-exec"],
+    ),
 ];
 
 /// Programs that take their program text as an argument, so a rule cannot
@@ -137,7 +231,9 @@ pub const CONTAINER_VERBS: &[&str] = &["exec", "attach", "debug", "cp"];
 
 /// `git` options that make git run a program the argument names: `-c` (any
 /// config value, `core.sshCommand`, `core.pager`, ...), `--config-env`,
-/// `--exec-path`, `--upload-pack` and `--receive-pack`. Refused wherever they
+/// `--exec-path`, `--upload-pack`, `--receive-pack`, `--exec` (of `push`,
+/// `ls-remote`, `archive`, `fetch-pack`, `send-pack` and `rebase`) and
+/// `--open-files-in-pager` (of `grep`). Refused wherever they
 /// stand in argv, and by unambiguous abbreviation (git accepts `--upload-p`),
 /// which here means any option of three or more characters that begins like
 /// one of the long names.
@@ -146,26 +242,81 @@ pub const GIT_LONG_OPTIONS: &[&str] = &[
     "--exec-path",
     "--upload-pack",
     "--receive-pack",
+    "--exec",
+    "--open-files-in-pager",
 ];
 
-/// Long options of `git rebase` (`--exec`), `git difftool` and `git mergetool`
-/// (`--extcmd`, `--tool`) that run a program. Refused with the subcommand
-/// anywhere in argv, by abbreviation like [`GIT_LONG_OPTIONS`]. The short
-/// forms are `-x` (rebase, difftool, mergetool: any argument starting `-x`)
-/// and `-t` (difftool, mergetool: any argument starting `-t`).
-pub const GIT_EXEC_OPTIONS: &[&str] = &["--exec", "--extcmd", "--tool"];
+/// Options of one `git` subcommand that run a program, refused with the
+/// subcommand anywhere in argv: the subcommand, the letters of the short forms
+/// in a single-dash bundle, and the long forms, by abbreviation like
+/// [`GIT_LONG_OPTIONS`]. `--template` names a directory whose hooks the new
+/// repository gets and runs. (`-u` of `clone`, `fetch`, `pull` and `ls-remote`
+/// is `--upload-pack`, and `-x` of `rebase` is `--exec`.)
+pub const GIT_SUBCOMMAND_OPTIONS: &[(&str, &[char], &[&str])] = &[
+    ("clone", &['u'], &["--template"]),
+    ("init", &[], &["--template"]),
+    ("init-db", &[], &["--template"]),
+    ("fetch", &['u'], &[]),
+    ("pull", &['u'], &[]),
+    ("ls-remote", &['u'], &[]),
+    ("grep", &['O'], &[]),
+    ("rebase", &['x'], &[]),
+    ("difftool", &['x', 't'], &["--extcmd", "--tool"]),
+    ("mergetool", &['x', 't'], &["--extcmd", "--tool"]),
+    ("daemon", &[], &["--access-hook"]),
+    ("svn", &[], &["--authors-prog"]),
+];
 
 /// `git` subcommands that run code or write configuration that later runs
 /// code, refused wherever one stands in argv: `filter-branch` and
 /// `filter-repo` run commands per commit, and `config` can write
 /// `core.pager`, `core.sshCommand` or `alias.*` for a later run, so it is
-/// refused whole. Others are refused only with a companion word (see
-/// [`GIT_COMPANIONS`]).
-pub const GIT_CODE_SUBCOMMANDS: &[&str] = &["filter-branch", "filter-repo", "config"];
+/// refused whole. So are `send-email`, whose many program options (`--to-cmd`,
+/// `--sendmail-cmd`, a path as `--smtp-server`) its parser also takes with one
+/// dash and in any case; `remote-ext` and `merge-index`, which run the command
+/// that is their argument; `instaweb` and `web--browse`, which start a server
+/// or a browser by name; and the helpers behind `bisect` and `submodule`.
+/// Others are refused only with a companion word (see [`GIT_COMPANIONS`]).
+pub const GIT_CODE_SUBCOMMANDS: &[&str] = &[
+    "filter-branch",
+    "filter-repo",
+    "config",
+    "send-email",
+    "remote-ext",
+    "merge-index",
+    "instaweb",
+    "web--browse",
+    "bisect--helper",
+    "submodule--helper",
+];
 
 /// `git` subcommand and the word that makes it run a program, both anywhere
-/// in argv: `bisect run`, `submodule foreach`.
-pub const GIT_COMPANIONS: &[(&str, &str)] = &[("bisect", "run"), ("submodule", "foreach")];
+/// in argv: `bisect run`, `bisect visualize` (and `view`), which takes the
+/// name of a viewer, and `submodule foreach`.
+pub const GIT_COMPANIONS: &[(&str, &str)] = &[
+    ("bisect", "run"),
+    ("bisect", "visualize"),
+    ("bisect", "view"),
+    ("submodule", "foreach"),
+];
+
+/// The options before the subcommand that say which repository `git` works
+/// on. Its configuration and hooks name programs that git runs, so which one
+/// it is is the operator's to say: a rule may write one out
+/// (`git -C /srv/site pull`), but a wildcard that could stand before the
+/// subcommand (`git **`) does not take one ([`check_filled`]).
+pub const GIT_REPOSITORY_OPTIONS: &[&str] = &["-C", "--git-dir", "--work-tree", "--bare"];
+
+/// The options before the subcommand whose value is the next word, so that
+/// the value is not taken for the subcommand.
+const GIT_VALUE_OPTIONS: &[&str] = &[
+    "-C",
+    "--git-dir",
+    "--work-tree",
+    "--namespace",
+    "--super-prefix",
+    "--attr-source",
+];
 
 /// `tar` long options that run a program. Refused by abbreviation (GNU tar
 /// accepts any unambiguous prefix). Also refused: any single-dash bundle
@@ -198,11 +349,11 @@ pub const SCP_SFTP_LETTERS: &[char] = &['S', 'o', 'F', 'D'];
 /// refused by abbreviation, together with any argument that starts `-TT`.
 pub const ZIP_LONG_OPTIONS: &[&str] = &["--unzip-command"];
 
-/// The `git` subcommands whose `-u` is the short form of `--upload-pack`.
-pub const GIT_UPLOAD_PACK_COMMANDS: &[&str] = &["clone", "fetch", "pull", "ls-remote"];
-
 const PRIVILEGE: Reason = "a program that runs as another user (sudo, doas, su, runuser, pkexec): there are no sudo rules in v0.5.0";
 const RUNNER: Reason = "a program that runs another program from its arguments (env, xargs, timeout, nohup, ssh and the like)";
+const OPTION_RUNNER: Reason = "an option that runs a program (sort --compress-program, split --filter, rg --pre, fd -x, tcpdump -z, nc -e and the like)";
+const IP: Reason =
+    "ip with netns exec or vrf exec, which run a program, or -batch, whose commands no rule saw";
 const PROGRAM_ARG: Reason =
     "awk or sed, which take their program as an argument (and can run commands)";
 const EDITOR: Reason = "an editor or pager (vi, vim, less, man and the like), which runs commands from its arguments or input";
@@ -216,7 +367,8 @@ const FIND: Reason = "find with an action that runs a program or writes files (-
 const CONTAINER: Reason =
     "a container runtime with exec, attach, debug or cp, which run a command no rule saw inside a container";
 const GIT: Reason =
-    "git with an option or subcommand that runs a program (-c, config, --exec-path, --upload-pack, rebase --exec, bisect run, submodule foreach, filter-branch, difftool --extcmd, ...)";
+    "git with an option or subcommand that runs a program (-c, config, --exec-path, --upload-pack, --exec, grep -O, init --template, bisect run, submodule foreach, filter-branch, send-email, difftool --extcmd, ...)";
+const GIT_REPOSITORY: Reason = "git with -C, --git-dir, --work-tree or --bare where the rule has a wildcard: they choose the repository, whose configuration and hooks name programs, so the rule must write them out";
 
 /// One word of what is being checked: a rule's literal, or what a wildcard of
 /// the rule could stand for.
@@ -265,6 +417,13 @@ fn bundle_has(arg: &str, letters: &[char]) -> bool {
         && arg.chars().skip(1).any(|c| letters.contains(&c))
 }
 
+/// Is one of `lits` a short option of `letters`, alone or in a bundle, or a
+/// long one of `longs`, abbreviated or not?
+fn has_option(lits: &[&str], letters: &[char], longs: &[&str]) -> bool {
+    lits.iter()
+        .any(|a| bundle_has(a, letters) || is_long_option(a, longs))
+}
+
 /// Does a `git` command line, as these literals, run a program?
 fn git_runs_code(lits: &[&str]) -> bool {
     let has = |word: &str| lits.contains(&word);
@@ -277,18 +436,27 @@ fn git_runs_code(lits: &[&str]) -> bool {
     // A short option of a subcommand may be bundled with others and carry
     // its value glued on (`git rebase -ixid main` is `-i -x id`), so a letter
     // anywhere in a single-dash word counts, wherever the bundle starts.
-    let bundled = |letter: char| lits.iter().any(|a| bundle_has(a, &[letter]));
-    let upload_pack_short = bundled('u') && GIT_UPLOAD_PACK_COMMANDS.iter().any(|c| has(c));
-    upload_pack_short
+    let of_subcommand = GIT_SUBCOMMAND_OPTIONS
+        .iter()
+        .any(|(sub, letters, longs)| has(sub) && has_option(lits, letters, longs));
+    of_subcommand
         || short("-c")
         || lits.iter().any(|a| is_long_option(a, GIT_LONG_OPTIONS))
         || GIT_CODE_SUBCOMMANDS.iter().any(|c| has(c))
         || GIT_COMPANIONS.iter().any(|(a, b)| has(a) && has(b))
-        || (has("rebase") && (bundled('x') || lits.iter().any(|a| is_long_option(a, &["--exec"]))))
-        || ((has("difftool") || has("mergetool"))
-            && (bundled('x')
-                || bundled('t')
-                || lits.iter().any(|a| is_long_option(a, GIT_EXEC_OPTIONS))))
+}
+
+/// Does an `ip` command line, as these literals, run a program, or commands
+/// from a file? `ip` takes any beginning of a word of its own (`ip net e` is
+/// `ip netns exec`), and an option with one dash or two.
+fn ip_runs_code(lits: &[&str]) -> bool {
+    let has = |word: &str| lits.iter().any(|a| !a.is_empty() && word.starts_with(a));
+    let batch = |a: &&str| {
+        a.strip_prefix("--")
+            .or(a.strip_prefix('-'))
+            .is_some_and(|name| !name.is_empty() && "batch".starts_with(name))
+    };
+    (has("exec") && (has("netns") || has("vrf"))) || lits.iter().any(batch)
 }
 
 fn check(args: &[Arg<'_>], mode: Mode) -> Result<(), Reason> {
@@ -309,8 +477,16 @@ fn check(args: &[Arg<'_>], mode: Mode) -> Result<(), Reason> {
     if PRIVILEGE_PROGRAMS.contains(&base) {
         return Err(PRIVILEGE);
     }
-    if RUNNER_PROGRAMS.contains(&base) {
+    if RUNNER_PROGRAMS.contains(&base) || RUNNER_PREFIXES.iter().any(|p| base.starts_with(p)) {
         return Err(RUNNER);
+    }
+    if OPTION_RUNNERS.iter().any(|(names, letters, longs)| {
+        names.contains(&base) && has_option(&literals, letters, longs)
+    }) {
+        return Err(OPTION_RUNNER);
+    }
+    if base == "ip" && ip_runs_code(&literals) {
+        return Err(IP);
     }
     if PROGRAM_ARG_PROGRAMS.contains(&base) {
         return Err(PROGRAM_ARG);
@@ -396,4 +572,51 @@ pub fn check_rule(pattern: &[Tok], stdin: bool) -> Result<(), Reason> {
 pub fn check_request(argv: &[String], stdin: bool) -> Result<(), Reason> {
     let args: Vec<Arg<'_>> = argv.iter().map(|a| Arg::Lit(a)).collect();
     check(&args, Mode::Request { stdin })
+}
+
+/// Check what the wildcards of a rule stand for in `argv`, which the rule
+/// matches. What is refused here may be in a rule when it is written out, so
+/// neither [`check_rule`] nor [`check_request`] can tell: only `git`'s choice
+/// of a repository, [`GIT_REPOSITORY_OPTIONS`].
+///
+/// A wildcard after a subcommand the rule writes out is not looked at: there
+/// `-C` is an option of the subcommand (`git log -C`), and so is `--git-dir`
+/// (`git rev-parse --git-dir`). With no subcommand written out, one of them
+/// anywhere in what the wildcards stand for is refused.
+pub fn check_filled(pattern: &[Tok], argv: &[String]) -> Result<(), Reason> {
+    if argv
+        .first()
+        .is_none_or(|program| base_name(program) != "git")
+    {
+        return Ok(());
+    }
+    let mut value = false;
+    for (i, tok) in pattern.iter().enumerate().skip(1) {
+        let filled = match tok {
+            Tok::Lit(word) => {
+                if !value && !word.starts_with('-') {
+                    // The subcommand.
+                    return Ok(());
+                }
+                value = !value && GIT_VALUE_OPTIONS.contains(&word.as_str());
+                continue;
+            }
+            // The directory of a `-C` the rule writes out: any one, if the
+            // rule says so.
+            Tok::One if value => {
+                value = false;
+                continue;
+            }
+            Tok::One => argv.get(i..=i),
+            Tok::Rest => argv.get(i..),
+        };
+        let chooses = |arg: &String| {
+            let name = arg.split('=').next().unwrap_or(arg);
+            GIT_REPOSITORY_OPTIONS.contains(&name)
+        };
+        if filled.unwrap_or_default().iter().any(chooses) {
+            return Err(GIT_REPOSITORY);
+        }
+    }
+    Ok(())
 }
