@@ -114,7 +114,7 @@ The check is an allow-list at every level: a key, a type or a value that it does
 - **Images** are pinned by digest, `name@sha256:…` (`image_not_pinned`); `build` is refused.
 - **No way into another container or the host**: no `privileged`, added capabilities, devices, shared PID, IPC, network, UTS, user or cgroup namespace, host networking, `volumes_from`, other runtime, provider, lifecycle hook, Docker socket, added group, or security option besides `no-new-privileges`. A `sysctls` key must start with `net.`.
 - **Volumes** are the project's own, with Docker's `local` driver and no options. An external one, or one with a `name`, is refused.
-- **Networks** use the `bridge` driver and no driver options. An external network is allowed, but not one called `host` or `container:…`.
+- **Networks** use the `bridge` driver and no driver options. An external network is allowed, but not one called `host` or `container:…`, and not by its ID: a name of 12 or more hexadecimal digits is refused, because it can be the ID of the host's network (`network_name`).
 - **Secrets and configs** come from a registered `file`, or, for a config, from `content`.
 - **Logging** drivers are `json-file`, `local` and `none`, which keep the output on the host (`logging_driver`). A service that names none gets the default of the Docker daemon, so where that is another driver every service must name one of these.
 - `container_name` may not look like Ferrowarden or a vault, and a project may not set a label that starts with `com.docker.compose.` or `dev.ferrowarden.` (`label_reserved`).
