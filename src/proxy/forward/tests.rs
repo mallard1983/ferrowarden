@@ -1088,6 +1088,36 @@ fn a_header_sent_more_than_once_keeps_every_value_scrubbed() {
     assert_eq!(out.headers["x-one"], "1");
 }
 
+#[test]
+fn a_secret_that_joining_repeated_values_would_make_is_not_returned() {
+    let (a, b) = (
+        crate::test_values::random_secret(),
+        crate::test_values::random_secret(),
+    );
+    let mut headers = HeaderMap::new();
+    for (name, value) in [("x-echo", &a), ("x-echo", &b), ("x-other", &a)] {
+        headers.append(
+            reqwest::header::HeaderName::from_static(name),
+            value.parse().unwrap(),
+        );
+    }
+    let up = UpstreamResponse {
+        status: 200,
+        headers,
+        body: b"{}".to_vec().into(),
+        tls: None,
+    };
+    let whole = format!("{a}, {b}");
+    let out = render_response(
+        &up,
+        &[Secret::redacted(&whole)],
+        false,
+        &RedactSet::default(),
+    );
+    assert!(out.headers["x-echo"] == crate::proxy::scrub::REDACTED);
+    assert!(out.headers["x-other"] == a, "a part of it is no secret");
+}
+
 /// Who the token is for: a user, a password or both, with their escapes
 /// decoded, as the HTTP client sends them (an API test compares the two).
 #[test]

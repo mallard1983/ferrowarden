@@ -359,6 +359,14 @@ impl ScrubSet {
         self.replace(text.as_bytes())
             .map(|out| String::from_utf8(out).unwrap_or_else(|_| REDACTED.to_string()))
     }
+
+    /// Whether `values`, with `between` between them, hold a form that none
+    /// of them holds alone: each one is scrubbed by itself.
+    pub fn is_made_by_joining(&self, values: &[&str], between: &str) -> bool {
+        let scrubbed = |text: &str| self.replace_str(text).unwrap_or_else(|| text.to_string());
+        let alone: Vec<String> = values.iter().map(|v| scrubbed(v)).collect();
+        scrubbed(&values.join(between)) != alone.join(between)
+    }
 }
 
 /// Scrub a response string: first every encoding of the credential values

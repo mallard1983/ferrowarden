@@ -613,6 +613,18 @@ pub fn render_response(
         }
     }
 
+    for (name, shown) in &mut resp_headers {
+        let sent: Vec<&str> = up
+            .headers
+            .get_all(name.as_str())
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        if sent.len() > 1 && secrets.is_made_by_joining(&sent, repeated_separator(name)) {
+            *shown = crate::proxy::scrub::REDACTED.to_string();
+        }
+    }
+
     let (body, body_encoding) = match std::str::from_utf8(&up.body) {
         _ if encoded => (ENCODED_BODY_WITHHELD.to_string(), "utf8"),
         Ok(text) => {
