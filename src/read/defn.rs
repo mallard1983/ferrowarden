@@ -322,6 +322,33 @@ allow /var/log/nginx/error.log
         v.iter().map(|x| (*x).to_owned()).collect()
     }
 
+    /// The examples an operator copies from the documents are valid.
+    #[test]
+    fn the_documented_definitions_parse() {
+        let pages = [
+            include_str!("../../docs/ferrowarden-read.md"),
+            include_str!("../../docs/ssh-guide.md"),
+        ];
+        let (mut reads, mut hosts) = (0, 0);
+        for page in pages {
+            for block in page.split("\n```text\n").skip(1) {
+                // Only a line that is the fence alone ends the example.
+                let (text, _) = block.split_once("\n```\n").unwrap();
+                if text.lines().any(|l| l.starts_with("run ")) {
+                    assert!(Definition::parse(text).is_ok(), "{text}");
+                    reads += 1;
+                } else if text.starts_with("service ") {
+                    assert!(
+                        crate::read::vaults::HostReads::parse(text).is_ok(),
+                        "{text}"
+                    );
+                    hosts += 1;
+                }
+            }
+        }
+        assert_eq!((reads, hosts), (3, 1));
+    }
+
     #[test]
     fn a_control_character_in_run_is_an_error() {
         for bad in ["a\0b", "\u{1b}[m", "a\u{7f}"] {

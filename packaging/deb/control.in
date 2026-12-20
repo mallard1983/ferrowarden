@@ -9,10 +9,15 @@ Homepage: https://github.com/mallard1983/ferrowarden
 Recommends: openssh-server, sudo
 Description: host programs of a Ferrowarden SSH target
  ferrowarden-exec (the forced command of a run user), ferrowarden-install
- (the root helper that writes a file for write-file) and ferrowarden-compose
- (the root helper that runs a Docker Compose project with protected files),
- as static executables, and the directories they keep their state in.
+ (the root helper that writes a file for write-file), ferrowarden-compose
+ (the root helper that runs a Docker Compose project with protected files) and
+ ferrowarden-read (the root helper that runs a read the operator defined, such
+ as of a log only root can open), as static executables, and the directories
+ they keep their state in.
+ .
+ Not for the host that runs Ferrowarden or its vault: install only
+ ferrowarden-exec and ferrowarden-read there, from the release archive.
  .
  This package makes no user and writes no sudoers entry. The run users, the
- sudoers entries, install.pub, install.conf and the project registrations are
- set up by the operator, as docs/ferrowarden-exec.md says.
+ sudoers entries, install.pub, install.conf, the project registrations and the
+ definitions of reads are set up by the operator, as docs/ssh-guide.md says.

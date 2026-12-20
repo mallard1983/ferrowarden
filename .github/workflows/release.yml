@@ -2,7 +2,7 @@
 #
 # Builds the release binaries (ferrowarden and ferrowarden-mcp) for four
 # targets, and the host programs of SSH targets (ferrowarden-exec,
-# ferrowarden-install and ferrowarden-compose, statically linked) for Linux
+# ferrowarden-install, ferrowarden-compose and ferrowarden-read, statically linked) for Linux
 # x86_64 and aarch64, as an archive and as a .deb, and, for a version tag,
 # attaches them to a DRAFT GitHub release.
 # See docs/cicd.md, docs/mcp.md and docs/ferrowarden-exec.md.
@@ -286,8 +286,9 @@ jobs:
 
   # ── The host programs of an SSH target, one job per Linux target ─────────────
   # ferrowarden-exec (the forced command), ferrowarden-install (the root
-  # helper of write-file) and ferrowarden-compose (the root helper that runs a
-  # Compose project) run on the operator's hosts, not beside the server, so
+  # helper of write-file), ferrowarden-compose (the root helper that runs a
+  # Compose project) and ferrowarden-read (the root helper that runs a read
+  # root defined) run on the operator's hosts, not beside the server, so
   # they are linked statically against musl: no shared library to match on
   # the host. Linux only, and the wrapper runs nothing on a kernel without
   # Landlock ABI 6 (Linux 6.12; docs/ferrowarden-exec.md). Packaged in their
@@ -356,7 +357,7 @@ jobs:
           set -euo pipefail
           # The C compiler for the musl target, by the cc crate's variable.
           export "CC_${TARGET//-/_}=musl-gcc"
-          cargo build --release --locked --target "$TARGET" --bin ferrowarden-exec --bin ferrowarden-install --bin ferrowarden-compose
+          cargo build --release --locked --target "$TARGET" --bin ferrowarden-exec --bin ferrowarden-install --bin ferrowarden-compose --bin ferrowarden-read
 
       # The notices of the crates this build's programs are made of: their
       # licences ask for them to travel with the binaries. Generated for this
@@ -396,7 +397,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      # None of the three takes an option (nothing a caller passes may change
+      # None of the four takes an option (nothing a caller passes may change
       # what they do), so there is no --version to call. Instead: each is a
       # static executable, and each starts and ends by itself, with an exit
       # code and not a signal, when no request comes on stdin. (Called with no
@@ -408,7 +409,7 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          for bin in ferrowarden-exec ferrowarden-install ferrowarden-compose; do
+          for bin in ferrowarden-exec ferrowarden-install ferrowarden-compose ferrowarden-read; do
             path="target/${TARGET}/release/${bin}"
             info="$(file -b "$path")"
             echo "${bin}: ${info}"
@@ -436,7 +437,7 @@ jobs:
           set -euo pipefail
           name="ferrowarden-host-${VERSION}-${TARGET}"
           mkdir -p "dist/${name}"
-          for bin in ferrowarden-exec ferrowarden-install ferrowarden-compose; do
+          for bin in ferrowarden-exec ferrowarden-install ferrowarden-compose ferrowarden-read; do
             cp "target/${TARGET}/release/${bin}" "dist/${name}/"
           done
           cp LICENSE THIRD-PARTY-LICENSES README.md "dist/${name}/"
@@ -445,7 +446,7 @@ jobs:
           rm -r "${name}"
           ls -l
 
-      # The same three programs as a Debian package for the target's
+      # The same four programs as a Debian package for the target's
       # architecture. It makes the programs' directories and no user and no
       # sudoers entry: those stay the operator's steps. Its name starts with
       # ferrowarden-, so the checksum, attestation and upload steps below take

@@ -1,8 +1,8 @@
 # Agent SSH: the operator's guide
 
-This guide is for an operator who already runs Ferrowarden and wants an agent to work on their hosts over SSH: run commands, apply a Terraform plan, bring up a Compose project, write a configuration file that holds a secret. The agent never holds an SSH key and never sees a secret. You write the policy; Ferrowarden enforces it, and each host enforces it again.
+This guide is for an operator who already runs Ferrowarden and wants an agent to work on their hosts over SSH: run commands, apply a Terraform plan, bring up a Compose project, write a configuration file that holds a secret, read a log only root can open. The agent never holds an SSH key, and Ferrowarden never hands it a credential. What is in a file or a log that you let it read, it does see. You write the policy; Ferrowarden enforces it, and each host enforces it again.
 
-Part 1 to 4 are a walkthrough to follow from top to bottom, for one host. Parts 5 to 8 are the reference you come back to: rules, an allow-list for each tool, hardening, and day two. The reasons behind each requirement are in [the SSH security model](ssh-security.md); the exact behaviour of each piece is in [ferrowarden-exec.md](ferrowarden-exec.md), [ferrowarden-compose.md](ferrowarden-compose.md) and [the API reference](api-reference.md#ssh-targets).
+Part 1 to 4 are a walkthrough to follow from top to bottom, for one host. Parts 5 to 8 are the reference you come back to: rules, an allow-list for each tool, hardening, and day two. The reasons behind each requirement are in [the SSH security model](ssh-security.md); the exact behaviour of each piece is in [ferrowarden-exec.md](ferrowarden-exec.md), [ferrowarden-compose.md](ferrowarden-compose.md), [ferrowarden-read.md](ferrowarden-read.md) and [the API reference](api-reference.md#ssh-targets).
 
 - [1. What you get and how it fits together](#1-what-you-get-and-how-it-fits-together)
 - [2. What a host needs](#2-what-a-host-needs)
@@ -13,7 +13,7 @@ Part 1 to 4 are a walkthrough to follow from top to bottom, for one host. Parts 
 - [7. Host hardening](#7-host-hardening)
 - [8. Day two](#8-day-two)
 - [9. When something is refused](#9-when-something-is-refused)
-- [What is not in v0.5.0](#what-is-not-in-v050)
+- [What agent SSH does not do](#what-agent-ssh-does-not-do)
 
 ## 1. What you get and how it fits together
 
@@ -26,14 +26,15 @@ agent ── POST /v1/ssh/exec ──────▶ Ferrowarden ── SSH, pin
                                                                 │ execve, no shell
                                                                 ├──▶ the program
                                                                 └──▶ sudo ─▶ ferrowarden-install   (write-file)
-                                                                          └▶ ferrowarden-compose   (Docker Compose)
+                                                                          ├▶ ferrowarden-compose   (Docker Compose)
+                                                                          └▶ ferrowarden-read      (a read root defined)
 ```
 
 - **Ferrowarden holds the keys.** The SSH private key of a target is a vault item, on either backend ([native](native-vault.md#ssh-key-items), [KV](kv-backend.md#ssh-keys)). It is read for a run, after any approval, and is never an agent-visible value.
 - **The agent names a target and sends argv.** [`POST /v1/ssh/exec`](api-reference.md#post-v1sshexec) takes the target's name and the program and its arguments; [`POST /v1/ssh/write-file`](api-reference.md#post-v1sshwrite-file) takes a path and a template. The MCP server and the agent skill do not offer tools for them yet: the agent calls the HTTP endpoints.
 - **Ferrowarden decides.** A target allows nothing until one of its rules does. The rules, the commands no rule can allow, the protected paths and the approval decision are all checked before any connection is made ([part 5](#5-rules-profiles-and-protected-paths)).
 - **The host decides again.** `ferrowarden-exec` is the login shell of the run user. It reads one framed request, checks the host (container runtimes, protected paths, the run user's own account), takes the user's lock, starts the program with an environment Ferrowarden built, ends everything the run started, and reports how it ended. A secret reaches a program through its environment or its stdin, never its argument list.
-- **Two root helpers, both behind `sudo`, both needing a ticket.** `ferrowarden-install` writes the file for `write-file`; `ferrowarden-compose` runs a registered Compose project. Each checks a single-use ticket that Ferrowarden signed (ML-DSA-87) when a person approved the call, so a process of the run user that calls `sudo` itself has nothing to show.
+- **Three root helpers, all behind `sudo`, all needing a ticket.** `ferrowarden-install` writes the file for `write-file`; `ferrowarden-compose` runs a registered Compose project; `ferrowarden-read` (new in v0.6.0) runs a read that root defined. Each checks a ticket that Ferrowarden signed (ML-DSA-87) for that one call, after a person approved it if it needs approval, so a process of the run user that calls `sudo` itself has nothing to show.
 - **Reads are free, writes wait for a person.** The split is the one of [read-write-credentials.md](read-write-credentials.md): a **read target** has an SSH key item without `ferrowarden_approval`, and its run user may change nothing on the host (Landlock confines every command of its runs). A **write target** has a key item with `ferrowarden_approval`, so every request on it is held for a person's approval, a read rule's included. A host normally has two run users, so two targets: `app1-ro` and `app1-rw` below.
 
 ## 2. What a host needs
@@ -62,11 +63,12 @@ Most lines are checked on every run: the wrapper refuses a host that fails one w
 | `busctl` that accepts `--json=short`, on a host booted with systemd | Needed whenever a socket of the host listens beyond a local socket (an `ssh.socket` on a TCP port is enough). Check: `busctl --system --json=short get-property org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager Version` |
 | For `write-file`: `sudo`, and the files of [the installer](ferrowarden-exec.md#the-installer-ferrowarden-install) | `install.pub`, `install.conf`, `/var/lib/ferrowarden-install/spent/` |
 | For Compose: Docker on `/run/docker.sock`, the Compose plugin 2.40 or later, and the files of [What the host needs](ferrowarden-compose.md#what-the-host-needs) | Podman is not supported |
+| For root reads: `sudo`, the files of [What the host needs](ferrowarden-read.md#what-the-host-needs), and container runtimes the helper can ask | On a host with Docker, one more line in `install.conf`. A host with only containerd or CRI-O can't have root reads ([container runtimes](ferrowarden-read.md#container-runtimes)) |
 | For a profile's `git_key`: `/usr/bin/ssh-agent` and `/usr/bin/ssh-add` (the OpenSSH client), and the git server's host key in `/etc/ssh/ssh_known_hosts` | The wrapper sets no known-hosts file, so OpenSSH's usual files apply; the system file is root's, where the run user cannot change it ([the git key](ferrowarden-exec.md#the-git-key)) |
 | A clock kept in step (NTP) | A signed ticket is valid for at most 15 minutes, with 2 minutes of skew allowed on its start ([the installer](ferrowarden-exec.md#the-installer-ferrowarden-install), step 3) |
 | Ferrowarden can reach the host's SSH port | The host of a target is not subject to `allowed_targets`; private and loopback addresses are fine ([targets](api-reference.md#ssh-targets)) |
 
-**Never on the host that runs Ferrowarden or the vault:** `ferrowarden-install` and `ferrowarden-compose`. Such a host can still be a target for local tools, with the wrapper only ([local tools](#local-tools-over-ssh-loopback)).
+**Never on the host that runs Ferrowarden or the vault:** `ferrowarden-install` and `ferrowarden-compose`. Such a host can still be a target for local tools, with the wrapper only ([local tools](#local-tools-over-ssh-loopback)), and for root reads, with the wrapper and `ferrowarden-read` ([its own section](ferrowarden-read.md#on-the-host-of-ferrowarden-or-the-vault)). Install these from the archive there: the package holds all four programs.
 
 ## 3. Set up a host
 
@@ -104,7 +106,7 @@ dpkg-deb -c ferrowarden-host_<version>_<arch>.deb    # what it puts where, with 
 dpkg -i ferrowarden-host_<version>_<arch>.deb
 ```
 
-The package puts `ferrowarden-exec` (`0711`) in `/usr/local/bin`, `ferrowarden-install` and `ferrowarden-compose` (`0755`) in `/usr/local/sbin`, the state directories under `/etc/ferrowarden-exec`, `/var/lib/ferrowarden-install` and `/var/lib/ferrowarden-compose`, and a `tmpfiles.d` file for `/run/ferrowarden-exec`. It makes **no user and no sudoers entry** and ships nothing in `/etc` that is yours, so removing it deletes none of your setup ([the `.deb`](ferrowarden-exec.md#installing-the-host-programs-the-deb) has the full table).
+The package puts `ferrowarden-exec` (`0711`) in `/usr/local/bin`, `ferrowarden-install`, `ferrowarden-compose` and `ferrowarden-read` (`0755`) in `/usr/local/sbin`, the directories under `/etc/ferrowarden-exec`, `/var/lib/ferrowarden-install`, `/var/lib/ferrowarden-compose` and `/var/lib/ferrowarden-read`, and a `tmpfiles.d` file for `/run/ferrowarden-exec`. It makes **no user and no sudoers entry** and ships nothing in `/etc` that is yours, so removing it deletes none of your setup ([the `.deb`](ferrowarden-exec.md#installing-the-host-programs-the-deb) has the full table).
 
 **With the archive**, for a host that is not Debian-based (or where you want only the wrapper): check `ferrowarden-host-<version>-<target>.tar.gz` the same way, unpack it and put each program where the others expect it, with these owners and modes:
 
@@ -112,11 +114,12 @@ The package puts `ferrowarden-exec` (`0711`) in `/usr/local/bin`, `ferrowarden-i
 install -o root -g root -m 0711 ferrowarden-exec    /usr/local/bin/ferrowarden-exec
 install -o root -g root -m 0755 ferrowarden-install /usr/local/sbin/ferrowarden-install
 install -o root -g root -m 0755 ferrowarden-compose /usr/local/sbin/ferrowarden-compose
-install -d -o root -g root -m 0755 /etc/ferrowarden-exec /etc/ferrowarden-exec/compose /var/lib/ferrowarden-install
-install -d -o root -g root -m 0700 /var/lib/ferrowarden-install/spent /var/lib/ferrowarden-compose
+install -o root -g root -m 0755 ferrowarden-read    /usr/local/sbin/ferrowarden-read
+install -d -o root -g root -m 0755 /etc/ferrowarden-exec /etc/ferrowarden-exec/compose /etc/ferrowarden-exec/reads /var/lib/ferrowarden-install
+install -d -o root -g root -m 0700 /var/lib/ferrowarden-install/spent /var/lib/ferrowarden-compose /var/lib/ferrowarden-read
 ```
 
-Leave out the two helpers on a host that needs neither `write-file` nor Compose. (Their mere presence matters: [a host that has the installer](ferrowarden-exec.md#the-host-checks) refuses any run user that can reach a runtime run by root.) The two names must be exactly these paths: the wrapper starts the helpers by them, and the sudoers entries and login shells name them.
+Leave out each helper a host doesn't need: `ferrowarden-install` is for `write-file`, `ferrowarden-compose` for Compose, `ferrowarden-read` for root reads. (The installer's mere presence matters: [a host that has the installer](ferrowarden-exec.md#the-host-checks) refuses any run user that can reach a runtime run by root.) The names must be exactly these paths: the wrapper starts the helpers by them, and the sudoers entries and login shells name them.
 
 `/run/ferrowarden-exec` and `/run/ferrowarden-exec/locks` (root, `0755`) must exist at every boot. The package's `tmpfiles.d` file makes them. After an archive install, or on a host without systemd, make them yourself at every boot (`install -d -o root -g root -m 0755 /run/ferrowarden-exec /run/ferrowarden-exec/locks`), as the reference entrypoint does.
 
@@ -200,23 +203,28 @@ Then the three things `sshd` must not do:
   A manager that is already running is not stopped by this: close the account's sessions and check that `systemctl status user@<uid>.service` is inactive (or `loginctl user-status <account>` finds no user) before the first run.
 - **Nothing that prints** on the session's stdout in PAM, a shell profile of the account, or elsewhere. The wrapper's first frame must be the first byte.
 
-### 3.6 `sudo` for the write user's helpers
+### 3.6 `sudo` for the helpers
 
-Only the write user, and only for the helpers that need them. The read user gets none: it has no way to write.
+The write user gets an entry for each helper that changes something. The read user gets one only for root reads: it has no way to write.
+
+A Debian that was installed with a root password has no `sudo`. Then run `apt install sudo` first.
 
 ```sh
 printf '%s\n' 'fwwrite ALL=(root) NOPASSWD: /usr/local/sbin/ferrowarden-install ""' > /etc/sudoers.d/ferrowarden-install
 printf '%s\n' 'fwwrite ALL=(root) NOPASSWD: /usr/local/sbin/ferrowarden-compose'     > /etc/sudoers.d/ferrowarden-compose
-chown root:root /etc/sudoers.d/ferrowarden-install /etc/sudoers.d/ferrowarden-compose
-chmod 0440      /etc/sudoers.d/ferrowarden-install /etc/sudoers.d/ferrowarden-compose
+printf '%s\n' 'fwread ALL=(root) NOPASSWD: /usr/local/sbin/ferrowarden-read ""'     > /etc/sudoers.d/ferrowarden-read
+chown root:root /etc/sudoers.d/ferrowarden-install /etc/sudoers.d/ferrowarden-compose /etc/sudoers.d/ferrowarden-read
+chmod 0440      /etc/sudoers.d/ferrowarden-install /etc/sudoers.d/ferrowarden-compose /etc/sudoers.d/ferrowarden-read
 visudo -c
 ```
 
-The `""` in the first entry allows the installer with no argument and nothing else. The compose helper takes `<project> <action>` or `--recheck`, so its entry names no arguments. These entries give a program of the run user nothing: every run is `no_new_privs`, so `sudo` cannot raise it, and each helper refuses a call without a ticket that Ferrowarden signed. A rule whose program is `sudo` is refused by Ferrowarden in any case: there are no `sudo` rules in v0.5.0 ([what is not in v0.5.0](#what-is-not-in-v050)). Skip the line of a helper you do not use.
+If root reads also go through the write target, put both users in the last entry: `fwread,fwwrite ALL=(root) NOPASSWD: /usr/local/sbin/ferrowarden-read ""`.
+
+The `""` in an entry allows the helper with no argument and nothing else. The compose helper takes `<project> <action>` or `--recheck`, so its entry names no arguments. These entries give a program of the run user nothing: every run is `no_new_privs`, so `sudo` cannot raise it, and each helper refuses a call without a ticket that Ferrowarden signed. A rule whose program is `sudo` is refused by Ferrowarden in any case ([what agent SSH does not do](#what-agent-ssh-does-not-do)). Skip the line of a helper you do not use.
 
 ### 3.7 The installer's key and configuration (for `write-file`)
 
-Both helpers check their tickets with the public key below: `ferrowarden-install` those of `write-file`, `ferrowarden-compose` those of a Compose call. A host that uses either needs `install.pub` and the `target` lines of `install.conf`; the `allow` lines and the directories they name are for `write-file` only, and 3.8 for Compose only. Skip this section only on a host that uses neither.
+All three helpers check their tickets with the public key below. A host that uses any of them needs `install.pub` and the `target` lines of `install.conf`; the `allow` lines and the directories they name are for `write-file` only, 3.8 is for Compose only and 3.9 for root reads only. Skip this section only on a host that uses none of them.
 
 Ferrowarden makes an ML-DSA-87 key the first time it starts and signs install tickets with it. A host trusts only the public half, which it cannot use to make a ticket of its own. Get it from the Ferrowarden side and put it on the host as `install.pub`, root-owned and not writable by anyone else:
 
@@ -239,7 +247,7 @@ allow /srv/app
 allow /srv/app-secrets group appsvc
 ```
 
-- `target` is the target's **`host`**, lower-cased, not its name, then its **`port`**. Targets of one host must write the host the same way. The port is required (1 to 65535, written as a plain number): two machines behind one name or address on different ports are two hosts, and each takes only the tickets made for its own port. A host reached on more than one port has a line for each. A ticket whose host and port are not one line's is refused `wrong_target`, by both helpers.
+- `target` is the target's **`host`**, lower-cased, not its name, then its **`port`**. Targets of one host must write the host the same way. The port is required (1 to 65535, written as a plain number): two machines behind one name or address on different ports are two hosts, and each takes only the tickets made for its own port. A host reached on more than one port has a line for each. A ticket whose host and port are not one line's is refused `wrong_target`, by every helper.
 - A path must lie strictly below an `allow` directory. A file gets `root:root` `0600`; one under an `allow` with a group gets `root:<group>` `0640`, and the ticket must name that group. That is how a service reads a file the run users cannot: the group must exist, must not be gid 0, and **no run user may be in it** (`groupadd --system appsvc`).
 - An `allow` directory may not be `/`, nor be, lie under or hold `/bin`, `/boot`, `/dev`, `/etc`, `/home`, `/lib*`, `/opt`, `/proc`, `/root`, `/run`, `/sbin`, `/sys`, `/usr` or `/var`. Do not bind-mount a system directory into one.
 - A comment is a line that starts with `#`; anything else the file does not understand refuses every write.
@@ -281,7 +289,43 @@ The helper reads the flag of the mount, the sixth field of `/proc/self/mountinfo
 
 Read [what a project may contain](ferrowarden-compose.md#what-a-project-may-contain) before you write the compose file: images pinned by digest, no `build`, no host networking, no Docker socket, bind mounts only below the registration's roots, and a service that holds a secret may have no bind mount a run user can read. The helper checks all of it at every call. `.env` must be a file that `write-file` wrote, with the content it wrote, through a target with the same `host` as the target the Compose call comes through, or a call is refused `input_not_written_here`. A project's name may not contain `ferrowarden`, `vaultwarden`, `openbao`, `bao` or `vault`.
 
-### 3.9 Look at the host once
+### 3.9 Root reads (for `ferrowarden-read`)
+
+New in v0.6.0. Write one file for each read. This one, `/etc/ferrowarden-exec/reads/nginx-log.conf`, lets the read target show the end of nginx's error log:
+
+```text
+target app1-ro
+run    /usr/bin/tail -n {lines} /var/log/nginx/error.log
+choice lines 50 200 1000
+allow  /var/log/nginx/error.log
+```
+
+```sh
+# Use a log that exists on this host: a path that isn't there refuses the read.
+chown root:root /etc/ferrowarden-exec/reads/nginx-log.conf
+chmod 0644 /etc/ferrowarden-exec/reads/nginx-log.conf
+readlink -f /usr/bin/tail        # must print the same path, or use the one it prints
+```
+
+Its `target` line is the target's **name**, as in a Compose registration. The host also needs the `sudo` entry of 3.6 and the key and `target` line of 3.7.
+
+**With Docker on the host**, also name the containerd it uses in `install.conf`, or every read is refused `containers_unknown`. While Docker runs, this shows its path:
+
+```sh
+grep -o '/[^ ]*/containerd\.sock$' /proc/net/unix | sort -u
+```
+
+```text
+runtime-via-docker /run/containerd/containerd.sock
+```
+
+**On the host that runs Ferrowarden or the vault**, read [its section](ferrowarden-read.md#on-the-host-of-ferrowarden-or-the-vault) first. A vault outside a container needs a line in `/etc/ferrowarden-exec/reads.conf` before you define a read.
+
+**Try each read before you rely on it.** Root reads have not been tried yet on a host with AppArmor or SELinux in force, which is the default on Debian, Ubuntu and RHEL.
+
+The output is cut at the limits of any run and scrubbed of [what Ferrowarden knows](ferrowarden-read.md#what-it-is-for). Any other secret in a file you allow is shown. [ferrowarden-read.md](ferrowarden-read.md) has the whole grammar, the powers for `ss`, `dmesg` and `nft`, and what can't be allowed.
+
+### 3.10 Look at the host once
 
 ```sh
 stat -c '%U:%G %a %n' /usr/local/bin/ferrowarden-exec   # root:root 711
@@ -373,7 +417,7 @@ allow = "ferrowarden-compose app up"
 Notes:
 
 - **A `host` and `user` belong to one target.** A name, or a host and user, that another target has is refused `ssh_target_conflict`.
-- **Targets of one host use the same `host` string.** Ferrowarden joins them by it: the list of paths `write-file` has written, and the protected paths it sends to `ferrowarden-compose`, are per host, and two names for one machine are two hosts to it. Those joins ignore the port, so two machines behind one host name on different ports share them in Ferrowarden (each is protected with the other's paths too); the hosts' own checks do tell them apart, by the port in every ticket and in `install.conf`.
+- **Targets of one host use the same `host` string.** Ferrowarden joins them by it: the list of paths `write-file` has written, and the protected paths it sends to `ferrowarden-compose` and `ferrowarden-read`, are per host, and two names for one machine are two hosts to it. Those joins ignore the port, so two machines behind one host name on different ports share them in Ferrowarden (each is protected with the other's paths too); the hosts' own checks do tell them apart, by the port in every ticket and in `install.conf`.
 - **The class comes from the key.** `GET /v1/admin/ssh/targets` shows `key_state` (`ssh_key`, `not_found`, `not_ssh_key`, `ambiguous`, `reprompt`, `unusable`, `unknown` while the vault is locked) and `class` (`read` or `write`). Check both. A **write** rule on a **read** key is refused `409` `ssh_rule_needs_write_key` (and `write-file` `ssh_write_needs_write_key`) before anybody is asked.
 - **Pins and the profile.** A target may pin up to 16 keys. Every pin's algorithm must be allowed by the effective crypto profile, or the target is refused when saved.
 - A target the file defines and a target the API defines cannot share a name, or a host and user.
@@ -465,7 +509,7 @@ patterns    = ["ghp_[A-Za-z0-9]{36}"]
 
 ### What no rule can allow
 
-Whatever you write: `sudo` and every privilege tool (there are no `sudo` rules in v0.5.0); a command that gets inside Ferrowarden, the vault or their containers; the list in [check 2](#the-checks-in-order); a profile variable on the refused list; a run as root (the target's user may never be `root`, and the wrapper refuses uid 0). A target saved before a release added an entry to one of these lists is loaded **disabled** rather than stopping the start: every request to it is `409` `ssh_target_disabled`, and [operations.md](operations.md#ssh-targets-this-version-refuses-to-use) says how to fix it. The reasons for the lists are in [the SSH security model](ssh-security.md).
+Whatever you write: `sudo` and every privilege tool; a command that gets inside Ferrowarden, the vault or their containers; the list in [check 2](#the-checks-in-order); a profile variable on the refused list; a run as root (the target's user may never be `root`, and the wrapper refuses uid 0). A target saved before a release added an entry to one of these lists is loaded **disabled** rather than stopping the start: every request to it is `409` `ssh_target_disabled`, and [operations.md](operations.md#ssh-targets-this-version-refuses-to-use) says how to fix it. The reasons for the lists are in [the SSH security model](ssh-security.md).
 
 ## 6. An allow-list for each tool
 
@@ -502,6 +546,39 @@ reads   = ["/etc/systemd/system"]
 `journalctl` shows only what the run user may read: giving it the `systemd-journal` group is your decision, and a group that owns files is exactly what to keep a run user out of. `ls **` over a directory that holds a protected file lists its name and nothing of its content. Avoid `cat **`, `grep **` and their kind on a host where secrets are on disk under paths you did not list as protected; the host layer holds only for paths it is told about.
 
 A read target's run user reaches **no** container runtime, so `docker ps` is not a read rule. `docker ps` and `docker logs` are rules on the **write** target (held for approval), or `ferrowarden-compose <project> status`.
+
+### What only root can read
+
+New in v0.6.0. On the read target, for the read defined in [3.9](#39-root-reads-for-ferrowarden-read):
+
+```toml
+[[ssh.targets.rules]]
+allow = "ferrowarden-read nginx-log *"
+kind  = "read"
+```
+
+The `*` is one word, and root's `choice` line says which ones it may be. The rule has no `reads` and no profile: the host's definition says what is read. On a read target nobody is asked. To have a person approve it, use an `approval` pattern on the agent key, or put the rule on a write target. The approval is a grant: it covers every root read the target's rules allow until it ends. With `ferrowarden_approval_max_minutes` = `0` on the key's item, each call is asked. A write target also needs its own `target` line in the definition (`target app1-rw`) and a `sudo` entry for its run user ([3.6](#36-sudo-for-the-helpers)). A command that runs longer than 60 seconds is cut off.
+
+A target made through the admin API gets the rule with a `PATCH`. It replaces the whole list, so read the target first (`GET /v1/admin/ssh/targets` lists them), send the rules it already has too, and give its `version` as `base`. If someone changed the target since, the answer is `409` `ssh_target_changed` and nothing is lost:
+
+```sh
+curl -X PATCH https://<ferrowarden-host>:3000/v1/admin/ssh/targets/app1-ro \
+  -H "X-Admin-Key: $ADMIN_KEY" -H "Content-Type: application/json" \
+  -d '{"base": "<version>", "rules": [
+        { "allow": "ls **", "kind": "read", "profile": "inspect" },
+        { "allow": "ferrowarden-read nginx-log *", "kind": "read" }
+      ]}'
+```
+
+Then make the first read. It shows at once whether the host is set up:
+
+```sh
+curl -s https://<ferrowarden-host>:3000/v1/ssh/exec \
+  -H "X-Agent-Key: $AGENT_KEY" -H "Content-Type: application/json" \
+  -d '{"target": "app1-ro", "argv": ["ferrowarden-read", "nginx-log", "50"]}'
+```
+
+A refusal has its reason in the message: [the list](ferrowarden-read.md#reasons).
 
 ### Terraform: plan, then apply with plan approval
 
@@ -631,7 +708,7 @@ On a **plain Docker host** (no protected paths, no installer, not the vault's ho
 
 Tools that need credentials in their environment (`terraform`, `ansible`) run on a host you control **as a separate user over SSH, and that host may be the Ferrowarden host**. The target is like any other: a `host` that Ferrowarden can reach (an address of the machine on which its `sshd` listens, reachable from the Ferrowarden container), a user such as `fwtools`, and the wrapper. What must hold:
 
-- **Install only `ferrowarden-exec`** from the archive (not the package, and not the two helpers): they are never installed on the host that runs Ferrowarden or the vault.
+- **Install only `ferrowarden-exec`** from the archive, not the package. `ferrowarden-install` and `ferrowarden-compose` are never installed on the host that runs Ferrowarden or the vault. `ferrowarden-read` may be, if you want [root reads](ferrowarden-read.md#on-the-host-of-ferrowarden-or-the-vault) there.
 - **The tool user is a different user from the agent's**, and the agent's user cannot `sudo` or `su` to it. Only that user and root can read `/proc/PID/environ` of its processes.
 - **The tool user reaches no container runtime.** Ferrowarden and the vault are containers here: a run user that reaches the runtime is refused `protected_container`.
 - **The tools' state stays with the tool user**: Terraform state, plan files and an Ansible vault password. Keep `/srv/plans` and the like owned by the tool users, not the agent's.
@@ -666,8 +743,8 @@ Beyond [the requirements](#2-what-a-host-needs), in order of what each buys:
 - **One account for each target, and nothing else on it.** No second key, no shell profile, no cron, no home directory content you rely on. A read user's account has no files from before.
 - **Keep every run user out of `docker`, `sudo`, `adm`, `systemd-journal` and any group that owns data.** A `docker` member is root. The installer refuses a group a run user holds, and the wrapper refuses a runtime the user reaches (read target: any; write target: any root runtime on a host with protected paths or the installer).
 - **Protect secrets on disk with the file system.** Every file a command must not read is owned by root (or a service account that is not a run user), `0600`, or `0640` with a group no run user is in, and listed in `protected_paths`. Let `write-file` make them where you can: it makes them so, and records them.
-- **Keep `/etc/ferrowarden-exec`, `/var/lib/ferrowarden-install`, `/var/lib/ferrowarden-compose` and every directory above them root-owned and not writable by others.** The installer and the helper walk from `/` and refuse a host that is not as they require.
-- **No sudo entry for the read user,** and no entry of a run user but the two above. No `polkit` rule that gives a run user an action over D-Bus: the wrapper cannot see it.
+- **Keep `/etc/ferrowarden-exec`, `/var/lib/ferrowarden-install`, `/var/lib/ferrowarden-compose`, `/var/lib/ferrowarden-read` and every directory above them root-owned and not writable by others.** The helpers walk from `/` and refuse a host that is not as they require.
+- **No `sudo` entry for a run user but those of [3.6](#36-sudo-for-the-helpers),** and for the read user only the one for `ferrowarden-read`. No `polkit` rule that gives a run user an action over D-Bus: the wrapper cannot see it.
 - **No container runtime that serves beyond a local socket**, and check the live daemon, not only its configuration (`ss -ltnp`): the checks read `daemon.json` and the daemon's arguments, not a listener opened by an edit the daemon has not reloaded.
 - **Label the vault's volumes.** A volume of Ferrowarden or the vault whose project and volume names match none of the patterns must carry `ferrowarden.protected=true` (`docker volume inspect --format '{{json .Labels}}' NAME`), as the shipped Compose files do ([what is not checked yet](ferrowarden-exec.md#what-is-not-checked-yet)).
 - **Give a service that holds a secret a user id that is not a run user's** (`user: 10001` in the compose file), since a run user's id could read its environment through `/proc`.
@@ -708,11 +785,11 @@ Pin the new key before the host changes: `PATCH` the target's `host_keys` with t
 
 ### Rotate the install key
 
-Delete the default key file (`install_key.pk8`, in the directory of `keys_file`), or for a configured `ssh.install_key_file` replace it with a new key you made (Ferrowarden makes none there), restart Ferrowarden, and put the new public key on **every host** (`/etc/ferrowarden-exec/install.pub`, [3.7](#37-the-installers-key-and-configuration-for-write-file)). `ferrowarden-compose` shares that key, so a Compose change needs it too. Until a host has the new key it refuses the new tickets (`ssh_write_refused` with `bad_signature`) and nothing else changes: reads and plain runs carry on.
+Delete the default key file (`install_key.pk8`, in the directory of `keys_file`), or for a configured `ssh.install_key_file` replace it with a new key you made (Ferrowarden makes none there), restart Ferrowarden, and put the new public key on **every host** (`/etc/ferrowarden-exec/install.pub`, [3.7](#37-the-installers-key-and-configuration-for-write-file)). `ferrowarden-compose` and `ferrowarden-read` share that key, so Compose changes and root reads need it too. Until a host has the new key it refuses the new tickets (`bad_signature`) and nothing else changes: ordinary runs carry on.
 
 ### Upgrade the host programs
 
-`dpkg -i` the new `.deb` (or reinstall the archive's files at the same paths and modes). The package replaces its three programs and leaves your users, sudoers, `install.pub`, `install.conf`, registrations and your `tmpfiles.d` file alone. Upgrade the hosts **with** Ferrowarden: a newer Ferrowarden can send a field an older wrapper does not know, and the wrapper then refuses the whole request rather than run it without the check. After a reboot, the state directory is made again by `tmpfiles.d`; if it is not, every run is `host_not_prepared`.
+`dpkg -i` the new `.deb` (or reinstall the archive's files at the same paths and modes). The package replaces its four programs and leaves your users, sudoers, `install.pub`, `install.conf`, registrations, reads and your `tmpfiles.d` file alone. Upgrade the hosts **with** Ferrowarden: a newer Ferrowarden can send a field an older wrapper does not know, and the wrapper then refuses the whole request rather than run it without the check. After a reboot, the state directory is made again by `tmpfiles.d`; if it is not, every run is `host_not_prepared`.
 
 ### A run that did not end cleanly
 
@@ -765,7 +842,7 @@ The answers, by who said no. `reason` is in the body of an `ssh_refused`; the fu
 | `git_key_unusable` | 502 | The private `ssh-agent` could not start, or the key could not be loaded (a passphrase, missing `ssh-agent` or `ssh-add`) |
 | `bad_request` | 502 | A request the wrapper could not read or refuses: most likely an older wrapper that does not know a field a newer Ferrowarden sends, or a variable name or `cwd` it refuses |
 
-### `write-file` and Compose
+### `write-file`, Compose and root reads
 
 | Answer | Cause | Fix |
 |---|---|---|
@@ -779,10 +856,13 @@ The answers, by who said no. `reason` is in the body of an `ssh_refused`; the fu
 | `503` `ssh_compose_unavailable` | A Compose change, and Ferrowarden cannot make the ticket: no install key, or the host's targets have over 1,024 protected paths together | Fix the key; fewer patterns |
 | `502` `ssh_compose_unknown` | No valid answer from the helper: it timed out, the connection was lost, the helper is missing: the project may have changed | Ask for `status` |
 | `stdout` `refused REASON` (`exit_code` 1) | The helper said no: `render_failed`, `input_not_written_here`, `foreign_container` and the rest | [ferrowarden-compose.md](ferrowarden-compose.md#reasons) |
+| `409` `ssh_read_refused` | `ferrowarden-read` said no, and nothing ran. The message has its reason: `not_defined`, `choice_not_offered`, `file_protected`, `containers_unknown`, `vault_not_named` and the rest | [ferrowarden-read.md](ferrowarden-read.md#reasons) |
+| `503` `ssh_read_unavailable` | Ferrowarden cannot make the ticket, for the same reasons as a Compose change | Fix the key; fewer patterns |
+| `502` `ssh_refused`, `read_unavailable` | No usable answer from `ferrowarden-read` | Is it installed, and does [3.6](#36-sudo-for-the-helpers) let this run user start it? Or it took longer than the request's `timeout_secs`: ask for more, up to 190 |
 
-## What is not in v0.5.0
+## What agent SSH does not do
 
-- **`sudo` rules on hosts that hold secrets** (#106, planned for v0.6.0). The only `sudo` entries a run user has are the two helpers. Work that needs root, such as Proxmox, goes through the service's API over HTTP.
+- **Run any command as root.** No rule can name `sudo`, and the only `sudo` entries a run user has are for the three helpers. What only root can read goes through [a read root defined](#39-root-reads-for-ferrowarden-read). Work that needs root, such as Proxmox, goes through the service's API over HTTP.
 - Interactive shells and PTYs, port forwarding, agent forwarding, password authentication to hosts, Windows targets, and output streamed while a run is in progress.
 - Ferrowarden running an approved job later by itself: with "not before", the agent retries.
 - Secrets that live on the host (a `Preferences.xml`, an `acme.json`): such a file is a protected path.

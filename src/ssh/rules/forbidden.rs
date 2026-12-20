@@ -27,9 +27,8 @@ use super::lang::Tok;
 /// Why a command is refused: which hard-coded rule it broke.
 pub type Reason = &'static str;
 
-/// Programs that run as another user. v0.5.0 has no sudo rules (#106): the
-/// only ways to a higher privilege are the two helpers of the wrapper, which
-/// are not commands an agent names.
+/// Programs that run as another user. The only ways to a higher privilege are
+/// the root helpers, which the wrapper starts and which take a ticket.
 pub const PRIVILEGE_PROGRAMS: &[&str] = &["sudo", "doas", "su", "runuser", "pkexec"];
 
 /// Programs whose job is to run another program named in their arguments
