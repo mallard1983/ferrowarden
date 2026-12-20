@@ -1,6 +1,6 @@
 # Agent SSH: the operator's guide
 
-This guide is for an operator who already runs Ferrowarden and wants an agent to work on their hosts over SSH: run commands, apply a Terraform plan, bring up a Compose project, write a configuration file that holds a secret, read a log only root can open. The agent never holds an SSH key and never sees a secret. You write the policy; Ferrowarden enforces it, and each host enforces it again.
+This guide is for an operator who already runs Ferrowarden and wants an agent to work on their hosts over SSH: run commands, apply a Terraform plan, bring up a Compose project, write a configuration file that holds a secret, read a log only root can open. The agent never holds an SSH key, and Ferrowarden never hands it a credential. What is in a file or a log that you let it read, it does see. You write the policy; Ferrowarden enforces it, and each host enforces it again.
 
 Part 1 to 4 are a walkthrough to follow from top to bottom, for one host. Parts 5 to 8 are the reference you come back to: rules, an allow-list for each tool, hardening, and day two. The reasons behind each requirement are in [the SSH security model](ssh-security.md); the exact behaviour of each piece is in [ferrowarden-exec.md](ferrowarden-exec.md), [ferrowarden-compose.md](ferrowarden-compose.md), [ferrowarden-read.md](ferrowarden-read.md) and [the API reference](api-reference.md#ssh-targets).
 
@@ -207,6 +207,8 @@ Then the three things `sshd` must not do:
 
 The write user gets an entry for each helper that changes something. The read user gets one only for root reads: it has no way to write.
 
+A Debian that was installed with a root password has no `sudo`. Then run `apt install sudo` first.
+
 ```sh
 printf '%s\n' 'fwwrite ALL=(root) NOPASSWD: /usr/local/sbin/ferrowarden-install ""' > /etc/sudoers.d/ferrowarden-install
 printf '%s\n' 'fwwrite ALL=(root) NOPASSWD: /usr/local/sbin/ferrowarden-compose'     > /etc/sudoers.d/ferrowarden-compose
@@ -215,6 +217,8 @@ chown root:root /etc/sudoers.d/ferrowarden-install /etc/sudoers.d/ferrowarden-co
 chmod 0440      /etc/sudoers.d/ferrowarden-install /etc/sudoers.d/ferrowarden-compose /etc/sudoers.d/ferrowarden-read
 visudo -c
 ```
+
+If root reads also go through the write target, put both users in the last entry: `fwread,fwwrite ALL=(root) NOPASSWD: /usr/local/sbin/ferrowarden-read ""`.
 
 The `""` in an entry allows the helper with no argument and nothing else. The compose helper takes `<project> <action>` or `--recheck`, so its entry names no arguments. These entries give a program of the run user nothing: every run is `no_new_privs`, so `sudo` cannot raise it, and each helper refuses a call without a ticket that Ferrowarden signed. A rule whose program is `sudo` is refused by Ferrowarden in any case ([what agent SSH does not do](#what-agent-ssh-does-not-do)). Skip the line of a helper you do not use.
 
@@ -297,6 +301,7 @@ allow  /var/log/nginx/error.log
 ```
 
 ```sh
+# Use a log that exists on this host: a path that isn't there refuses the read.
 chown root:root /etc/ferrowarden-exec/reads/nginx-log.conf
 chmod 0644 /etc/ferrowarden-exec/reads/nginx-log.conf
 readlink -f /usr/bin/tail        # must print the same path, or use the one it prints
@@ -304,17 +309,19 @@ readlink -f /usr/bin/tail        # must print the same path, or use the one it p
 
 Its `target` line is the target's **name**, as in a Compose registration. The host also needs the `sudo` entry of 3.6 and the key and `target` line of 3.7.
 
-**With Docker on the host**, also name the containerd it uses in `install.conf`, or every read is refused `containers_unknown`:
+**With Docker on the host**, also name the containerd it uses in `install.conf`, or every read is refused `containers_unknown`. While Docker runs, this shows its path:
 
 ```sh
-grep -o '/[^ ]*/containerd\.sock$' /proc/net/unix | sort -u     # the path, such as /run/containerd/containerd.sock
+grep -o '/[^ ]*/containerd\.sock$' /proc/net/unix | sort -u
 ```
 
 ```text
 runtime-via-docker /run/containerd/containerd.sock
 ```
 
-**On the host that runs Ferrowarden or the vault**, read [its section](ferrowarden-read.md#on-the-host-of-ferrowarden-or-the-vault) first. A vault that runs outside a container needs a line in `/etc/ferrowarden-exec/reads.conf`, or every read is refused `vault_not_named`.
+**On the host that runs Ferrowarden or the vault**, read [its section](ferrowarden-read.md#on-the-host-of-ferrowarden-or-the-vault) first. A vault outside a container needs a line in `/etc/ferrowarden-exec/reads.conf` before you define a read.
+
+**Try each read before you rely on it.** Root reads have not been tried yet on a host with AppArmor or SELinux in force, which is the default on Debian, Ubuntu and RHEL.
 
 What you allow is shown as it is, secrets in a log included. [ferrowarden-read.md](ferrowarden-read.md) has the whole grammar, the powers for `ss`, `dmesg` and `nft`, and what can't be allowed.
 
@@ -410,7 +417,7 @@ allow = "ferrowarden-compose app up"
 Notes:
 
 - **A `host` and `user` belong to one target.** A name, or a host and user, that another target has is refused `ssh_target_conflict`.
-- **Targets of one host use the same `host` string.** Ferrowarden joins them by it: the list of paths `write-file` has written, and the protected paths it sends to `ferrowarden-compose`, are per host, and two names for one machine are two hosts to it. Those joins ignore the port, so two machines behind one host name on different ports share them in Ferrowarden (each is protected with the other's paths too); the hosts' own checks do tell them apart, by the port in every ticket and in `install.conf`.
+- **Targets of one host use the same `host` string.** Ferrowarden joins them by it: the list of paths `write-file` has written, and the protected paths it sends to `ferrowarden-compose` and `ferrowarden-read`, are per host, and two names for one machine are two hosts to it. Those joins ignore the port, so two machines behind one host name on different ports share them in Ferrowarden (each is protected with the other's paths too); the hosts' own checks do tell them apart, by the port in every ticket and in `install.conf`.
 - **The class comes from the key.** `GET /v1/admin/ssh/targets` shows `key_state` (`ssh_key`, `not_found`, `not_ssh_key`, `ambiguous`, `reprompt`, `unusable`, `unknown` while the vault is locked) and `class` (`read` or `write`). Check both. A **write** rule on a **read** key is refused `409` `ssh_rule_needs_write_key` (and `write-file` `ssh_write_needs_write_key`) before anybody is asked.
 - **Pins and the profile.** A target may pin up to 16 keys. Every pin's algorithm must be allowed by the effective crypto profile, or the target is refused when saved.
 - A target the file defines and a target the API defines cannot share a name, or a host and user.
@@ -550,7 +557,28 @@ allow = "ferrowarden-read nginx-log *"
 kind  = "read"
 ```
 
-The `*` is one word, and root's `choice` line says which ones it may be. The rule has no `reads` and no profile: the host's definition says what is read. On a read target nobody is asked. Put the same rule on a write target, or use an `approval` pattern on the agent key, to have each call approved. A call that runs longer than 60 seconds is cut off.
+The `*` is one word, and root's `choice` line says which ones it may be. The rule has no `reads` and no profile: the host's definition says what is read. On a read target nobody is asked. To have each call approved, use an `approval` pattern on the agent key, or put the rule on a write target. A write target also needs its own `target` line in the definition (`target app1-rw`) and a `sudo` entry for its run user ([3.6](#36-sudo-for-the-helpers)). A command that runs longer than 60 seconds is cut off.
+
+A target made through the admin API gets the rule with a `PATCH`. It replaces the whole list, so send the rules it already has too:
+
+```sh
+curl -X PATCH https://<ferrowarden-host>:3000/v1/admin/ssh/targets/app1-ro \
+  -H "X-Admin-Key: $ADMIN_KEY" -H "Content-Type: application/json" \
+  -d '{"rules": [
+        { "allow": "ls **", "kind": "read", "profile": "inspect" },
+        { "allow": "ferrowarden-read nginx-log *", "kind": "read" }
+      ]}'
+```
+
+Then make the first read. It shows at once whether the host is set up:
+
+```sh
+curl -s https://<ferrowarden-host>:3000/v1/ssh/exec \
+  -H "X-Agent-Key: $AGENT_KEY" -H "Content-Type: application/json" \
+  -d '{"target": "app1-ro", "argv": ["ferrowarden-read", "nginx-log", "50"]}'
+```
+
+A refusal has its reason in the message: [the list](ferrowarden-read.md#reasons).
 
 ### Terraform: plan, then apply with plan approval
 
@@ -830,7 +858,7 @@ The answers, by who said no. `reason` is in the body of an `ssh_refused`; the fu
 | `stdout` `refused REASON` (`exit_code` 1) | The helper said no: `render_failed`, `input_not_written_here`, `foreign_container` and the rest | [ferrowarden-compose.md](ferrowarden-compose.md#reasons) |
 | `409` `ssh_read_refused` | `ferrowarden-read` said no, and nothing ran. The message has its reason: `not_defined`, `choice_not_offered`, `file_protected`, `containers_unknown`, `vault_not_named` and the rest | [ferrowarden-read.md](ferrowarden-read.md#reasons) |
 | `503` `ssh_read_unavailable` | Ferrowarden cannot make the ticket, for the same reasons as a Compose change | Fix the key; fewer patterns |
-| `502` `ssh_refused`, `read_unavailable` | No usable answer from `ferrowarden-read` | Is it installed, and does [3.6](#36-sudo-for-the-helpers) let this run user start it? |
+| `502` `ssh_refused`, `read_unavailable` | No usable answer from `ferrowarden-read` | Is it installed, and does [3.6](#36-sudo-for-the-helpers) let this run user start it? Or it took longer than the request's `timeout_secs`: ask for more, up to 190 |
 
 ## What agent SSH does not do
 

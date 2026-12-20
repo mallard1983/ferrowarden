@@ -284,13 +284,13 @@ Where: `src/bin/ferrowarden-compose.rs`, `src/compose/`, `src/ssh/compose_ticket
 Where: `src/bin/ferrowarden-read.rs`, `src/read/`, `src/ssh/read_ticket.rs` (the host), `src/api/ssh_read.rs`, `src/ssh/root_read.rs` (Ferrowarden). New in v0.6.0. [The page](ferrowarden-read.md) is the reference, and [the design](design/root-reads-v0.6.0.md) has the reasons and every attack that was tried. It is the one helper that shows something only root can read, so its boundary is what the command can open, not what it is.
 
 - **Root writes the command.** A definition on the host has the whole command, the values a caller may choose from and the paths it may open. The caller gives a name and values from those lists. No shell reads any of it.
-- **A signed ticket for every call, approved or not.** A ticket (`FWRT`, ML-DSA-87 with its own context string) names the target, its host and port, the read, the choices and the SHA-384, size and revision of the protected list, with a random ID and a window of at most 15 minutes (Ferrowarden makes 5). It is spent before anything is read. Without it, any program in an ordinary run could start the helper through `sudo`.
-- **An empty root.** The command's file system holds the program, the libraries the run user could read anyway, and the files of the `allow` lines. Each file is opened without following a link, checked, and mounted by the descriptor that was checked, read-only. What appears later under a name isn't there.
-- **No file that is protected, under any name.** Each is compared by path, by every other name the mount table gives it, and by device and inode, with the protected paths of every target of the host, what `write-file` recorded, and the data of Ferrowarden and the vaults. A hard link in an allowed place refuses the read.
+- **A signed ticket for every call, approved or not.** A ticket (`FWRT`, ML-DSA-87 with its own context string) names the target, its host and port, the read, the choices and the SHA-384, size and revision of the protected list, with a random ID and a window of at most 15 minutes (Ferrowarden makes 5). It is spent before any file of the read is opened. An ordinary run can't use `sudo` at all (`no_new_privs`); the ticket is the second layer, for a process of the run user that got around that.
+- **A root of its own.** The command's file system holds the program, the system's shared libraries, the loader's cache and the time zone (all only as far as the run user could read them anyway), `/dev/null`, a `/proc` of its own processes, and the files of the `allow` lines. The host's other files aren't in it. Each file is opened without following a link, checked, and mounted by the descriptor that was checked, read-only. What appears later under a name isn't there.
+- **No file that is protected, under any name.** Each is compared by path, by every other name the mount table gives it, and by device and inode (a pattern with a wildcard only by path and names), with the protected paths of every target with the same `host` and of every other target that has made a root read on the machine, what `write-file` recorded, and the data of Ferrowarden and the vaults. A hard link in an allowed place refuses the read.
 - **No way to anything else.** The command has its own process, IPC, UTS and (except with `sockets`) network namespace, so no other process, daemon or port. Landlock repeats the limit on files on its own. seccomp allows a fixed list of system calls, with no socket but the netlink protocols of a power. Every capability is dropped but `CAP_DAC_OVERRIDE` and the one of a power. If a layer can't be set up, nothing runs.
-- **The vault's host.** Every container runtime is asked before every call, and one that can't be asked refuses it. A vault outside a container must be named by root, or every call is refused.
+- **The vault's host.** Every container runtime is asked before every call, and one that can't be asked refuses it, except a containerd that root declared as Docker's own. While a vault runs outside a container and root hasn't named its data, every call is refused.
 - **The firewall is a copy.** Listing the rules takes `CAP_NET_ADMIN`, which can also redirect traffic. So the helper reads the rules itself, and `nft` lists a copy in a network and user namespace of its own.
-- **What ran is recorded.** The event has the SHA-384 of the definition, so a changed definition shows.
+- **What ran is recorded.** The event has the SHA-384 of the definition when the answer came back whole, so a changed definition shows. The hash doesn't cover the program itself.
 
 ### The shared protected lock
 
@@ -336,8 +336,9 @@ Each item is a limit of the code or of what it asks of the operator, and is in t
 
 **Of root reads**
 
-- **What root allows is shown.** A secret in an allowed log, or in a kernel message, is in the output unless a redaction rule or the scrubbing of known values catches it.
-- **The helper knows a vault by its name.** A vault program that was renamed, a copy of its data elsewhere, and a wrong directory in a `service` line are not seen ([what the helper can't know](ferrowarden-read.md#on-the-host-of-ferrowarden-or-the-vault)).
+- **What root allows is shown.** A secret in an allowed log, or in a kernel message, is in the output unless a `ferrowarden_redact` rule on the target's key item matches it, or `write-file` put that value on the host.
+- **The helper knows a vault by its name, and while it is there.** Not seen are a vault outside a container that is stopped and has no `service` line, a vault's container that was removed, a vault program that was renamed, a copy of its data elsewhere, and a wrong directory in a `service` line ([what the helper can't know](ferrowarden-read.md#on-the-host-of-ferrowarden-or-the-vault)).
+- **A containerd declared as Docker's own is taken at root's word.** A container started there without Docker isn't seen.
 - **Not tried yet:** aarch64, hosts with SELinux or AppArmor in force, Podman and nested container hosts ([the list](ferrowarden-read.md#what-was-not-tried)). No independent review has been made of it so far.
 
 **Of the host**
