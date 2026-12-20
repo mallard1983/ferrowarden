@@ -241,12 +241,26 @@ fn table_cells_hold_no_control_characters_and_are_cut_to_width() {
 /// getting, path-style. Requests are not checked for their signature here
 /// (the s3 tests do that).
 async fn fake_store(objects: Vec<(String, Vec<u8>)>) -> crate::test_tls::TlsServer {
+    fake_store_that_lists(objects, true).await
+}
+
+/// [`fake_store`], whose listing fails when `lists` is false.
+async fn fake_store_that_lists(
+    objects: Vec<(String, Vec<u8>)>,
+    lists: bool,
+) -> crate::test_tls::TlsServer {
     use crate::test_tls::{serve_replies, Received, Reply};
     let objects = Arc::new(objects);
     serve_replies(Arc::new(move |r: &Received| {
         if r.method != "GET" {
             return Reply {
                 status: 405,
+                ..Reply::default()
+            };
+        }
+        if r.path == "/audit/" && r.query.contains("list-type=2") && !lists {
+            return Reply {
+                status: 500,
                 ..Reply::default()
             };
         }
@@ -299,6 +313,71 @@ fn object_key(id: &str, seq: u64, data: &[u8]) -> String {
     )
 }
 
+/// An archive in `store`, read with the identity of `seed`.
+fn test_archive(
+    store: &crate::test_tls::TlsServer,
+    files: &std::path::Path,
+    seed: &[u8; 32],
+) -> Archive {
+    use crate::archive::age::decrypt::Identity;
+    let ca = files.join("ca.pem");
+    std::fs::write(&ca, &store.ca_pem).unwrap();
+    Archive {
+        client: s3::Client {
+            bucket: s3::Bucket {
+                endpoint: format!("https://localhost:{}", store.addr.port())
+                    .parse()
+                    .unwrap(),
+                region: "us-east-1".into(),
+                name: "audit".into(),
+                path_style: true,
+            },
+            credentials: s3::Credentials {
+                access_key_id: "reader".into(),
+                secret_access_key: zeroize::Zeroizing::new(crate::test_values::random_secret()),
+            },
+            http: s3::https_client(Some(&ca), crate::tls::Profile::default()).unwrap(),
+        },
+        prefix: "ferrowarden/".into(),
+        identities: vec![Identity::from_seed(seed).unwrap()],
+    }
+}
+
+/// A local file that is gone when it is read, with an archived copy planned
+/// beside it: a listing that fails doesn't stop that copy from being read.
+#[tokio::test]
+async fn a_planned_archived_copy_is_read_when_the_listing_fails() {
+    use crate::archive::age::{decrypt::Identity, encrypt};
+    let (dir, id) = journal_dir().await;
+    let seed = crate::test_values::random_bytes::<32>();
+    let recipient = Identity::from_seed(&seed).unwrap().recipient();
+    let (seq, path) = crate::journal::list_segments(dir.path()).unwrap()[1].clone();
+    let data = std::fs::read(&path).unwrap();
+    let (_, day) = open_note(&first_line(&path).ok().flatten().unwrap());
+    let key = object_key(&id, seq, &data);
+    let body = encrypt(std::slice::from_ref(&recipient), &data).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let store = fake_store_that_lists(vec![(key.clone(), body)], false).await;
+    let files = tempfile::tempdir().unwrap();
+    let a = test_archive(&store, files.path(), &seed);
+    let local = || Source::Local {
+        path: path.clone(),
+        day,
+    };
+    let archived = Source::Archive {
+        named: review::parse_key(&a.prefix, &key).unwrap(),
+        key,
+    };
+    let copies = load(&id, seq, &[local(), archived], Some(&a))
+        .await
+        .ok()
+        .unwrap();
+    assert_eq!(copies.len(), 1);
+    assert!(copies[0].data == data);
+    // With no copy planned the failed listing is the answer.
+    assert!(load(&id, seq, &[local()], Some(&a)).await.is_err());
+}
+
 /// A segment the server archived and deleted after the directory was listed
 /// is read from the archive, whichever way its object is named; one that is
 /// not there is an error.
@@ -328,27 +407,7 @@ async fn a_segment_archived_while_the_tool_runs_is_found_by_its_number() {
     }
     let store = fake_store(objects).await;
     let files = tempfile::tempdir().unwrap();
-    let ca = files.path().join("ca.pem");
-    std::fs::write(&ca, &store.ca_pem).unwrap();
-    let a = Archive {
-        client: s3::Client {
-            bucket: s3::Bucket {
-                endpoint: format!("https://localhost:{}", store.addr.port())
-                    .parse()
-                    .unwrap(),
-                region: "us-east-1".into(),
-                name: "audit".into(),
-                path_style: true,
-            },
-            credentials: s3::Credentials {
-                access_key_id: "reader".into(),
-                secret_access_key: zeroize::Zeroizing::new(crate::test_values::random_secret()),
-            },
-            http: s3::https_client(Some(&ca), crate::tls::Profile::default()).unwrap(),
-        },
-        prefix: "ferrowarden/".into(),
-        identities: vec![Identity::from_seed(&seed).unwrap()],
-    };
+    let a = test_archive(&store, files.path(), &seed);
     for (seq, source, data) in gone {
         let copies = load(&id, seq, &[source], Some(&a)).await.ok().unwrap();
         assert_eq!(copies.len(), 1);

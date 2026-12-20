@@ -546,7 +546,14 @@ async fn load(
                             a.prefix, day.0, day.1, day.2
                         );
                         let mut there = false;
-                        for object in list(a, &under).await? {
+                        let objects = match list(a, &under).await {
+                            Ok(objects) => objects,
+                            // The listing only looks for another copy: one
+                            // that was planned is read as its own source.
+                            Err(_) if archived => Vec::new(),
+                            Err(e) => return Err(e),
+                        };
+                        for object in objects {
                             let Some(named) = review::parse_key(&a.prefix, &object.key)
                                 .filter(|_| object.key.starts_with(&under))
                             else {

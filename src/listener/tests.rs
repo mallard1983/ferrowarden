@@ -218,7 +218,7 @@ fn a_trusted_proxy_has_only_the_limit_in_all_and_a_64_counts_as_one_address() {
 }
 
 #[tokio::test]
-async fn the_limits_hold_with_tls_and_http2_is_served() {
+async fn the_limits_hold_with_tls() {
     let (config, ca_pem) = crate::test_tls::server_identity(crate::tls::Profile::Compatible);
     let server = start(
         limits(10, 2, &[]),
@@ -262,6 +262,58 @@ async fn the_limits_hold_with_tls_and_http2_is_served() {
         }
     };
     assert_eq!(answer.text().await.unwrap(), "approved");
+}
+
+/// A client that speaks HTTP/2 from the start gets HTTP/2: the server's
+/// SETTINGS frame, and a 200 on stream 1.
+#[tokio::test]
+async fn http2_is_served() {
+    let server = start(limits(10, 10, &[]), None).await;
+    let mut h2 = TcpStream::connect(server.addr).await.unwrap();
+    let mut out = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+    // An empty SETTINGS frame, then a HEADERS frame on stream 1 (flags
+    // END_STREAM and END_HEADERS) with GET, http and / from HPACK's static
+    // table.
+    out.extend_from_slice(&[0, 0, 0, 4, 0, 0, 0, 0, 0]);
+    out.extend_from_slice(&[0, 0, 3, 1, 5, 0, 0, 0, 1, 0x82, 0x86, 0x84]);
+    h2.write_all(&out).await.unwrap();
+    let mut got = Vec::new();
+    let mut buf = [0u8; 4096];
+    let deadline = Instant::now() + PATIENCE;
+    // Frames until a HEADERS frame on stream 1.
+    let status = loop {
+        assert!(Instant::now() < deadline, "no answer on stream 1");
+        let n = tokio::time::timeout(PATIENCE, h2.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(n > 0, "closed: {got:?}");
+        got.extend_from_slice(&buf[..n]);
+        let mut at = 0;
+        let mut found = None;
+        while got.len() >= at + 9 {
+            let len = usize::from(got[at]) << 16
+                | usize::from(got[at + 1]) << 8
+                | usize::from(got[at + 2]);
+            let kind = got[at + 3];
+            let stream = u32::from_be_bytes([got[at + 5], got[at + 6], got[at + 7], got[at + 8]]);
+            if got.len() < at + 9 + len {
+                break;
+            }
+            if at == 0 {
+                assert_eq!(kind, 4, "the server's first frame is its SETTINGS");
+            }
+            if kind == 1 && stream == 1 {
+                found = got.get(at + 9).copied();
+            }
+            at += 9 + len;
+        }
+        if let Some(first) = found {
+            break first;
+        }
+    };
+    // HPACK's static table, entry 8: `:status: 200`.
+    assert_eq!(status, 0x88);
 }
 
 #[tokio::test]

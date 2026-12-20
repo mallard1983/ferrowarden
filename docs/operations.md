@@ -835,10 +835,13 @@ docker compose down
 # Then every client that imported the old ca.crt rejects the vault until it imports the
 # new bundle (docker compose cp ferrowarden:/ca-public/ca.crt ./vault-ca.crt; see
 # "Importing a bundle of two CAs" in docs/tls.md).
-# A backup made before v0.6.0's version of this page has all three in /backup.
+# A backup made with this page before v0.6.0 has all three in /backup: each is
+# taken from /backup-keys when it is there, and from /backup when it isn't.
 for vol in vaultwarden-data ferrowarden-keys internal-pki; do
   from=/backup-keys
-  if [ "$vol" = vaultwarden-data ]; then from=/backup; fi
+  if [ "$vol" = vaultwarden-data ] || sudo test ! -e "$from/${vol}.tar.gz"; then
+    from=/backup
+  fi
   if [ "$vol" = internal-pki ] && sudo test ! -e "$from/${vol}.tar.gz"; then
     echo "No $from/${vol}.tar.gz: skipping it"
     continue
@@ -866,20 +869,29 @@ if [ -n "$WEB_CERT_DIR" ]; then
   sudo cp -a /backup-web-cert/. "$WEB_CERT_DIR/"
 fi
 
-# Start the stack from the same directory (or with the same -p / COMPOSE_PROJECT_NAME)
-docker compose up -d
+# The restored journal would give numbers again that the archive already has: keep it
+# apart, with the keys' backup, and let the next start make a new one (audit-archive.md,
+# "After a restore"). Nothing is started here: see below first.
+docker run --rm -v ferrowarden_ferrowarden-keys:/data -v /backup-keys:/out alpine \
+  sh -c 'if [ -d /data/audit ]; then mv /data/audit "/out/audit-restored-$(date +%Y%m%d%H%M%S)"; fi'
 )
+```
+
+**Don't start the stack yet if agents can reach it.** Stop them, or close their way to the proxy, then start it from the same directory (or with the same `-p` / `COMPOSE_PROJECT_NAME`), do the checks below, and only then let them back:
+
+```sh
+docker compose up -d
 ```
 
 Start the stack under the same Compose project name as the backup. A different name creates new, empty `<project>_…` volumes and ignores the ones you just restored. After the restore, check that `agent_keys.json` is owned by 999 (the Ferrowarden image has no shell, so look with a throwaway container): `docker run --rm -v ferrowarden_ferrowarden-keys:/data:ro alpine ls -ln /data`.
 
-**A restored `/data` is as old as the backup, and so is what it allows.** Nothing in the files says that they're older than they should be, so check these by hand, before agents reach the proxy again:
+**A restored `/data` is as old as the backup, and so is what it allows.** Nothing in the files says that they're older than they should be, so check these by hand, with agents still kept away:
 
 - **Agent keys revoked since the backup work again**, and policies narrowed since then are wide again. Compare the keys with the `key_revoke` and `key_policy_change` records since the backup (the audit archive has them, or your event log), and revoke and narrow them again. If you can't tell, revoke every key and issue new ones.
 - **Approvers and local accounts removed since the backup are back**, with the authenticator secrets they had. Remove them again. An approver enrolled since then is gone.
 - **SSH targets** deleted or narrowed since then are back as they were, and the paths `write-file` has written since then are forgotten, so a command that reads one is no longer refused. Add them to the targets' `protected_paths`.
 - **`install_key.pk8`** replaced since the backup is the old one again: hosts that trust only the new key refuse its tickets. If you replaced it because somebody had a copy, don't use it again: delete it, let the next start make another, and put the new public key on the hosts.
-- **The audit journal** would give numbers again that the archive already has: [start a new one](audit-archive.md#after-a-restore).
+- **The audit journal** was moved to `/backup-keys` by the commands above, so the start made a new one ([why](audit-archive.md#after-a-restore)). Keep the moved directory: segments that weren't archived yet at the time of the backup are only there.
 
 If the backup itself may have been read by somebody else, treat everything in it as leaked: new agent keys, approvers enrolled again, local accounts made again, a new install key, and a new [internal CA](#internal-ca-renewal).
 
