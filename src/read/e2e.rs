@@ -12,6 +12,7 @@ use std::ffi::CString;
 use std::io::{Read as _, Seek as _, Write as _};
 use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::process::ExitStatusExt as _;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,7 +22,7 @@ use aws_lc_rs::signature::{PqdsaKeyPair, ML_DSA_87_SIGNING};
 use sha2::{Digest as _, Sha384};
 
 use super::run::{run, Caller, Config};
-use super::{reason, Layer};
+use super::{end_cut_short, reason, Ended, Layer};
 use crate::install::{fsx, written};
 use crate::read_ticket::ReadTicket;
 
@@ -31,6 +32,8 @@ const LOGS: &str = "/srv/app/logs";
 const KEY: &str = "/srv/keeper/key";
 /// The run user of the host, and another account.
 const RUN_USER: &str = "fwread";
+/// The status of a call whose output was cut short.
+const CUT_SHORT: i32 = -libc::SIGALRM;
 
 fn sh(command: &str) -> String {
     // `-e`: a step that fails is not followed by the next one.
@@ -250,6 +253,16 @@ impl Lab {
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0);
         if pid == 0 {
+            // Another thread of the test may be starting a program just now,
+            // and waits for the end of its output. A copy of that pipe here
+            // would keep it waiting until this call is over.
+            for fd in 3..1024 {
+                let kept = [caller.input, caller.out, caller.err, out.as_raw_fd()];
+                if !kept.contains(&fd) {
+                    // SAFETY: the child goes on with those alone.
+                    unsafe { libc::close(fd) };
+                }
+            }
             // SAFETY: a plain call with a NUL-terminated string.
             unsafe { libc::open(left_open.as_ptr(), libc::O_RDONLY) };
             // What a login session has, whatever the container's limit is.
@@ -260,7 +273,8 @@ impl Lab {
             // SAFETY: `files` is valid for the call.
             unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &files) };
             let status = match run(&cfg, &caller) {
-                Ok(status) => status,
+                Ok(Ended::Status(status)) => status,
+                Ok(Ended::CutShort) => end_cut_short(),
                 Err(refusal) => {
                     let _ = writeln!(&out, "refused {}", refusal.0);
                     1
@@ -997,21 +1011,20 @@ fn e2e_who_may_call_and_where() {
 #[ignore = "needs the host of scripts/read-helper-test.sh"]
 fn e2e_how_a_command_ends() {
     let lab = Lab::new();
-    for (args, status) in [("exit 0", 0), ("exit 7", 7)] {
+    for (args, status) in [("exit 0", 0), ("exit 7", 7), ("exit 142", 142)] {
         lab.define_attack(args);
         let a = lab.without(&[]);
         assert!(a.ran());
         assert_eq!(a.status, status);
     }
-    // The first process of a namespace cannot end itself with a signal, so
-    // the test of a signal is the one the helper sends.
+    // Time up. A command cannot say that by a status of its own.
     lab.define_attack("sleep");
     let mut call = lab.call();
     call.time = Duration::from_millis(700);
     let started = Instant::now();
     let a = lab.make(&call);
     assert!(started.elapsed() < Duration::from_secs(10));
-    assert_eq!((a.out.as_str(), a.status), ("sleeping\n", 137));
+    assert_eq!((a.out.as_str(), a.status), ("sleeping\n", CUT_SHORT));
 
     // A reader that stops reading does not hold the call.
     lab.define("target host-a\nrun /usr/bin/yes\n");
@@ -1022,7 +1035,7 @@ fn e2e_how_a_command_ends() {
     call.time = Duration::from_millis(700);
     call.out = Some(ends[1]);
     let started = Instant::now();
-    assert_eq!(lab.make(&call).status, 137);
+    assert_eq!(lab.make(&call).status, CUT_SHORT);
     assert!(started.elapsed() < Duration::from_secs(10));
     // Nor does one that is gone, and neither is taken for a success: a
     // command that ended well while its output did not arrive.
@@ -1030,7 +1043,7 @@ fn e2e_how_a_command_ends() {
     call = lab.call();
     call.out = Some(ends[1]);
     call.time = Duration::from_millis(700);
-    assert_eq!(lab.make(&call).status, 137);
+    assert_eq!(lab.make(&call).status, CUT_SHORT);
     // SAFETY: both are this test's own.
     unsafe { libc::close(ends[0]) };
     for program in ["/usr/bin/yes", "/usr/bin/true"] {
@@ -1038,7 +1051,7 @@ fn e2e_how_a_command_ends() {
         call = lab.call();
         call.out = Some(ends[1]);
         let started = Instant::now();
-        assert_eq!(lab.make(&call).status, 141, "{program}");
+        assert_eq!(lab.make(&call).status, CUT_SHORT, "{program}");
         assert!(started.elapsed() < Duration::from_secs(5));
     }
     // SAFETY: as above.
@@ -1132,4 +1145,26 @@ fn e2e_the_binary_through_sudo() {
     assert_eq!(call("fwapp", "", &good()), "refused not_run_user\n");
     assert_eq!(call(RUN_USER, "x", &good()), "refused usage\n");
     assert_eq!(call(RUN_USER, "", b""), "refused bad_input\n");
+
+    // `sudo` ends by the signal that ended the helper, so the wrapper can
+    // tell output that was cut short.
+    lab.define_attack("sleep");
+    let mut stdin = tempfile::tempfile().unwrap();
+    stdin.write_all(&good()).unwrap();
+    stdin.rewind().unwrap();
+    let mut sudo = Command::new("setpriv")
+        .args(["--reuid", RUN_USER, "--regid", RUN_USER, "--init-groups"])
+        .args(["sudo", "-n", "/usr/local/sbin/ferrowarden-read"])
+        .stdin(stdin)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut out = std::io::BufReader::new(sudo.stdout.take().unwrap());
+    let mut line = String::new();
+    while line != "sleeping\n" {
+        line.clear();
+        assert_ne!(std::io::BufRead::read_line(&mut out, &mut line).unwrap(), 0);
+    }
+    sh("kill -ALRM $(ps -o ppid= -p $(pgrep -f '^/usr/local/bin/attack sleep$'))");
+    assert_eq!(sudo.wait().unwrap().signal(), Some(libc::SIGALRM));
 }

@@ -70,6 +70,7 @@ pub fn end(exit: ExitStatus) -> ResponseFrame {
         timed_out: false,
         ended_cleanly: true,
         bind_file_sha384: None,
+        definition_sha384: None,
         failed_prepare: None,
     }
 }

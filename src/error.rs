@@ -384,6 +384,16 @@ pub enum FerroError {
     #[error("What ferrowarden-compose did is not known ({0}): the project may have changed. Ask for its status.")]
     SshComposeUnknown(String),
 
+    // A call of the host's `ferrowarden-read` that Ferrowarden cannot make, for
+    // the same reasons. Code `ssh_read_unavailable`, 503.
+    #[error("Running a root read on an SSH target is not available: {0}. Nothing was sent to the target.")]
+    SshReadUnavailable(String),
+
+    // The host's `ferrowarden-read` refused the read. The text is its reason
+    // code, one of a fixed list. Code `ssh_read_refused`, 409.
+    #[error("The host's ferrowarden-read refused the read ({0}). No command ran.")]
+    SshReadRefused(String),
+
     // Config errors
     #[error("Configuration error: {0}")]
     Config(String),
@@ -516,6 +526,8 @@ impl FerroError {
             FerroError::SshWriteUnknown(_) => Some("ssh_write_unknown"),
             FerroError::SshComposeUnavailable(_) => Some("ssh_compose_unavailable"),
             FerroError::SshComposeUnknown(_) => Some("ssh_compose_unknown"),
+            FerroError::SshReadUnavailable(_) => Some("ssh_read_unavailable"),
+            FerroError::SshReadRefused(_) => Some("ssh_read_refused"),
             FerroError::SshRefused { .. } => Some("ssh_refused"),
             FerroError::SshFailed(_) => Some("ssh_failed"),
             _ => None,
@@ -531,6 +543,7 @@ impl FerroError {
             | FerroError::SshTargetsBusy
             | FerroError::SshWriteUnavailable(_)
             | FerroError::SshComposeUnavailable(_)
+            | FerroError::SshReadUnavailable(_)
             | FerroError::ShuttingDown
             | FerroError::JournalUnavailable => (StatusCode::SERVICE_UNAVAILABLE, self.to_string()),
             FerroError::AmbiguousCredential(_) => (StatusCode::CONFLICT, self.to_string()),
@@ -633,6 +646,7 @@ impl FerroError {
             | FerroError::SshWriteNeedsWriteKey(_)
             | FerroError::SshWriteLimit(_)
             | FerroError::SshWriteRefused(_)
+            | FerroError::SshReadRefused(_)
             | FerroError::OutsideWindow { .. }
             | FerroError::AgentKeyChanged => (StatusCode::CONFLICT, self.to_string()),
             FerroError::Config(_) => (StatusCode::INTERNAL_SERVER_ERROR, self.to_string()),

@@ -53,6 +53,7 @@ mod containers;
 mod forbidden;
 mod lang;
 mod paths;
+pub mod root_read;
 
 use serde::{Deserialize, Serialize};
 
@@ -192,6 +193,12 @@ fn compile_prepare(lines: &[String]) -> Result<(Vec<PrepareCommand>, Option<Stri
                 .or_else(|| {
                     compose::is_helper(&argv[0]).then(|| {
                         "ferrowarden-compose runs through its own rules, never as a prepare command"
+                            .to_string()
+                    })
+                })
+                .or_else(|| {
+                    root_read::is_helper(&argv[0]).then(|| {
+                        "ferrowarden-read runs through its own rules, never as a prepare command"
                             .to_string()
                     })
                 })
@@ -392,6 +399,9 @@ pub struct Rule {
     /// The call of the host's `ferrowarden-compose` the rule stands for, when
     /// that is its program.
     pub compose: Option<ComposeCall>,
+    /// The name of the read, when the rule's program is the host's
+    /// `ferrowarden-read`.
+    pub root_read: Option<String>,
     pattern: Vec<Tok>,
 }
 
@@ -457,6 +467,10 @@ impl Rule {
             Ok(call) => (call, fixed),
             Err(why) => (None, fixed.or_else(|| Some(why.to_string()))),
         };
+        let (root_read, fixed) = match root_read::check_rule(&pattern, spec, kind) {
+            Ok(name) => (name, fixed),
+            Err(why) => (None, fixed.or_else(|| Some(why.to_string()))),
+        };
         if let Some(profile) = &spec.profile {
             if !super::targets::valid_name(profile) {
                 return Err(
@@ -478,6 +492,7 @@ impl Rule {
                 windows: spec.windows.clone(),
                 window_set,
                 compose,
+                root_read,
                 pattern,
             },
             fixed,
@@ -496,7 +511,9 @@ impl Rule {
     /// Does the rule allow this argv? `has_stdin` is whether the request
     /// carries stdin: it matches only a rule that takes it.
     pub fn matches(&self, argv: &[String], has_stdin: bool) -> bool {
-        (self.stdin || !has_stdin) && lang::matches(&self.pattern, argv)
+        (self.stdin || !has_stdin)
+            && lang::matches(&self.pattern, argv)
+            && (self.root_read.is_none() || root_read::choices_fit(argv))
     }
 
     /// The rule as a spec, for a change to start from. The kind is written
@@ -566,6 +583,8 @@ pub struct RuleMatch {
     pub makes_bind_file: Option<String>,
     /// The call of `ferrowarden-compose` the rule stands for, if it is one.
     pub compose: Option<ComposeCall>,
+    /// The name of the root read the rule stands for, if it is one.
+    pub root_read: Option<String>,
 }
 
 /// Why a command may not run.
@@ -650,6 +669,7 @@ pub fn match_rule(
             bind_file: rule.bind_file.clone(),
             makes_bind_file: rule.makes_bind_file.clone(),
             compose: rule.compose.clone(),
+            root_read: rule.root_read.clone(),
         })
         .ok_or(Refusal::NoRule)
 }

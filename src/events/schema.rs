@@ -551,12 +551,14 @@ pub enum Reason {
     SshWriteUnknown,
     SshComposeUnavailable,
     SshComposeUnknown,
+    SshReadUnavailable,
+    SshReadRefused,
 }
 
 impl Reason {
     /// Every reason, in declaration order (tests and the notifier tables).
     #[cfg(test)]
-    pub const ALL: [Reason; 82] = [
+    pub const ALL: [Reason; 84] = [
         Reason::MissingKey,
         Reason::InvalidKey,
         Reason::MissingAdminKey,
@@ -639,6 +641,8 @@ impl Reason {
         Reason::SshWriteUnknown,
         Reason::SshComposeUnavailable,
         Reason::SshComposeUnknown,
+        Reason::SshReadUnavailable,
+        Reason::SshReadRefused,
     ];
 
     /// The wire code (`event.reason`), the same text serde writes.
@@ -726,6 +730,8 @@ impl Reason {
             Reason::SshWriteUnknown => "ssh_write_unknown",
             Reason::SshComposeUnavailable => "ssh_compose_unavailable",
             Reason::SshComposeUnknown => "ssh_compose_unknown",
+            Reason::SshReadUnavailable => "ssh_read_unavailable",
+            Reason::SshReadRefused => "ssh_read_refused",
         }
     }
 
@@ -772,6 +778,7 @@ impl Reason {
                 | Reason::ProtectedContainer
                 | Reason::SshNoRule
                 | Reason::SshRefused
+                | Reason::SshReadRefused
                 | Reason::SshWriteNotAllowed
         )
     }
@@ -893,6 +900,10 @@ impl Reason {
                 "a Compose project cannot be run: no key to sign the ticket with, or too many protected paths on the host"
             }
             Reason::SshComposeUnknown => "what ferrowarden-compose did is not known",
+            Reason::SshReadUnavailable => {
+                "a root read cannot be run: no key to sign the ticket with, or too many protected paths on the host"
+            }
+            Reason::SshReadRefused => "the host's ferrowarden-read refused the read",
         }
     }
 }
@@ -986,6 +997,8 @@ impl From<&FerroError> for Reason {
             FerroError::SshWriteUnknown(_) => Reason::SshWriteUnknown,
             FerroError::SshComposeUnavailable(_) => Reason::SshComposeUnavailable,
             FerroError::SshComposeUnknown(_) => Reason::SshComposeUnknown,
+            FerroError::SshReadUnavailable(_) => Reason::SshReadUnavailable,
+            FerroError::SshReadRefused(_) => Reason::SshReadRefused,
             FerroError::Config(_) => Reason::InternalError,
             FerroError::UnlockEndpointDisabled => Reason::InvalidRequest,
             FerroError::InvalidRequest(_) => Reason::InvalidRequest,

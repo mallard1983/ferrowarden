@@ -21,6 +21,7 @@ fn sample_request() -> Request {
         git_key: None,
         install: None,
         compose: None,
+        root_read: None,
     }
 }
 
@@ -30,6 +31,7 @@ fn end_frame() -> ResponseFrame {
         timed_out: false,
         ended_cleanly: true,
         bind_file_sha384: None,
+        definition_sha384: None,
         failed_prepare: None,
     }
 }
@@ -114,6 +116,7 @@ fn minimal_request_round_trips() {
         git_key: None,
         install: None,
         compose: None,
+        root_read: None,
     };
     assert_eq!(decode_req(&req.encode().unwrap()).unwrap(), req);
 }
@@ -129,6 +132,7 @@ fn every_response_frame_round_trips() {
             timed_out: true,
             ended_cleanly: false,
             bind_file_sha384: Some([7u8; SHA384_LEN]),
+            definition_sha384: None,
             failed_prepare: None,
         },
     ];
@@ -140,6 +144,7 @@ fn every_response_frame_round_trips() {
             timed_out: false,
             ended_cleanly: true,
             bind_file_sha384: None,
+            definition_sha384: None,
             failed_prepare: None,
         };
         assert_eq!(
@@ -205,10 +210,10 @@ fn bad_magic_and_version_are_refused() {
 #[test]
 fn request_unknown_tags_follow_the_top_bit_rule() {
     let mut body = field(tag::ARGV, b"/bin/true");
-    body.extend(field(0x0f, b"reserved for a later field"));
+    body.extend(field(0x10, b"reserved for a later field"));
     assert!(matches!(
         decode_req(&raw_request(&body)),
-        Err(FrameError::UnknownRequiredTag { tag: 0x0f })
+        Err(FrameError::UnknownRequiredTag { tag: 0x10 })
     ));
 
     // The same field with the optional bit is ignored.
@@ -557,6 +562,7 @@ fn a_request_over_the_body_limit_is_refused_by_its_size_alone() {
         git_key: None,
         install: None,
         compose: None,
+        root_read: None,
     };
     assert_eq!(
         at_limit.encode_with(&limits).unwrap().len(),
@@ -643,6 +649,7 @@ fn incremental_decoder_matches_whole_buffer_decode() {
             timed_out: false,
             ended_cleanly: true,
             bind_file_sha384: Some([1u8; SHA384_LEN]),
+            definition_sha384: None,
             failed_prepare: None,
         },
     ];
@@ -736,6 +743,7 @@ fn random_and_mutated_input_never_panics() {
             timed_out: true,
             ended_cleanly: true,
             bind_file_sha384: Some([5u8; SHA384_LEN]),
+            definition_sha384: None,
             failed_prepare: None,
         },
     ]);
@@ -1009,6 +1017,7 @@ fn mutated_requests_never_panic_the_reader() {
             git_key: None,
             install: None,
             compose: None,
+            root_read: None,
         }
         .encode()
         .unwrap()
@@ -1420,6 +1429,7 @@ fn failed_prepare_is_an_optional_end_field_that_comes_once() {
             timed_out: false,
             ended_cleanly: true,
             bind_file_sha384: Some([3u8; SHA384_LEN]),
+            definition_sha384: None,
             failed_prepare: Some(i),
         };
         assert_eq!(
@@ -1437,6 +1447,7 @@ fn failed_prepare_is_an_optional_end_field_that_comes_once() {
             timed_out: false,
             ended_cleanly: true,
             bind_file_sha384: None,
+            definition_sha384: None,
             failed_prepare: Some(2),
         },
         &mut with,
@@ -1490,6 +1501,7 @@ fn an_unknown_optional_end_field_is_still_skipped() {
             timed_out: false,
             ended_cleanly: true,
             bind_file_sha384: None,
+            definition_sha384: None,
             failed_prepare: Some(4),
         }]
     );
@@ -1520,11 +1532,11 @@ fn the_new_reasons_have_their_wire_names() {
 }
 
 #[test]
-fn the_reserved_request_tag_is_0x0f() {
-    let body = write_body_with(field(0x0f, b"x"));
+fn the_reserved_request_tag_is_0x10() {
+    let body = write_body_with(field(0x10, b"x"));
     assert!(matches!(
         decode_req(&raw_request(&body)),
-        Err(FrameError::UnknownRequiredTag { tag: 0x0f })
+        Err(FrameError::UnknownRequiredTag { tag: 0x10 })
     ));
 }
 
@@ -1700,6 +1712,7 @@ fn the_end_frame_carries_the_bind_file_hash() {
         timed_out: false,
         ended_cleanly: true,
         bind_file_sha384: Some([7; SHA384_LEN]),
+        definition_sha384: None,
         failed_prepare: None,
     };
     let v = stream(std::slice::from_ref(&frame));
@@ -1730,6 +1743,7 @@ fn an_install_request() -> Request {
             content: Zeroizing::new(b"line one\nline two\0\xff".to_vec()),
         }),
         compose: None,
+        root_read: None,
     }
 }
 
@@ -2127,4 +2141,142 @@ fn a_decoded_compose_value_is_checked() {
     }
     assert!(decode(b"\0\0\0\x02up\0\0\0\x01a\xff\xff\xff\xfftlist").is_err());
     assert!(decode(b"\0\0\0\x02u\xff\0\0\0\x01a\0\0\0\x01tlist").is_err());
+}
+
+// ----------------------------------------------------------------------
+// root_read
+// ----------------------------------------------------------------------
+
+/// A root read as Ferrowarden builds it.
+fn a_root_read_request() -> Request {
+    Request {
+        install: None,
+        root_read: Some(RootRead {
+            ticket: vec![7u8; 100],
+            list: br#"{"protected":[]}"#.to_vec(),
+        }),
+        ..an_install_request()
+    }
+}
+
+#[test]
+fn a_root_read_request_round_trips_for_both_kinds() {
+    for kind in [TargetKind::Read, TargetKind::Write] {
+        let mut req = a_root_read_request();
+        req.kind = kind;
+        let bytes = req.encode().unwrap();
+        assert!(decode_req(&bytes).unwrap() == req);
+    }
+}
+
+#[test]
+fn a_root_read_request_has_the_documented_wire_form() {
+    let bytes = a_root_read_request().encode().unwrap();
+    let mut value = 100u32.to_be_bytes().to_vec();
+    value.extend_from_slice(&[7u8; 100]);
+    value.extend_from_slice(br#"{"protected":[]}"#);
+    let mut field = vec![0x0f];
+    field.extend_from_slice(&(value.len() as u32).to_be_bytes());
+    field.extend_from_slice(&value);
+    assert!(bytes.ends_with(&field));
+}
+
+#[test]
+fn a_root_read_request_carries_nothing_else_and_both_its_parts() {
+    let refused = |change: &dyn Fn(&mut Request)| {
+        let mut req = a_root_read_request();
+        change(&mut req);
+        assert!(req.encode().is_err());
+    };
+    refused(&|r| r.argv = vec![b"true".to_vec()]);
+    refused(&|r| r.cwd = Some(b"/".to_vec()));
+    refused(&|r| r.env = vec![EnvVar::new(b"A", b"b")]);
+    refused(&|r| r.stdin = Zeroizing::new(b"x".to_vec()));
+    refused(&|r| r.makes_bind_file = Some(b"/x".to_vec()));
+    refused(&|r| r.git_key = Some(Zeroizing::new(b"x".to_vec())));
+    refused(&|r| r.install = an_install_request().install);
+    refused(&|r| r.compose = a_compose_request().compose);
+    refused(&|r| {
+        r.kind = TargetKind::Read;
+        r.reads = vec![b"/srv".to_vec()];
+    });
+    let part = |change: &dyn Fn(&mut RootRead)| {
+        let mut req = a_root_read_request();
+        change(req.root_read.as_mut().unwrap());
+        req.encode().is_ok()
+    };
+    assert!(!part(&|r| r.ticket.clear()));
+    assert!(!part(&|r| r.list.clear()));
+    assert!(part(&|r| r.ticket = vec![1; MAX_READ_TICKET]));
+    assert!(!part(&|r| r.ticket = vec![1; MAX_READ_TICKET + 1]));
+    assert!(part(&|r| r.list = vec![1; MAX_READ_LIST]));
+    assert!(!part(&|r| r.list = vec![1; MAX_READ_LIST + 1]));
+}
+
+#[test]
+fn a_decoded_root_read_value_is_checked() {
+    let decode = |values: &[&[u8]]| {
+        let mut body = install_body(&install_value(1, b"tc"));
+        // The same message with root_read fields in place of the install one.
+        body.truncate(body.len() - 5 - install_value(1, b"tc").len());
+        for value in values {
+            body.push(0x0f);
+            body.extend_from_slice(&(value.len() as u32).to_be_bytes());
+            body.extend_from_slice(value);
+        }
+        decode_req(&raw_request(&body))
+    };
+    let good = &b"\0\0\0\x01tlist"[..];
+    let read = decode(&[good]).unwrap().root_read.unwrap();
+    assert_eq!(
+        (&read.ticket[..], &read.list[..]),
+        (&b"t"[..], &b"list"[..])
+    );
+    for bad in [
+        &b""[..],
+        b"\0\0\0",
+        b"\0\0\0\0list",
+        b"\0\0\0\x01t",
+        b"\0\0\0\x09tlist",
+        b"\xff\xff\xff\xfftlist",
+    ] {
+        assert!(decode(&[bad]).is_err(), "{bad:?}");
+    }
+    assert!(decode(&[good, good]).is_err());
+}
+
+#[test]
+fn a_root_read_is_not_shown_by_debug() {
+    let mut req = a_root_read_request();
+    let read = req.root_read.as_mut().unwrap();
+    read.ticket = b"ticket-bytes".to_vec();
+    read.list = b"list-bytes".to_vec();
+    let shown = format!("{req:?}");
+    assert!(shown.contains("ticket_len: 12"), "{shown}");
+    assert!(!shown.contains("-bytes"), "{shown}");
+    assert!(
+        !shown.contains(&format!("{:?}", b"ticket-bytes")),
+        "{shown}"
+    );
+}
+
+#[test]
+fn the_definition_hash_comes_back_in_the_end_frame() {
+    for hash in [None, Some([9u8; SHA384_LEN])] {
+        let sent = ResponseFrame::End {
+            exit: ExitStatus::Code(0),
+            timed_out: false,
+            ended_cleanly: true,
+            bind_file_sha384: None,
+            definition_sha384: hash,
+            failed_prepare: None,
+        };
+        let mut bytes = Vec::new();
+        ResponseWriter::new(&mut bytes).send(&sent).unwrap();
+        let got = ResponseDecoder::new(10).push(&bytes).unwrap();
+        assert!(got == [sent]);
+    }
+    for reason in [ReasonCode::ReadRefused, ReasonCode::ReadUnavailable] {
+        assert_eq!(ReasonCode::from_wire(reason.as_str()), reason);
+    }
 }

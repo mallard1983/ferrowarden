@@ -886,6 +886,16 @@ services:
       - SETUID
       - SYS_CHROOT
       - AUDIT_WRITE
+      # For `ferrowarden-read`, which makes mounts and namespaces, gives its
+      # capabilities up and looks at every process of the host, as root on a
+      # real host can. The run users have none of them.
+      - SYS_ADMIN
+      - SETPCAP
+      - SYS_PTRACE
+    security_opt:
+      # Docker's profiles refuse a mount whatever the capabilities.
+      - apparmor:unconfined
+      - seccomp:unconfined
     secrets:
       - ssh_target_read_pub
       - ssh_target_write_pub

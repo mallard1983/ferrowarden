@@ -9,7 +9,9 @@
 //! `refused <reason>`. After `ok` come the command's own stdout and stderr,
 //! each on the helper's, and the exit status is the command's (128 and the
 //! signal's number when a signal ended it). A refusal exits with 1, and
-//! means that no command ran.
+//! means that no command ran. When the output was cut short, by the time
+//! limit or because nobody took it, the helper ends by a signal instead
+//! ([`super::end_cut_short`]).
 //!
 //! The order, each failure being its reason:
 //!
@@ -36,7 +38,7 @@ use sha2::{Digest, Sha384};
 use super::defn::{self, Definition};
 use super::files::{self, Guard, Walk};
 use super::view::{self, View};
-use super::{reason, refuse, Layers, Refusal};
+use super::{reason, refuse, Ended, Layers, Refusal};
 use crate::compose_list::{self, ProtectedList};
 use crate::install::accounts::{self, Accounts, RunIds};
 use crate::install::{clockfloor, fsx, hostconf, lock, read_exact, spent, written};
@@ -132,8 +134,8 @@ fn now_unix() -> Result<u64, Refusal> {
         .map_err(not_prepared)
 }
 
-/// One call. `Ok` is the exit status of the command.
-pub(crate) fn run(cfg: &Config, caller: &Caller) -> Result<i32, Refusal> {
+/// One call.
+pub(crate) fn run(cfg: &Config, caller: &Caller) -> Result<Ended, Refusal> {
     if caller.arguments > 0 {
         return refuse(reason::USAGE);
     }

@@ -147,6 +147,7 @@ fn rule(index: usize, kind: Kind, profile: Option<&str>) -> RuleMatch {
         bind_file: None,
         makes_bind_file: None,
         compose: None,
+        root_read: None,
     }
 }
 

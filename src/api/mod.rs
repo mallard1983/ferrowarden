@@ -10,6 +10,7 @@ pub mod openapi;
 pub mod rotate_credential;
 pub mod ssh_compose;
 pub mod ssh_exec;
+pub mod ssh_read;
 pub mod ssh_targets;
 pub mod ssh_write_file;
 pub mod strict_json;

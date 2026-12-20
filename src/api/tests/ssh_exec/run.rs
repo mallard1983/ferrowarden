@@ -438,6 +438,7 @@ fn planning_wrapper() -> impl Fn(&Request) -> Reply + Send + Sync + 'static {
                 timed_out: false,
                 ended_cleanly: true,
                 bind_file_sha384: hash,
+                definition_sha384: None,
                 failed_prepare: None,
             },
         ])

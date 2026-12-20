@@ -900,6 +900,7 @@ paths:
         "409":
           description: |
             `ssh_rule_needs_write_key`: the rule that matched is a write rule, and the target's SSH key is a read key (its item has no `ferrowarden_approval`). The message names the target and never the key item. Nobody is asked and nothing is fetched or sent: ask the operator to give the target a write key, or to mark the rule `kind = "read"`.
+            `ssh_read_refused`: the host's `ferrowarden-read` refused the read, and no command ran. The message has its reason, such as `choice_not_offered`, `not_defined` or `file_protected`. `list_not_adopted`, `lock_busy` and `ticket_expired` (it waited too long for its turn) are worth another try.
             `ssh_no_plan`: the rule that matched has `bind_file` (it applies a plan) and no plan of that file is recorded for the target's host and port: none was made, Ferrowarden restarted since, or the target that made it was changed or deleted. Answered after the profile's credentials are checked and before the approval decision: nothing is held or asked. The message names the target and never the path. Run the rule that makes the plan (`makes_bind_file`) first, then send the request again; the approval then covers that plan's hash only, so a plan made after the approval asks again.
             `ssh_target_disabled`: the target's policy holds a rule or a profile variable that a fixed list of this version refuses, so the target was loaded disabled (see `disabled` on the target). Answered right after the target is found, before the key's policy, the container gate and the rules: no approval is opened or used, no credential is read, and nothing of the request is in the answer or the event. The operator must change the target's rules; send the request again after that.
             `ssh_target_changed`: the target changed or was deleted after the request was checked against it: while it was being checked or held, so no approval was opened (the gate saw it on entry: nobody was asked) or the one it waited on was removed (the prompt went out, and a decision that came before the change is not used by this request), or after the gate and before anything was fetched (the run looks at the target again, whether or not the request waited). Nothing ran or was sent; send the request again.
@@ -950,6 +951,8 @@ paths:
             `ssh_targets_busy`: too many lookups of the SSH target store were already waiting (it is stalled, or heavily used), so this request was not started. Nothing was run or sent. Retry shortly.
 
             `ssh_compose_unavailable`: the rule changes a project through `ferrowarden-compose` and Ferrowarden cannot make the ticket (no install key, or too many protected paths on the host). Checked before anybody is asked, and again after the approval, when the list is made; nothing was sent.
+
+            `ssh_read_unavailable`: the rule calls `ferrowarden-read` and Ferrowarden cannot make the ticket, for the same reasons. Checked and answered the same way.
           headers:
             X-Request-Id:
               $ref: "#/components/headers/XRequestId"
@@ -2519,6 +2522,8 @@ components:
             - ssh_write_unknown
             - ssh_compose_unavailable
             - ssh_compose_unknown
+            - ssh_read_unavailable
+            - ssh_read_refused
         approval_id:
           type: string
           description: With `approval_pending`, the id of the approval the human has to decide. Quote it when you ask them.
@@ -4378,6 +4383,8 @@ components:
         - ssh_write_unknown
         - ssh_compose_unavailable
         - ssh_compose_unknown
+        - ssh_read_unavailable
+        - ssh_read_refused
         - outside_window
         - credential_windows_invalid
         - credential_redact_invalid

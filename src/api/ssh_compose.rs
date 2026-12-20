@@ -76,7 +76,9 @@ pub(super) async fn ready(state: &Arc<AppState>, target: &Target) -> FerroResult
     if state.install_key().is_none() {
         return Err(no_key());
     }
-    host_list(state, target).await.map(|_| ())
+    host_list(state, target, FerroError::SshComposeUnavailable)
+        .await
+        .map(|_| ())
 }
 
 fn no_key() -> FerroError {
@@ -85,15 +87,20 @@ fn no_key() -> FerroError {
     )
 }
 
-/// The protected paths of the target's host as they are now.
-async fn host_list(state: &Arc<AppState>, target: &Target) -> FerroResult<HostList> {
+/// The protected paths of the target's host as they are now. `unavailable`
+/// makes the error for a list no helper would take.
+pub(super) async fn host_list(
+    state: &Arc<AppState>,
+    target: &Target,
+    unavailable: fn(String) -> FerroError,
+) -> FerroResult<HostList> {
     let (lists, target) = (state.ssh_compose.clone(), target.clone());
     targets::blocking(&state.ssh_targets, move |s| Ok(lists.current(s, &target)))
         .await
         .unwrap_or_else(|e| Err(ListError::Store(e)))
         .map_err(|e| match e {
             ListError::Store(e) => super::ssh_targets::api_error(e),
-            ListError::TooMany => FerroError::SshComposeUnavailable(
+            ListError::TooMany => unavailable(
                 "the targets of this host have too many protected paths together".to_string(),
             ),
         })
@@ -123,7 +130,7 @@ pub(super) async fn call(
 ) -> FerroResult<(Compose, Option<Sent>)> {
     let Some(action) = call.change else {
         let key = state.install_key().ok_or_else(no_key)?;
-        let list = host_list(state, target).await?;
+        let list = host_list(state, target, FerroError::SshComposeUnavailable).await?;
         let status = signed_call(
             target,
             compose_ticket::Action::Status,
@@ -139,7 +146,7 @@ pub(super) async fn call(
         .ok_or_else(|| FerroError::Internal("a change to a project has no approval".to_string()))?;
     let key = state.install_key().ok_or_else(no_key)?;
     let change = state.ssh_compose.change();
-    let list = host_list(state, target).await?;
+    let list = host_list(state, target, FerroError::SshComposeUnavailable).await?;
     // From now on the host may hold this list whatever the answer is.
     let send = state
         .ssh_compose
@@ -339,7 +346,7 @@ async fn due(state: &Arc<AppState>, name: &str) -> Option<Due> {
         .await
         .ok()
         .filter(|t| state.ssh_compose.wanted(t))?;
-    let list = match host_list(state, &target).await {
+    let list = match host_list(state, &target, FerroError::SshComposeUnavailable).await {
         Ok(list) => list,
         Err(e) => {
             let (what, why) = (Checked::no_list(&target), Reason::from(&e).as_str());

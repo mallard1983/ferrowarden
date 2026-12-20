@@ -11,7 +11,7 @@
 
 ## The protocol
 
-One request in on stdin, frames out on stdout. The format is `src/ssh/frame.rs`, which both Ferrowarden and the wrapper compile, so they cannot drift apart. Its module comment is the specification: the fields (`argv`, `cwd`, `env`, `stdin`, the required `timeout_ms` and `kind`, the `protected` patterns, a read target's `reads`, the `prepare` commands, a `bind_file` or the `makes_bind_file`, a `git_key`, and an `install`), the response frames (`stdout`, `stderr`, `end`, `refused`), the limits, and how the format grows. Ferrowarden sends the run's time limit as `timeout_ms` (1 to 3,600,000, an hour); the wrapper refuses a request without it.
+One request in on stdin, frames out on stdout. The format is `src/ssh/frame.rs`, which both Ferrowarden and the wrapper compile, so they cannot drift apart. Its module comment is the specification: the fields (`argv`, `cwd`, `env`, `stdin`, the required `timeout_ms` and `kind`, the `protected` patterns, a read target's `reads`, the `prepare` commands, a `bind_file` or the `makes_bind_file`, a `git_key`, and, each for one of the host's root helpers, an `install`, a `compose` or a `root_read`), the response frames (`stdout`, `stderr`, `end`, `refused`), the limits, and how the format grows. Ferrowarden sends the run's time limit as `timeout_ms` (1 to 3,600,000, an hour); the wrapper refuses a request without it.
 
 ## One run
 
@@ -198,6 +198,22 @@ The installer answers with one line and an exit code. `ok` with exit 0 is an end
 
 **Setting a host up for `write-file`** (#18). The ticket's `target` is the name of the host as the target names it (`host` in the target, lower-cased by Ferrowarden when it compares) and its `port` the target's SSH port, and the host's `install.conf` must carry the same name and port on one `target` line. A host is at most 253 bytes (a DNS name's longest, what a target accepts) in the ticket, in `install.conf` and in the installer's record; the same limit holds for the host a compose ticket carries. Ferrowarden's own list of where a file may go (the target's `write_paths`) and the host's (`allow` lines of `install.conf`) are separate and must agree: the host's is what is enforced, Ferrowarden's is what is shown to the approver and answered early. Put the public key where the installer reads it with `ferrowarden ssh-targets install-key | base64 -d > /etc/ferrowarden-exec/install.pub` (or take it from `GET /v1/admin/ssh/install-key`), root-owned, and rotate by deleting the default key file (or, for a configured `ssh.install_key_file`, replacing it with a new key the operator made, since Ferrowarden makes none there), restarting Ferrowarden and putting the new public key on every host: until then the hosts refuse the new tickets (`ticket_expired` or a signature failure) and nothing else changes.
 
+## Root read requests
+
+Not in a release yet: this is part of [the root reads of v0.6.0](design/root-reads-v0.6.0.md).
+
+A request with the field `root_read` (a signed ticket and the list of protected paths it names) is one call of `ferrowarden-read`, the root helper that runs the reads root has defined on the host. It has nothing else that an install request may not have, or it is refused `bad_request`; its kind is read or write, whichever the target is. It gets the same host checks as any run, under the run user's lock. Then the wrapper runs `/usr/bin/sudo -n /usr/local/sbin/ferrowarden-read` with no other argument, an environment of `PATH` only and `/` as its working directory, and gives it `ticket_len u32 || ticket || list_len u32 || list` on stdin. The ticket says which read and which choices; the wrapper does not look into it.
+
+The helper's first line decides, and nothing is passed on before it:
+
+- `ok <SHA-384 of the definition>`: the command runs. Its stdout and stderr are passed on as they come, under the same output limit as any run's, and the end frame has its exit code and that hash (`definition_sha384`). The helper ends a command after 60 seconds, whatever `timeout_ms` is. It then ends itself by a signal, which `sudo` passes on, and the end frame says `timed_out`. Ferrowarden treats that output as it does any run's that was cut short: the part in which a secret could have been cut in two is withheld.
+- `refused <reason>`, then nothing more and exit code 1: no command ran. The refusal is `read_refused`, and its message is the reason and nothing else.
+- Anything else (no `sudo`, no helper, another text, a longer line, no line in time) is `read_unavailable` with a fixed message, and none of what was said is passed on.
+
+A read leaves nothing half done. So when its time is up, its output is over the limit, or Ferrowarden has closed the channel, the wrapper ends the call at once: SIGTERM to `sudo`, which passes it on, then a wait for `sudo` to exit as for an installer. A Compose call changes something, so it is not ended when Ferrowarden has closed the channel: it may finish, until its time is up.
+
+What `sudo` itself writes to stderr before the helper starts can't be told from what the command writes there, so once the command runs it is part of the run's stderr. When no command ran, it is dropped.
+
 ## The installer: `ferrowarden-install`
 
 `src/bin/ferrowarden-install.rs` and `src/install/` (#18): the root-owned helper that writes a file for `write-file`, the only thing the run user may start through `sudo`. It is built from this repository like the wrapper and links neither Ferrowarden nor the wrapper; it shares the ticket format (`src/ssh/ticket.rs`) with Ferrowarden, and the code that talks to a container runtime over its unix socket (`src/exec_wrapper/unix_http.rs`) with the wrapper. It is never installed on the host that runs Ferrowarden or the vault.
@@ -271,6 +287,8 @@ It prints `ok`, or `refused <reason>`, and nothing else: never the content, the 
 | `git_key_unusable` | the private `ssh-agent` could not be started, or the git key could not be loaded into it (the programs missing or failing, or the key unreadable). Nothing ran, unless a `prepare` command had: the run then ends with exit code 127 | 502 |
 | `install_refused` | the host's installer refused the file; the message is its reason code (`bad_signature`, `path_not_allowed` and so on). Nothing was written | 502 |
 | `install_unavailable` | the installer gave no usable answer: it is not installed, `sudo` does not let the run user start it, it took longer than `timeout_ms`, or it said something other than one answer line | 502 |
+| `read_refused` | the host's `ferrowarden-read` refused the call; the message is its reason (`not_defined`, `choice_not_offered` and so on). No command ran | 409 `ssh_read_refused` |
+| `read_unavailable` | `ferrowarden-read` gave no usable answer: it is not installed, `sudo` does not let the run user start it, it did not answer within `timeout_ms`, or it said something else | 502 `ssh_refused` |
 | `cwd_unavailable` | the run user cannot enter `cwd` | 502 |
 | `unsupported_os` | built for an operating system other than Linux (the program only writes this and exits non-zero) | 502 |
 

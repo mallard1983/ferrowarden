@@ -1382,6 +1382,7 @@ fn the_first_matching_rule_decides_and_carries_what_the_event_records() {
             bind_file: None,
             makes_bind_file: None,
             compose: None,
+            root_read: None,
         }
     );
     let m = match_rule(&t, &argv(&["ls", "/srv"]), false).unwrap();
@@ -2343,6 +2344,97 @@ fn a_compose_call_matches_only_its_own_words() {
             match_rule(&t, &argv(words), false).unwrap_err(),
             Refusal::NoRule,
             "{words:?}"
+        );
+    }
+}
+
+// ── ferrowarden-read (#106) ───────────────────────────────────────────────────
+
+fn root_read_spec(allow: &str) -> RuleSpec {
+    RuleSpec {
+        kind: Some(Kind::Read),
+        ..spec(allow)
+    }
+}
+
+#[test]
+fn a_root_read_rule_names_the_read_and_a_word_for_each_choice() {
+    for (allow, name) in [
+        ("ferrowarden-read kernel-log", "kernel-log"),
+        ("ferrowarden-read nginx-log * error.log", "nginx-log"),
+        ("ferrowarden-read a 200 /var/log/x", "a"),
+    ] {
+        let rule = Rule::compile(&root_read_spec(allow)).unwrap();
+        assert_eq!(rule.root_read.as_deref(), Some(name), "{allow}");
+    }
+    assert_eq!(rule("ls /srv").root_read, None);
+
+    let many = format!("ferrowarden-read a{}", " *".repeat(17));
+    let long = format!("ferrowarden-read {}", "a".repeat(64));
+    for allow in [
+        "ferrowarden-read",
+        "ferrowarden-read *",
+        "ferrowarden-read **",
+        "ferrowarden-read a **",
+        "ferrowarden-read A",
+        "ferrowarden-read -a",
+        "ferrowarden-read ../a",
+        "ferrowarden-read a.conf",
+        "ferrowarden-read a 'two words'",
+        "ferrowarden-read a '*'",
+        "ferrowarden-read a ''",
+        "/usr/local/sbin/ferrowarden-read a",
+        "./ferrowarden-read a",
+        "sudo ferrowarden-read a",
+        "sudo -n /usr/local/sbin/ferrowarden-read",
+        &many,
+        &long,
+    ] {
+        assert!(Rule::compile(&root_read_spec(allow)).is_err(), "{allow}");
+    }
+}
+
+#[test]
+fn a_root_read_rule_is_a_read_and_takes_nothing_else() {
+    let base = || root_read_spec("ferrowarden-read a *");
+    // A read rule for it needs no `reads` on its target.
+    target_with(&[base()], &[]);
+    let path = || Some("/srv/a".to_string());
+    let with = |change: &dyn Fn(&mut RuleSpec)| {
+        let mut spec = base();
+        change(&mut spec);
+        Rule::compile(&spec).is_err()
+    };
+    assert!(!with(&|_| {}));
+    assert!(with(&|s| s.kind = None));
+    assert!(with(&|s| s.kind = Some(Kind::Write)));
+    assert!(with(&|s| s.stdin = true));
+    assert!(with(&|s| s.profile = Some("p".into())));
+    assert!(with(&|s| s.reads = Some(vec!["/srv".into()])));
+    assert!(with(&|s| s.prepare = vec!["ls /srv".into()]));
+    assert!(with(&|s| s.bind_file = path()));
+    assert!(with(&|s| s.makes_bind_file = path()));
+    // Nor is it a prepare command of another rule.
+    let mut other = spec("ls /srv");
+    other.prepare = vec!["ls /tmp".into()];
+    assert!(Rule::compile(&other).is_ok());
+    other.prepare = vec!["ferrowarden-read a".into()];
+    assert!(Rule::compile(&other).is_err());
+}
+
+#[test]
+fn a_star_of_a_root_read_rule_is_one_choice_a_ticket_can_carry() {
+    let t = target_with(&[root_read_spec("ferrowarden-read a * x")], &[]);
+    let m = |words: &[&str]| match_rule(&t, &argv(words), false);
+    let hit = m(&["ferrowarden-read", "a", "5", "x"]).unwrap();
+    assert_eq!(hit.root_read.as_deref(), Some("a"));
+    assert_eq!(hit.kind, Kind::Read);
+    let long = "a".repeat(129);
+    for choice in ["", "a b", "{x}", "#", "*", "\u{e9}", "a\nb", &long] {
+        assert_eq!(
+            m(&["ferrowarden-read", "a", choice, "x"]).unwrap_err(),
+            Refusal::NoRule,
+            "{choice:?}"
         );
     }
 }

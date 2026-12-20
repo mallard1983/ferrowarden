@@ -3522,6 +3522,7 @@ fn make_plan(s: &Setup, on: &str, hash: u8, stdout: crate::ssh::exec::Stream) {
         bind_file: None,
         makes_bind_file: Some(PLAN_PATH.into()),
         compose: None,
+        root_read: None,
     };
     let outcome = crate::ssh::exec::ExecOutcome {
         exit: Some(crate::ssh::frame::ExitStatus::Code(0)),
@@ -3535,6 +3536,7 @@ fn make_plan(s: &Setup, on: &str, hash: u8, stdout: crate::ssh::exec::Stream) {
         timed_out: false,
         ended_cleanly: true,
         bind_file_sha384: Some([hash; crate::ssh::frame::SHA384_LEN]),
+        definition_sha384: None,
         duration: Duration::ZERO,
         bytes_in: 0,
         bytes_out: 0,

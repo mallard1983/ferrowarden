@@ -49,6 +49,7 @@ fn rule(path: Option<&str>) -> RuleMatch {
         bind_file: None,
         makes_bind_file: path.map(String::from),
         compose: None,
+        root_read: None,
     }
 }
 
@@ -65,6 +66,7 @@ fn outcome(stdout: Stream, hash: Option<u8>) -> ExecOutcome {
         timed_out: false,
         ended_cleanly: true,
         bind_file_sha384: hash.map(|b| [b; SHA384_LEN]),
+        definition_sha384: None,
         duration: std::time::Duration::ZERO,
         bytes_in: 0,
         bytes_out: 0,

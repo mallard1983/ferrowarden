@@ -135,7 +135,7 @@ impl<'a> Session<'a> {
     /// Sends output as frames. The first byte past the ceiling is sent (so the
     /// reader sees the ceiling passed and withholds the output whole) and
     /// nothing after it.
-    fn forward(&mut self, stderr: bool, data: &[u8]) {
+    pub(super) fn forward(&mut self, stderr: bool, data: &[u8]) {
         if self.channel_closed || self.ceiling_hit || self.write_stalled || data.is_empty() {
             return;
         }
@@ -157,6 +157,19 @@ impl<'a> Session<'a> {
 
     pub fn stalled_or_closed(&self) -> bool {
         self.channel_closed || self.write_stalled
+    }
+
+    pub(super) fn ceiling_hit(&self) -> bool {
+        self.ceiling_hit
+    }
+
+    pub(super) fn closed(&self) -> bool {
+        self.channel_closed
+    }
+
+    /// The caller is gone: nothing more is sent.
+    pub(super) fn close(&mut self) {
+        self.channel_closed = true;
     }
 }
 

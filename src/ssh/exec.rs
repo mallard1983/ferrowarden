@@ -50,12 +50,15 @@ use russh::{ChannelMsg, Disconnect};
 use tokio::io::AsyncWriteExt;
 use zeroize::Zeroizing;
 
-use super::frame::{ExitStatus, FrameError, Request, ResponseDecoder, ResponseFrame, TargetKind};
+use super::frame::{
+    ExitStatus, FrameError, ReasonCode, Request, ResponseDecoder, ResponseFrame, TargetKind,
+};
 use super::targets::Target;
 use super::{connect, Negotiated, Params, SshError, TargetClass};
 use crate::error::FerroError;
 use crate::proxy::scrub::{
-    cards, scrub_bytes_with, scrub_json_body, scrub_response_with, variants, Secret,
+    cards, cut_off_at, scrub_bytes_with, scrub_json_body, scrub_response_with, variants,
+    whole_shapes, Secret,
 };
 use crate::proxy::substitute::{substitute_str, Budget, ResolvedValues, SessionValues};
 use crate::redact::RedactSet;
@@ -129,11 +132,30 @@ pub struct ExecRequest {
     /// A call of the host's `ferrowarden-compose` instead of a program to
     /// run: as for `install`, nothing else goes with it.
     pub compose: Option<super::frame::Compose>,
+    /// A call of the host's `ferrowarden-read` instead of a program to run:
+    /// as for `install`, nothing else goes with it.
+    pub root_read: Option<super::frame::RootRead>,
 }
 
 impl ExecRequest {
     /// The request for one call of the host's `ferrowarden-compose`.
     pub fn compose(call: super::frame::Compose) -> Self {
+        Self {
+            compose: Some(call),
+            ..Self::no_program()
+        }
+    }
+
+    /// The request for one call of the host's `ferrowarden-read`.
+    pub fn root_read(call: super::frame::RootRead) -> Self {
+        Self {
+            root_read: Some(call),
+            ..Self::no_program()
+        }
+    }
+
+    /// A request with nothing in it, for a call of a root helper.
+    fn no_program() -> Self {
         Self {
             argv: Vec::new(),
             cwd: None,
@@ -145,7 +167,8 @@ impl ExecRequest {
             makes_bind_file: None,
             git_key: None,
             install: None,
-            compose: Some(call),
+            compose: None,
+            root_read: None,
         }
     }
 }
@@ -247,6 +270,9 @@ pub struct ExecOutcome {
     /// The SHA-384 of the file the main command wrote, when the request had a
     /// `makes_bind_file` and the wrapper hashed it.
     pub bind_file_sha384: Option<[u8; super::frame::SHA384_LEN]>,
+    /// The SHA-384 of the definition a root read ran, as the host's helper
+    /// gave it.
+    pub definition_sha384: Option<[u8; super::frame::SHA384_LEN]>,
     pub duration: Duration,
     /// Bytes of the request sent to the wrapper.
     pub bytes_in: u64,
@@ -355,6 +381,7 @@ fn class_of(key: &SshKeyMaterial) -> TargetClass {
 }
 
 /// What came back from the channel, before it is scrubbed.
+#[derive(Default)]
 struct Raw {
     stdout: Zeroizing<Vec<u8>>,
     stderr: Zeroizing<Vec<u8>>,
@@ -375,6 +402,7 @@ struct End {
     timed_out: bool,
     ended_cleanly: bool,
     bind_file_sha384: Option<[u8; super::frame::SHA384_LEN]>,
+    definition_sha384: Option<[u8; super::frame::SHA384_LEN]>,
 }
 
 /// The run's limit as the wrapper takes it: milliseconds, within what the
@@ -477,6 +505,7 @@ pub async fn run_guarded(
         git_key: request.git_key,
         install: request.install.map(|i| i.install),
         compose: request.compose,
+        root_read: request.root_read,
     }
     .encode()
     .map_err(ExecError::Request)?;
@@ -548,6 +577,7 @@ pub async fn run_guarded(
         timed_out,
         ended_cleanly,
         bind_file_sha384,
+        definition_sha384: raw.end.as_ref().and_then(|end| end.definition_sha384),
         duration: started.elapsed(),
         bytes_in: raw.bytes_sent,
         bytes_out,
@@ -789,7 +819,11 @@ fn render_cut_short(
     if len == bytes.len() {
         return render(bytes, secrets, cap, card, &opts.redact);
     }
-    if scrub_path(bytes) != scrub_path(&bytes[..len]) {
+    // The patterns do not read across bytes that are not text, so a whole
+    // shape with such bytes in it is not known to end before the cut. Half a
+    // character at the very end is only the cut's doing.
+    let not_text = std::str::from_utf8(bytes).is_err_and(|e| e.error_len().is_some());
+    if not_text || scrub_path(bytes) != scrub_path(&bytes[..len]) {
         return withheld();
     }
     let (stream, _) = render(&bytes[..len], secrets, cap, card, &opts.redact);
@@ -813,10 +847,11 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 const ROLLBACK_BUDGET: usize = 1 << 20;
 
 /// How much of a stream that the time limit cut off can be given out: all of
-/// it but what might be the beginning of a secret, and but any secret that
-/// runs across the end of what would be given out.
+/// it but what might be the beginning of a secret or of a credential shape
+/// ([`cut_off_at`]), and but any secret or shape that runs across the end of
+/// what would be given out.
 ///
-/// Both are decided on the same uncut stream. Taken apart they leak: for the
+/// The first and the last are decided on the same uncut stream. Taken apart they leak: for the
 /// secret `abcdabcd`, a stream that ends with all of it also ends with its own
 /// first half, the tail is cut there, and what is left ends in half a secret
 /// that the scrubber cannot match. So where a whole secret starts before the
@@ -831,6 +866,14 @@ fn releasable_len(bytes: &[u8], secrets: &[Secret<'_>]) -> Option<usize> {
     let forms: Vec<Zeroizing<String>> = secrets.iter().flat_map(|s| variants(s.value)).collect();
     let mut budget = ROLLBACK_BUDGET;
     let mut cut = bytes.len() - partial_secret_tail(bytes, secrets);
+    if let Some(start) = cut_off_at(bytes) {
+        cut = cut.min(start);
+    }
+    // Nothing is left out: nothing can run across the end.
+    if cut == bytes.len() {
+        return Some(cut);
+    }
+    let shapes = whole_shapes(bytes);
     loop {
         let mut earliest = cut;
         for form in &forms {
@@ -844,6 +887,12 @@ fn releasable_len(bytes: &[u8], secrets: &[Secret<'_>]) -> Option<usize> {
             budget = budget.checked_sub((cut - first).max(1))?;
             if let Some(start) = (first..cut).find(|&s| bytes[s..].starts_with(needle)) {
                 earliest = earliest.min(start);
+            }
+        }
+        budget = budget.checked_sub(shapes.len())?;
+        for shape in &shapes {
+            if shape.start < cut && cut < shape.end {
+                earliest = earliest.min(shape.start);
             }
         }
         if earliest == cut {
@@ -908,6 +957,7 @@ fn take(frame: ResponseFrame, raw: &mut Raw, secrets: &[Secret<'_>]) {
             timed_out,
             ended_cleanly,
             bind_file_sha384,
+            definition_sha384,
             ..
         } => {
             raw.end = Some(End {
@@ -915,12 +965,25 @@ fn take(frame: ResponseFrame, raw: &mut Raw, secrets: &[Secret<'_>]) {
                 timed_out,
                 ended_cleanly,
                 bind_file_sha384,
+                definition_sha384,
             })
         }
         ResponseFrame::Refused { reason, message } => {
             raw.refused = Some(ExecError::Refused {
-                reason: scrub_response_with(reason.as_str(), secrets),
-                message: scrub_response_with(&message, secrets),
+                // A word of the protocol says nothing of the target, and what
+                // happens next goes by it: a value that is a part of the word
+                // must not change it.
+                message: if reason == ReasonCode::ReadRefused
+                    && super::root_read::REASONS.contains(&message.as_str())
+                {
+                    message
+                } else {
+                    scrub_response_with(&message, secrets)
+                },
+                reason: match &reason {
+                    ReasonCode::Other(word) => scrub_response_with(word, secrets),
+                    known => known.as_str().to_string(),
+                },
             })
         }
     }

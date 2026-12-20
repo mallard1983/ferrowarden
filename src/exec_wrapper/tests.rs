@@ -114,6 +114,7 @@ fn host() -> Host {
         sudo: tmp.path().join("no-sudo"),
         installer: tmp.path().join("no-installer"),
         compose_helper: tmp.path().join("no-compose-helper"),
+        read_helper: tmp.path().join("no-read-helper"),
         install_wait: Duration::from_secs(20),
     };
     Host {
@@ -141,6 +142,7 @@ impl Host {
             git_key: None,
             install: None,
             compose: None,
+            root_read: None,
         }
     }
 
@@ -3304,6 +3306,7 @@ mod ssh_session {
             git_key: None,
             install: None,
             compose: None,
+            root_read: None,
         }
     }
 
@@ -6116,5 +6119,327 @@ fn a_root_runtime_is_refused_with_protected_paths_or_on_a_host_that_takes_writes
             want,
             "case {i}"
         );
+    }
+}
+
+mod root_read {
+    use super::install::{pid_in, process_exists, refused_message, script, FAKE_SUDO};
+    use super::*;
+    use crate::frame::RootRead;
+
+    const HASH: [u8; 48] = [0x0f; 48];
+
+    /// A host whose `sudo` is the stand-in and whose read helper is `body`.
+    /// The body finds the host's directory in `"$d"`, and `$ok` is the line
+    /// that says the command runs.
+    fn host_with_helper(body: &str) -> Host {
+        let mut h = host();
+        let dir = h._tmp.path().to_path_buf();
+        h.cfg.sudo = script(&dir, "sudo", FAKE_SUDO);
+        h.cfg.read_helper = script(
+            &dir,
+            "read-helper",
+            &format!(
+                "#!/bin/sh\nd=${{0%/*}}\nok='ok {}'\n{body}\n",
+                "0f".repeat(48)
+            ),
+        );
+        h
+    }
+
+    fn call(h: &Host, ticket: &[u8], list: &[u8]) -> Request {
+        let mut req = h.request(&[]);
+        req.argv = Vec::new();
+        req.env = Vec::new();
+        req.kind = TargetKind::Read;
+        req.root_read = Some(RootRead {
+            ticket: ticket.to_vec(),
+            list: list.to_vec(),
+        });
+        req
+    }
+
+    fn read(h: &Host) -> Request {
+        call(h, b"the-ticket", b"the-list")
+    }
+
+    fn hash_of(reply: &Reply) -> Option<[u8; 48]> {
+        match &reply.last {
+            ResponseFrame::End {
+                definition_sha384, ..
+            } => *definition_sha384,
+            other => panic!("not an end frame: {other:?}"),
+        }
+    }
+
+    fn unavailable(reply: &Reply, what: &str) {
+        assert!(!reply.ok, "{what}");
+        assert_eq!(reply.refusal(), ReasonCode::ReadUnavailable, "{what}");
+        assert_eq!(
+            refused_message(reply),
+            super::super::MSG_READ_UNAVAILABLE,
+            "{what}"
+        );
+        assert!(reply.stdout.is_empty() && reply.stderr.is_empty(), "{what}");
+    }
+
+    /// Serves `req` on a thread, with nobody reading the answer. Gives the
+    /// reader's end and where the result will be.
+    fn serve_unread(
+        h: &Host,
+        req: &Request,
+    ) -> (std::os::fd::OwnedFd, std::sync::mpsc::Receiver<bool>) {
+        let (r, w) = sys::pipe().unwrap();
+        let cfg = h.cfg.clone();
+        let bytes = req.encode().unwrap().to_vec();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut input = &bytes[..];
+            let _ = tx.send(serve(&cfg, &mut input, w.as_raw_fd(), launch_ok()));
+        });
+        (r, rx)
+    }
+
+    #[test]
+    fn the_output_and_the_status_are_the_commands() {
+        let h = host_with_helper(
+            r#"cat >/dev/null; echo "$ok"; printf 'one\ntwo'; echo oops >&2; exit 3"#,
+        );
+        let reply = run(&h, &read(&h));
+        assert!(reply.ok);
+        assert_eq!(reply.end(), (ExitStatus::Code(3), false, true));
+        assert_eq!(reply.stdout_text(), "one\ntwo", "the line is not output");
+        assert_eq!(reply.stderr, b"oops\n");
+        assert_eq!(hash_of(&reply), Some(HASH));
+        // No output at all is an answer too.
+        let h = host_with_helper(r#"cat >/dev/null; echo "$ok""#);
+        let reply = run(&h, &read(&h));
+        assert_eq!(reply.end(), (ExitStatus::Code(0), false, true));
+        assert!(reply.stdout.is_empty());
+        assert_eq!(hash_of(&reply), Some(HASH));
+    }
+
+    #[test]
+    fn the_helper_gets_the_ticket_and_the_list_and_no_argument() {
+        let h = host_with_helper(
+            r#"echo $# > "$d/args"; env > "$d/env"; cat > "$d/stdin"; echo "$ok""#,
+        );
+        let (ticket, list) = (vec![7u8; 5000], vec![b'l'; 300_000]);
+        let reply = run(&h, &call(&h, &ticket, &list));
+        ended_ok(&reply);
+        let at = |name: &str| fs::read(h._tmp.path().join(name)).unwrap();
+        assert_eq!(at("args"), b"0\n");
+        let env = String::from_utf8(at("env")).unwrap();
+        let known = ["PATH=", "PWD=", "SHLVL=", "_="];
+        assert!(
+            env.lines().all(|l| known.iter().any(|k| l.starts_with(k))),
+            "{env}"
+        );
+        let mut want = (ticket.len() as u32).to_be_bytes().to_vec();
+        want.extend_from_slice(&ticket);
+        want.extend_from_slice(&(list.len() as u32).to_be_bytes());
+        want.extend_from_slice(&list);
+        assert_eq!(at("stdin"), want);
+    }
+
+    #[test]
+    fn output_of_many_pipes_full_comes_whole_and_in_order() {
+        let h = host_with_helper(
+            r#"cat >/dev/null; echo "$ok"; seq 1 200000; seq 1 50000 >&2; echo last"#,
+        );
+        let reply = run(&h, &read(&h));
+        ended_ok(&reply);
+        let lines = |n: u32| (1..=n).map(|i| format!("{i}\n")).collect::<String>();
+        assert!(reply.stdout_text() == lines(200_000) + "last\n");
+        assert!(reply.stderr == lines(50_000).into_bytes());
+    }
+
+    #[test]
+    fn a_refusal_gives_the_reason_and_nothing_else() {
+        let h = host_with_helper(
+            "cat >/dev/null; echo 'refused file_protected'; echo noise >&2; exit 1",
+        );
+        let reply = run(&h, &read(&h));
+        assert!(!reply.ok);
+        assert_eq!(reply.refusal(), ReasonCode::ReadRefused);
+        assert_eq!(refused_message(&reply), "file_protected");
+        assert!(reply.stdout.is_empty() && reply.stderr.is_empty());
+    }
+
+    #[test]
+    fn nothing_is_relayed_of_what_is_not_the_helpers_answer() {
+        for body in [
+            "exit 1",
+            "echo 'sudo: a password is required' >&2; exit 1",
+            "echo 'Sorry, try again.'; exit 1",
+            "echo ok; echo hidden",
+            "echo 'ok 0f'; echo hidden",
+            r#"echo "${ok}0"; echo hidden"#,
+            r#"printf '%s' "$ok""#,
+            r#"echo " $ok"; echo hidden"#,
+            // A refusal exits with 1 and is all there is.
+            "echo 'refused not_defined'",
+            "echo 'refused not_defined'; exit 2",
+            "echo 'refused not_defined'; echo hidden; exit 1",
+            "echo 'refused Hidden'; exit 1",
+            "echo 'refused a b'; exit 1",
+            "printf 'refused not_defined'; exit 1",
+            "head -c 100000 /dev/zero",
+            "kill -9 $$",
+        ] {
+            let h = host_with_helper(&format!("cat >/dev/null; {body}"));
+            unavailable(&run(&h, &read(&h)), body);
+        }
+    }
+
+    #[test]
+    fn a_helper_that_is_not_there_is_unavailable() {
+        let h = host();
+        unavailable(&run(&h, &read(&h)), "no sudo");
+        let mut h = host();
+        let dir = h._tmp.path().to_path_buf();
+        h.cfg.sudo = script(&dir, "sudo", FAKE_SUDO);
+        unavailable(&run(&h, &read(&h)), "no helper");
+    }
+
+    #[test]
+    fn time_up_before_the_line_is_unavailable_and_after_it_a_timeout() {
+        for (body, started) in [
+            (r#"echo $$ > "$d/pid"; exec sleep 60"#, false),
+            (
+                r#"echo $$ > "$d/pid"; echo "$ok"; echo part; exec sleep 60"#,
+                true,
+            ),
+        ] {
+            let h = host_with_helper(body);
+            let mut req = read(&h);
+            req.timeout_ms = 700;
+            let begun = Instant::now();
+            let reply = run(&h, &req);
+            assert!(begun.elapsed() < Duration::from_secs(10));
+            if started {
+                let (_, timed_out, clean) = reply.end();
+                assert!(timed_out && clean);
+                assert_eq!(reply.stdout_text(), "part\n");
+            } else {
+                unavailable(&reply, body);
+            }
+            assert!(!process_exists(pid_in(&h._tmp.path().join("pid"))));
+        }
+    }
+
+    /// The helper has a time limit of its own, shorter than most calls'. It
+    /// ends by a signal then, and `sudo` by the same one.
+    #[test]
+    fn output_the_helper_cut_short_is_that_of_a_run_out_of_time() {
+        for (last, cut) in [("kill -ALRM $$", true), ("exit 142", false)] {
+            let mut h =
+                host_with_helper(&format!(r#"cat >/dev/null; echo "$ok"; echo part; {last}"#));
+            let dir = h._tmp.path().to_path_buf();
+            h.cfg.sudo = script(&dir, "sudo", "#!/bin/sh\nshift\nexec \"$@\"\n");
+            let reply = run(&h, &read(&h));
+            assert_eq!(reply.stdout_text(), "part\n");
+            let (exit, timed_out, clean) = reply.end();
+            assert_eq!((timed_out, clean), (cut, true), "{last}");
+            if !cut {
+                assert_eq!(exit, ExitStatus::Code(142));
+            }
+        }
+    }
+
+    #[test]
+    fn output_past_the_ceiling_ends_the_helper() {
+        let mut h = host_with_helper(r#"cat >/dev/null; echo $$ > "$d/pid"; echo "$ok"; exec yes"#);
+        h.cfg.output_ceiling = 100_000;
+        let begun = Instant::now();
+        let reply = run(&h, &read(&h));
+        assert!(begun.elapsed() < Duration::from_secs(10));
+        assert_eq!(reply.stdout.len(), 100_001, "one byte more, as for a run");
+        assert!(!reply.end().1, "its time was not up");
+        assert!(!process_exists(pid_in(&h._tmp.path().join("pid"))));
+    }
+
+    #[test]
+    fn a_caller_that_goes_away_ends_the_helper() {
+        for line in ["", r#"echo "$ok"; "#] {
+            let h = host_with_helper(&format!(
+                r#"cat >/dev/null; {line}echo $$ > "$d/pid.new"; mv "$d/pid.new" "$d/pid"; exec sleep 60"#
+            ));
+            let pid_file = h._tmp.path().join("pid");
+            let req = read(&h);
+            let (reader, done) = serve_unread(&h, &req);
+            let until = Instant::now() + Duration::from_secs(10);
+            while !pid_file.exists() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let pid = pid_in(&pid_file);
+            drop(reader);
+            let ok = done.recv_timeout(Duration::from_secs(10));
+            assert_eq!(ok, Ok(false), "{line}");
+            assert!(!process_exists(pid), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_reader_that_does_not_read_cannot_hold_the_wrapper() {
+        let h = host_with_helper(r#"cat >/dev/null; echo "$ok"; exec yes"#);
+        let mut req = read(&h);
+        req.timeout_ms = 500;
+        let (reader, done) = serve_unread(&h, &req);
+        let ok = done.recv_timeout(Duration::from_secs(10));
+        drop(reader);
+        assert_eq!(ok, Ok(false), "the wrapper was held by its reader");
+    }
+
+    #[test]
+    fn a_helper_that_never_reads_cannot_hold_the_wrapper() {
+        let h = host_with_helper("exec sleep 60");
+        let mut req = call(&h, b"t", &vec![b'x'; crate::frame::MAX_READ_LIST]);
+        req.timeout_ms = 500;
+        let begun = Instant::now();
+        unavailable(&run(&h, &req), "never reads");
+        assert!(begun.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_root_read_gets_the_same_host_checks_as_a_read() {
+        let mut h = host_with_helper(r#"touch "$d/started"; echo "$ok""#);
+        let bogus = h._tmp.path().join("docker.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&bogus).unwrap();
+        h.cfg.runtime_sockets = Some(vec![bogus]);
+        h.cfg.runtime_timeout = Duration::from_millis(300);
+        let mut plain = h.sh("true");
+        plain.kind = TargetKind::Read;
+        plain.reads = vec![b"/usr/bin/true".to_vec()];
+        let (want, got) = (run(&h, &plain), run(&h, &read(&h)));
+        assert!(!want.ok && !got.ok);
+        assert_eq!(got.refusal(), want.refusal());
+        assert_eq!(refused_message(&got), refused_message(&want));
+        assert!(!h._tmp.path().join("started").exists());
+    }
+
+    /// A line without an end is given up at its length, not at the time limit:
+    /// the wrapper does not keep what it is sent.
+    #[test]
+    fn a_line_that_never_ends_is_given_up_at_once() {
+        let h = host_with_helper(r#"cat >/dev/null; echo $$ > "$d/pid"; exec cat /dev/zero"#);
+        let mut req = read(&h);
+        req.timeout_ms = 20_000;
+        let begun = Instant::now();
+        unavailable(&run(&h, &req), "no end of the line");
+        assert!(begun.elapsed() < Duration::from_secs(10));
+        assert!(!process_exists(pid_in(&h._tmp.path().join("pid"))));
+    }
+
+    #[test]
+    fn the_helper_is_the_installed_one_and_ends_on_sigterm() {
+        assert_eq!(
+            Config::fixed().read_helper,
+            Path::new("/usr/local/sbin/ferrowarden-read")
+        );
+        // As for the Compose helper: `arm_deadline` sets SIGTERM to its
+        // default and unblocks it.
+        let main = include_str!("../bin/ferrowarden-read.rs");
+        assert!(main.contains("install::arm_deadline(run::CALL_MAX_SECS)"));
     }
 }

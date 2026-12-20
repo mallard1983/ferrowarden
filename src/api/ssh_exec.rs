@@ -151,8 +151,8 @@ use std::time::Duration;
 use zeroize::Zeroizing;
 
 use crate::api::credentials::authenticate_agent;
-use crate::api::ssh_compose;
 use crate::api::strict_json::StrictJson;
+use crate::api::{ssh_compose, ssh_read};
 use crate::approvals::{self, GateResult, GateTrace};
 use crate::error::{FerroError, FerroResult};
 use crate::events::sinks::{EVENT_RESERVE, MAX_UDP_DATAGRAM};
@@ -291,6 +291,8 @@ struct Audit {
     /// What the host's `ferrowarden-compose` answered, for a rule that calls
     /// it.
     compose: Option<crate::ssh::compose::Answer>,
+    /// What the host's `ferrowarden-read` said, for a rule that calls it.
+    root_read: ssh_read::Said,
     /// The journal's record of the run, once its intent was written: the
     /// request's end writes its outcome.
     op: Option<crate::journal::Op>,
@@ -453,7 +455,12 @@ async fn admit(
     };
     let (kind, profile_name) = (rule.kind, rule.profile.clone());
     let compose = rule.compose.clone();
+    let root_read = rule.root_read.is_some();
     audit.rule = Some(rule);
+    if root_read {
+        // What the ticket needs, before anybody is asked.
+        ssh_read::ready(state, &target).await?;
+    }
     // A change to a Compose project may have images to pull, and one that is
     // cut off half way leaves the project half way: with no limit asked for,
     // it has the helper's own.
@@ -751,6 +758,11 @@ async fn admit(
         let (compose, list) = ssh_compose::call(state, &target, call, approval_id).await?;
         sent = list;
         (ExecRequest::compose(compose), Vec::new())
+    } else if let Some(name) = &matched.root_read {
+        // As for a Compose project: made now, with the paths of now.
+        let approval_id = audit.gate.by.first().map(|b| b.approval_id.clone());
+        let read = ssh_read::call(state, &target, name, &payload.argv, approval_id).await?;
+        (ExecRequest::root_read(read), Vec::new())
     } else {
         run_request::build(RunInputs {
             argv: payload.argv.into_iter().map(String::into_bytes).collect(),
@@ -839,6 +851,9 @@ async fn admit(
         let (outcome, answer) = ssh_compose::answer(state, &target, sent, result)?;
         audit.compose = Some(answer);
         return Ok(outcome);
+    }
+    if matched.root_read.is_some() {
+        return ssh_read::answer(state, &target, &mut audit.root_read, result);
     }
     let outcome = result?;
     // A run that made the plan file leaves the plan for the next request that
@@ -1522,6 +1537,17 @@ fn event(
                 .detail_str("compose_project", &call.project)
                 .detail_str("compose_action", call.action());
         }
+        // The name of the root read, as the rule has it. The choices are the
+        // agent's words, and are counted in `args` like any argument.
+        if let Some(name) = &rule.root_read {
+            event = event.detail_str("read_name", name);
+        }
+    }
+    if let Some(result) = &audit.root_read.result {
+        event = event.detail_str("read_result", result);
+    }
+    if let Some(hash) = &audit.root_read.definition {
+        event = event.detail_str("read_definition_sha384", hash);
     }
     if let Some(answer) = &audit.compose {
         event = ssh_compose::with_answer(event, answer);

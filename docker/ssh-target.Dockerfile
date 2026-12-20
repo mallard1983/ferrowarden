@@ -17,38 +17,45 @@
 # src/bin/ferrowarden-install.rs includes src/ssh/ticket.rs, src/install/ and
 # src/exec_wrapper/unix_http.rs and src/exec_wrapper/sockets.rs, and
 # src/bin/ferrowarden-compose.rs those, src/ssh/compose_ticket.rs and
-# src/compose/.
+# src/compose/, and src/bin/ferrowarden-read.rs those, src/ssh/read_ticket.rs
+# and src/read/.
 FROM rust:1.100-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS builder
 
 WORKDIR /build
 
 # Cache the compilation of the dependencies apart from the wrapper's source:
-# the manifest declares five binaries, so each gets a stub for this layer.
+# the manifest declares six binaries, so each gets a stub for this layer.
 COPY Cargo.toml Cargo.lock ./
 RUN mkdir -p src/bin \
     && echo "fn main() {}" > src/main.rs \
     && echo "fn main() {}" > src/bin/ferrowarden-mcp.rs \
     && echo "fn main() {}" > src/bin/ferrowarden-exec.rs \
     && echo "fn main() {}" > src/bin/ferrowarden-install.rs \
-    && echo "fn main() {}" > src/bin/ferrowarden-compose.rs
+    && echo "fn main() {}" > src/bin/ferrowarden-compose.rs \
+    && echo "fn main() {}" > src/bin/ferrowarden-read.rs
 # The crate downloads are kept in a BuildKit cache (the registry only; the
 # compiled output stays in the image layer), so that a build that fails on the
 # network starts again from what it already has.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    cargo build --release --bin ferrowarden-exec --bin ferrowarden-install --bin ferrowarden-compose
+    cargo build --release --bin ferrowarden-exec --bin ferrowarden-install --bin ferrowarden-compose \
+        --bin ferrowarden-read
 
-# The wrapper's and the two helpers' own source, and nothing else of the server.
+# The wrapper's and the three helpers' own source, and nothing else of the server.
 COPY src/bin/ferrowarden-exec.rs ./src/bin/ferrowarden-exec.rs
 COPY src/bin/ferrowarden-install.rs ./src/bin/ferrowarden-install.rs
 COPY src/bin/ferrowarden-compose.rs ./src/bin/ferrowarden-compose.rs
-COPY src/ssh/frame.rs src/ssh/ticket.rs src/ssh/compose_ticket.rs ./src/ssh/
+COPY src/bin/ferrowarden-read.rs ./src/bin/ferrowarden-read.rs
+COPY src/ssh/frame.rs src/ssh/ticket.rs src/ssh/compose_ticket.rs src/ssh/read_ticket.rs ./src/ssh/
 COPY src/exec_wrapper ./src/exec_wrapper
 COPY src/install ./src/install
 COPY src/compose ./src/compose
+COPY src/read ./src/read
 # The stubs above have a newer mtime than the copy: touch so Cargo rebuilds.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     touch src/bin/ferrowarden-exec.rs src/bin/ferrowarden-install.rs src/bin/ferrowarden-compose.rs \
-    && cargo build --release --bin ferrowarden-exec --bin ferrowarden-install --bin ferrowarden-compose
+        src/bin/ferrowarden-read.rs \
+    && cargo build --release --bin ferrowarden-exec --bin ferrowarden-install --bin ferrowarden-compose \
+        --bin ferrowarden-read
 
 # ── Runtime stage ────────────────────────────────────────────────────────────
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
@@ -139,6 +146,32 @@ RUN printf '%s\n' 'fwwrite ALL=(root) NOPASSWD: /usr/local/sbin/ferrowarden-comp
     && printf '%s\n' 'target e2e-elsewhere' 'directory /srv/app' \
         'compose /srv/app/compose.yml' \
         > /etc/ferrowarden-exec/compose/elsewhere.conf
+
+# `ferrowarden-read` (#106, docs/design/root-reads-v0.6.0.md), which both run
+# users may start, with no argument, and the reads the tests use: a log only
+# root can read, one whose file a target protects, and one that takes a while.
+COPY --from=builder --chown=root:root --chmod=0755 \
+    /build/target/release/ferrowarden-read /usr/local/sbin/ferrowarden-read
+RUN printf '%s\n' 'fwread,fwwrite ALL=(root) NOPASSWD: /usr/local/sbin/ferrowarden-read ""' \
+        > /etc/sudoers.d/ferrowarden-read \
+    && chmod 0440 /etc/sudoers.d/ferrowarden-read \
+    && visudo -c \
+    && install -d -o root -g root -m 0700 /var/lib/ferrowarden-read /var/log/fw-root-read \
+    && install -d -o root -g root -m 0755 /etc/ferrowarden-exec/reads \
+    && printf 'root-log-line-%s\n' 1 2 3 > /var/log/fw-root-read/app.log \
+    && printf 'root-kept-line\n' > /var/log/fw-root-read/kept.log \
+    && chmod 0600 /var/log/fw-root-read/*.log \
+    && printf '%s\n' 'target e2e-root-read' \
+        'run /usr/bin/tail -n {lines} /var/log/fw-root-read/app.log' \
+        'choice lines 1 2' \
+        'allow /var/log/fw-root-read/app.log' \
+        > /etc/ferrowarden-exec/reads/app-log.conf \
+    && printf '%s\n' 'target e2e-root-read' \
+        'run /usr/bin/tail -n 1 /var/log/fw-root-read/kept.log' \
+        'allow /var/log/fw-root-read/kept.log' \
+        > /etc/ferrowarden-exec/reads/kept-log.conf \
+    && printf '%s\n' 'target e2e-root-read' 'run /usr/bin/sleep 20' \
+        > /etc/ferrowarden-exec/reads/slow.conf
 
 # Small programs for the commands the tests run (root's, mode 0755: a read
 # run's program may not be changeable by its user).

@@ -46,6 +46,7 @@
 //! | 0x0c | git_key | 0 or 1 | an OpenSSH private key as text, 1 to [`MAX_GIT_KEY`] bytes, no NUL. A secret. The wrapper loads it into a private `ssh-agent` for the main command only |
 //! | 0x0d | install | 0 or 1 | `ticket_len: u32`, the ticket (1 to [`MAX_INSTALL_TICKET`] bytes), then the file content, which is the rest of the value (1 to [`MAX_INSTALL_CONTENT`] bytes). The content is a secret. A request with `install` writes a file instead of running a program: it has no argv, cwd, env, stdin, prepare, reads, bind_file, makes_bind_file or git_key, and its kind is write. The wrapper hands the ticket and the content to the host's installer, which checks the ticket |
 //! | 0x0e | compose | 0 or 1 | one call of the host's `ferrowarden-compose`: `action_len: u32`, the action (one of [`COMPOSE_ACTIONS`]), `project_len: u32`, the project's name (1 to [`MAX_COMPOSE_PROJECT`] lower-case letters, digits and `-`, not at either end; none for `recheck`), `ticket_len: u32`, the ticket (1 to [`MAX_COMPOSE_TICKET`] bytes), then the list of protected paths the ticket names, which is the rest of the value (1 to [`MAX_COMPOSE_LIST`] bytes). `status` has them too (its ticket changes nothing and nobody approves it). A request with `compose` carries nothing else that an `install` request may not, and its kind is write, except that `status` may have either. The wrapper hands all of it to the helper, which checks the ticket, and returns the helper's answer as stdout with exit code 0 (`ok`) or 1 (`refused`) |
+//! | 0x0f | root_read | 0 or 1 | one call of the host's `ferrowarden-read`, the root helper that runs the reads root has named: `ticket_len: u32`, the ticket (1 to [`MAX_READ_TICKET`] bytes), then the list of protected paths the ticket names, which is the rest of the value (1 to [`MAX_READ_LIST`] bytes). The ticket says which read and which choices. A request with `root_read` carries nothing else that an `install` request may not, and its kind is either. The wrapper hands both to the helper, which checks the ticket, and relays the output of the command the helper runs |
 //!
 //! **Response**: the header, then frames until exactly one *final* frame.
 //! A frame is `type: u8, len: u32, payload: len bytes`:
@@ -60,7 +61,9 @@
 //! End fields: `0x01 exit` (`kind: u8` where 0 is an exit code and 1 a signal
 //! number, then `value: u8`; a signal is never 0), `0x02 timed_out` (u8, 0 or
 //! 1), `0x03 ended_cleanly` (u8, 0 or 1), and `0x04 bind_file_sha384` (48
-//! bytes, only when the request asked for a bind file), and the optional
+//! bytes, only when the request asked for a bind file), `0x05
+//! definition_sha384` (48 bytes, only for a `root_read`: the hash the helper
+//! gave of the definition it ran), and the optional
 //! `0x85 failed_prepare` (`u8`: the index of the `prepare` command that
 //! failed; the main command did not run). The first three are required. Refused fields: `0x01 reason` (UTF-8, 1 to 1024 bytes) and
 //! `0x02 message` (UTF-8, at most 4096 bytes); both are required.
@@ -76,7 +79,7 @@
 //! ticket for helpers, a bind-file path and its expected SHA-384, a git key)
 //! gets a required tag, and an older wrapper refuses the whole request rather
 //! than run it without the check. Something that is only advice gets an
-//! optional tag. Tag 0x0f in a request is reserved for such a later field;
+//! optional tag. Tag 0x10 in a request is reserved for such a later field;
 //! until it is defined here it is an unknown required tag and is refused. Anything that changes what a known tag means needs a new version.
 //!
 //! # Limits
@@ -159,6 +162,11 @@ pub const MAX_COMPOSE_LIST: usize = 4 * 1024 * 1024;
 /// list may be. A recheck names what it removed of every project of the
 /// host, and their number has no limit of its own.
 pub const MAX_COMPOSE_ANSWER: usize = 4 * 1024 * 1024;
+/// Longest read ticket, in bytes. The helper takes the same limit.
+pub const MAX_READ_TICKET: usize = 16 * 1024;
+/// Longest list of protected paths a root read carries, in bytes. The helper
+/// takes the same limit.
+pub const MAX_READ_LIST: usize = 4 * 1024 * 1024;
 /// Longest name of a compose project, in bytes.
 pub const MAX_COMPOSE_PROJECT: usize = 63;
 /// The calls of `ferrowarden-compose`.
@@ -195,10 +203,12 @@ mod tag {
     pub const GIT_KEY: u8 = 0x0c;
     pub const INSTALL: u8 = 0x0d;
     pub const COMPOSE: u8 = 0x0e;
+    pub const ROOT_READ: u8 = 0x0f;
     pub const EXIT: u8 = 0x01;
     pub const TIMED_OUT: u8 = 0x02;
     pub const ENDED_CLEANLY: u8 = 0x03;
     pub const BIND_SHA384: u8 = 0x04;
+    pub const DEFINITION_SHA384: u8 = 0x05;
     /// Optional (top bit set): an old reader skips it.
     pub const FAILED_PREPARE: u8 = 0x85;
     pub const REASON: u8 = 0x01;
@@ -758,6 +768,69 @@ impl Compose {
     }
 }
 
+/// One call of the host's `ferrowarden-read`, the root helper that runs the
+/// reads root has named on the host. The wrapper runs nothing of the run
+/// user's for it; it hands both parts to the helper.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RootRead {
+    /// The ticket, as the helper reads it: it names the read and its choices.
+    /// Not a secret, but not shown.
+    pub ticket: Vec<u8>,
+    /// The protected paths the ticket names. Policy.
+    pub list: Vec<u8>,
+}
+
+impl fmt::Debug for RootRead {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RootRead")
+            .field("ticket_len", &self.ticket.len())
+            .field("list_len", &self.list.len())
+            .finish()
+    }
+}
+
+impl RootRead {
+    fn value_len(&self) -> usize {
+        4 + self.ticket.len() + self.list.len()
+    }
+
+    /// Parses the value of a `root_read` field. The lengths are judged before
+    /// anything is copied.
+    fn parse(value: &[u8]) -> Result<RootRead, FrameError> {
+        let bad = FrameError::Malformed { what: "root_read" };
+        let Some((len, rest)) = value.split_first_chunk::<4>() else {
+            return Err(bad);
+        };
+        let len = u32::from_be_bytes(*len) as usize;
+        if len > MAX_READ_TICKET || len > rest.len() {
+            return Err(bad);
+        }
+        let (ticket, list) = rest.split_at(len);
+        if list.len() > MAX_READ_LIST {
+            return Err(FrameError::TooLarge {
+                what: "the root_read list",
+                len: list.len() as u64,
+                max: MAX_READ_LIST as u64,
+            });
+        }
+        Ok(RootRead {
+            ticket: ticket.to_vec(),
+            list: list.to_vec(),
+        })
+    }
+
+    fn validate(&self) -> Result<(), FrameError> {
+        let bad = |what| Err(FrameError::Malformed { what });
+        if self.ticket.is_empty() || self.ticket.len() > MAX_READ_TICKET {
+            return bad("root_read: the ticket is empty, or longer than the limit");
+        }
+        if self.list.is_empty() || self.list.len() > MAX_READ_LIST {
+            return bad("root_read: the list is empty, or longer than the limit");
+        }
+        Ok(())
+    }
+}
+
 /// Whether `name` is spelled as the name of a compose project is: the same
 /// rule as `compose_ticket::valid_project` (this file includes no other, and
 /// a test keeps the two together).
@@ -810,6 +883,9 @@ pub struct Request {
     /// A call of the host's `ferrowarden-compose`, instead of a program to
     /// run: as for `install`, nothing else goes with it.
     pub compose: Option<Compose>,
+    /// A call of the host's `ferrowarden-read`, instead of a program to run:
+    /// as for `install`, nothing else goes with it.
+    pub root_read: Option<RootRead>,
 }
 
 impl fmt::Debug for Request {
@@ -846,6 +922,7 @@ impl fmt::Debug for Request {
             .field("git_key_len", &self.git_key.as_ref().map(|k| k.len()))
             .field("install", &self.install)
             .field("compose", &self.compose)
+            .field("root_read", &self.root_read)
             .finish()
     }
 }
@@ -910,16 +987,24 @@ impl Request {
     /// run it, so a request that exists in memory and passes is one the other
     /// end accepts (limits aside).
     pub fn validate(&self, limits: &RequestLimits) -> Result<(), FrameError> {
+        let calls = [
+            self.install.is_some(),
+            self.compose.is_some(),
+            self.root_read.is_some(),
+        ];
+        if calls.iter().filter(|there| **there).count() > 1 {
+            return Err(FrameError::Malformed {
+                what: "a request with more than one of install, compose and root_read",
+            });
+        }
         if let Some(install) = &self.install {
-            if self.compose.is_some() {
-                return Err(FrameError::Malformed {
-                    what: "a request with both install and compose",
-                });
-            }
             self.validate_install(install)?;
         } else if let Some(compose) = &self.compose {
             self.runs_no_program()?;
             compose.validate(self.kind)?;
+        } else if let Some(read) = &self.root_read {
+            self.runs_no_program()?;
+            read.validate()?;
         } else if self.argv.is_empty() {
             return Err(FrameError::EmptyArgv);
         }
@@ -930,8 +1015,8 @@ impl Request {
                 max: limits.max_argv,
             });
         }
-        // One with `install` or `compose` has no program (seen to above).
-        if self.install.is_none() && self.compose.is_none() {
+        // A call of a root helper has no program (seen to above).
+        if !calls.contains(&true) {
             validate_argv_content(&self.argv)?;
         }
         if let Some(cwd) = &self.cwd {
@@ -997,8 +1082,9 @@ impl Request {
         // that names nothing would be checked against nothing; a write target
         // is held for approval and has no such check.
         match self.kind {
-            // (The state of a compose project is not read from paths.)
-            TargetKind::Read if self.reads.is_empty() && self.compose.is_none() => {
+            // (A compose project's state is not read from paths, and what a
+            // root read may show is the helper's to check.)
+            TargetKind::Read if self.reads.is_empty() && !calls.contains(&true) => {
                 return Err(FrameError::Malformed {
                     what: "a read target's request lists no reads paths",
                 });
@@ -1060,28 +1146,28 @@ impl Request {
     fn runs_no_program(&self) -> Result<(), FrameError> {
         let extra = |what| Err(FrameError::Malformed { what });
         if !self.argv.is_empty() {
-            return extra("an install or compose request with argv");
+            return extra("an install, compose or root_read request with argv");
         }
         if self.cwd.is_some() {
-            return extra("an install or compose request with cwd");
+            return extra("an install, compose or root_read request with cwd");
         }
         if !self.env.is_empty() {
-            return extra("an install or compose request with environment entries");
+            return extra("an install, compose or root_read request with environment entries");
         }
         if !self.stdin.is_empty() {
-            return extra("an install or compose request with stdin");
+            return extra("an install, compose or root_read request with stdin");
         }
         if !self.prepare.is_empty() {
-            return extra("an install or compose request with prepare commands");
+            return extra("an install, compose or root_read request with prepare commands");
         }
         if !self.reads.is_empty() {
-            return extra("an install or compose request with reads paths");
+            return extra("an install, compose or root_read request with reads paths");
         }
         if self.bind_file.is_some() || self.makes_bind_file.is_some() {
-            return extra("an install or compose request with a bind file");
+            return extra("an install, compose or root_read request with a bind file");
         }
         if self.git_key.is_some() {
-            return extra("an install or compose request with a git key");
+            return extra("an install, compose or root_read request with a git key");
         }
         Ok(())
     }
@@ -1190,6 +1276,12 @@ impl Request {
             }
             out.extend_from_slice(&c.list);
         }
+        if let Some(r) = &self.root_read {
+            put_u8_tag_and_len(&mut out, tag::ROOT_READ, r.value_len())?;
+            put_u32(&mut out, r.ticket.len())?;
+            out.extend_from_slice(&r.ticket);
+            out.extend_from_slice(&r.list);
+        }
         // What was written is what the length said; a difference would be a
         // mistake in `body_len`, and a message that lies about its length is
         // not sent.
@@ -1248,6 +1340,9 @@ impl Request {
         if let Some(c) = &self.compose {
             total = total.checked_add(field(c.value_len())?)?;
         }
+        if let Some(r) = &self.root_read {
+            total = total.checked_add(field(r.value_len())?)?;
+        }
         Some(total)
     }
 
@@ -1278,6 +1373,7 @@ impl Request {
         let mut git_key = None;
         let mut install = None;
         let mut compose = None;
+        let mut root_read = None;
         let mut fields = Fields {
             rest: body,
             what: "request field",
@@ -1411,6 +1507,11 @@ impl Request {
                         return Err(FrameError::DuplicateField { tag: t });
                     }
                 }
+                tag::ROOT_READ => {
+                    if root_read.replace(RootRead::parse(value)?).is_some() {
+                        return Err(FrameError::DuplicateField { tag: t });
+                    }
+                }
                 t if is_optional(t) => {} // A newer sender's advice: safe to ignore.
                 t => return Err(FrameError::UnknownRequiredTag { tag: t }),
             }
@@ -1439,6 +1540,7 @@ impl Request {
             git_key,
             install,
             compose,
+            root_read,
         };
         req.validate(limits)?;
         if timeout_ms.is_none() {
@@ -1549,6 +1651,15 @@ pub enum ReasonCode {
     /// user it, it did not answer in time, or it said something it should
     /// not. What it did is not known.
     ComposeUnavailable,
+    /// The host's `ferrowarden-read` refused the read. The message is the
+    /// helper's own reason code (`not_defined`, `file_protected`, and so on).
+    /// No command ran.
+    ReadRefused,
+    /// The wrapper could not get an answer from the host's
+    /// `ferrowarden-read`: it is not installed, sudo does not allow the run
+    /// user it, it did not answer in time, or it said something it should
+    /// not. Nothing it said was passed on.
+    ReadUnavailable,
     Other(String),
 }
 
@@ -1572,6 +1683,8 @@ impl ReasonCode {
             ReasonCode::InstallRefused => "install_refused",
             ReasonCode::InstallUnavailable => "install_unavailable",
             ReasonCode::ComposeUnavailable => "compose_unavailable",
+            ReasonCode::ReadRefused => "read_refused",
+            ReasonCode::ReadUnavailable => "read_unavailable",
             ReasonCode::Other(s) => s,
         }
     }
@@ -1595,6 +1708,8 @@ impl ReasonCode {
             "install_refused" => ReasonCode::InstallRefused,
             "install_unavailable" => ReasonCode::InstallUnavailable,
             "compose_unavailable" => ReasonCode::ComposeUnavailable,
+            "read_refused" => ReasonCode::ReadRefused,
+            "read_unavailable" => ReasonCode::ReadUnavailable,
             other => ReasonCode::Other(other.to_string()),
         }
     }
@@ -1613,6 +1728,9 @@ pub enum ResponseFrame {
         ended_cleanly: bool,
         /// The SHA-384 of the bind file the wrapper checked, when one was asked for.
         bind_file_sha384: Option<[u8; SHA384_LEN]>,
+        /// For a `root_read`: the SHA-384 the helper gave of the definition
+        /// of the read, as it was when the command ran.
+        definition_sha384: Option<[u8; SHA384_LEN]>,
         /// The index of the `prepare` command that failed; the main command
         /// did not run. `None` when every prepare command succeeded or there
         /// were none.
@@ -1655,6 +1773,7 @@ impl fmt::Debug for ResponseFrame {
                 timed_out,
                 ended_cleanly,
                 bind_file_sha384,
+                definition_sha384,
                 failed_prepare,
             } => f
                 .debug_struct("End")
@@ -1662,6 +1781,7 @@ impl fmt::Debug for ResponseFrame {
                 .field("timed_out", timed_out)
                 .field("ended_cleanly", ended_cleanly)
                 .field("bind_file_sha384", bind_file_sha384)
+                .field("definition_sha384", definition_sha384)
                 .field("failed_prepare", failed_prepare)
                 .finish(),
             ResponseFrame::Refused { reason, message } => f
@@ -1706,6 +1826,7 @@ pub fn encode_frame(frame: &ResponseFrame, out: &mut Vec<u8>) -> Result<(), Fram
             timed_out,
             ended_cleanly,
             bind_file_sha384,
+            definition_sha384,
             failed_prepare,
         } => {
             let (kind, value) = match exit {
@@ -1723,6 +1844,9 @@ pub fn encode_frame(frame: &ResponseFrame, out: &mut Vec<u8>) -> Result<(), Fram
             put_field(&mut p, tag::ENDED_CLEANLY, &[u8::from(*ended_cleanly)])?;
             if let Some(h) = bind_file_sha384 {
                 put_field(&mut p, tag::BIND_SHA384, h)?;
+            }
+            if let Some(h) = definition_sha384 {
+                put_field(&mut p, tag::DEFINITION_SHA384, h)?;
             }
             if let Some(i) = failed_prepare {
                 put_field(&mut p, tag::FAILED_PREPARE, &[*i])?;
@@ -1775,6 +1899,7 @@ fn parse_end(payload: &[u8]) -> Result<ResponseFrame, FrameError> {
     let mut timed_out = None;
     let mut ended_cleanly = None;
     let mut sha = None;
+    let mut definition = None;
     let mut failed_prepare = None;
     let mut fields = Fields {
         rest: payload,
@@ -1802,6 +1927,12 @@ fn parse_end(payload: &[u8]) -> Result<ResponseFrame, FrameError> {
                 })?;
                 once(&mut sha, h, t)?;
             }
+            tag::DEFINITION_SHA384 => {
+                let h: [u8; SHA384_LEN] = v.try_into().map_err(|_| FrameError::Malformed {
+                    what: "end frame definition hash",
+                })?;
+                once(&mut definition, h, t)?;
+            }
             tag::FAILED_PREPARE => match v {
                 [i] => once(&mut failed_prepare, *i, t)?,
                 _ => {
@@ -1825,6 +1956,7 @@ fn parse_end(payload: &[u8]) -> Result<ResponseFrame, FrameError> {
             what: "end frame ended_cleanly",
         })?,
         bind_file_sha384: sha,
+        definition_sha384: definition,
         failed_prepare,
     })
 }

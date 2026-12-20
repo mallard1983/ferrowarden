@@ -84,6 +84,7 @@ fn command(args: &[&str], stdin: &[u8]) -> ExecRequest {
         git_key: None,
         install: None,
         compose: None,
+        root_read: None,
     }
 }
 
@@ -131,6 +132,7 @@ async fn the_bind_fields_and_the_git_key_reach_the_wrapper_and_the_hash_comes_ba
             timed_out: false,
             ended_cleanly: true,
             bind_file_sha384: Some(hash),
+            definition_sha384: None,
             failed_prepare: None,
         }])
     })
@@ -283,6 +285,7 @@ async fn argv_and_stdin_arrive_intact_and_the_answer_is_read_in_small_pieces() {
         git_key: None,
         install: None,
         compose: None,
+        root_read: None,
     }
     .encode()
     .unwrap()
@@ -299,6 +302,7 @@ async fn a_signal_is_reported_as_a_signal_and_the_target_class_follows_the_key()
             timed_out: false,
             ended_cleanly: false,
             bind_file_sha384: None,
+            definition_sha384: None,
             failed_prepare: None,
         }])
     })
@@ -389,6 +393,7 @@ async fn a_secret_reaches_the_program_and_is_scrubbed_from_what_it_prints_back()
             git_key: None,
             install: None,
             compose: None,
+            root_read: None,
         },
         &secrets,
         &opts(1 << 16),
@@ -583,6 +588,7 @@ async fn a_partial_secret_is_held_back_when_the_wrapper_reports_the_timeout() {
                 timed_out: true,
                 ended_cleanly: true,
                 bind_file_sha384: None,
+                definition_sha384: None,
                 failed_prepare: None,
             },
         ])
@@ -1015,6 +1021,7 @@ async fn a_request_the_wire_cannot_carry_is_refused_before_any_connection() {
             git_key: None,
             install: None,
             compose: None,
+            root_read: None,
         },
     ] {
         let err = run_on(&server, request, &[], &opts(100)).await.unwrap_err();
@@ -1110,6 +1117,91 @@ async fn a_run_that_used_a_card_has_card_shapes_scrubbed_from_its_output() {
         .await
         .unwrap();
     assert!(outcome.stdout.body.contains("cvv=123"));
+}
+
+/// A credential nobody told Ferrowarden of, cut off before the mark that its
+/// shape ends with, is held back like the front of a known one.
+#[test]
+fn a_credential_shape_that_is_cut_off_is_held_back() {
+    let value = crate::test_values::random_secret();
+    let half = &value[..value.len() / 2];
+    for front in [
+        format!(r#"{{"user":"me","api_key":"{half}"#),
+        format!(r#"{{"Password" : "{half}"#),
+        // The escaped quote is not the end of it, nor is a lone backslash.
+        format!(r#"{{"secret":"a-longer-start\"{half}"#),
+        format!(r#"{{"secret":"{half}\"#),
+        // The spaces and letters that the patterns take for the usual ones.
+        format!("{{\"password\"\u{a0}:\u{2003}\"{half}"),
+        format!("{{\"pa\u{17f}\u{17f}word\":\"{half}"),
+        format!("fetching https://me:{half}"),
+        format!("-----BEGIN EC PRIVATE KEY-----\n{half}"),
+        format!("-----BEGIN PRIVATE KEY-----\n{half}\n-----END PRIV"),
+    ] {
+        let text = format!("a line before\n{front}");
+        let (stream, cut) = render_cut_short(text.as_bytes(), true, &[], &cut_opts(false));
+        assert!(!stream.body.contains(half), "{}", front.len());
+        assert!(
+            stream.body.starts_with("a line before\n"),
+            "{}",
+            front.len()
+        );
+        assert!(cut);
+    }
+    // A whole one that the cut would run through is left out with it.
+    let text = format!(r#"log: {{"password":"{half}https://me:{half}"}}"#);
+    let (stream, cut) = render_cut_short(text.as_bytes(), true, &[], &cut_opts(false));
+    assert!(cut && !stream.body.contains(half));
+    assert_eq!(stream.body, "log: {");
+    // The same with a byte in it that is not text.
+    let mut bytes = format!(r#"{{"password":"{half}"#).into_bytes();
+    bytes.push(0xff);
+    bytes.extend(format!(r#"https://me:{half}"}}"#).bytes());
+    let (stream, cut) = render_cut_short(&bytes, true, &[], &cut_opts(false));
+    assert!(cut);
+    assert_eq!(stream.body, CUT_OUTPUT_WITHHELD);
+    // Half a character at the cut changes nothing.
+    let mut bytes = format!(r#"{{"api_key":"{half}"#).into_bytes();
+    bytes.push(0xc3);
+    assert_eq!(cut_off_at(&bytes), Some(1));
+    // What is whole stays, and the scrubber sees to it.
+    for whole in [
+        r#"{"api_key":"0123456789", "n": 1"#,
+        r#"{"user":"someone"#,
+        "see https://example.com/a:b",
+        "-----BEGIN PRIVATE KEY-----\nx\n-----END PRIVATE KEY-----\nafter",
+    ] {
+        assert_eq!(cut_off_at(whole.as_bytes()), None, "{whole}");
+    }
+}
+
+/// What Ferrowarden does about a refusal goes by its words, so a value that
+/// happens to be a part of one does not change them. Any other text is
+/// scrubbed.
+#[test]
+fn the_words_of_a_refusal_are_not_scrubbed() {
+    let secrets = [Secret::redacted("read"), Secret::redacted("list")];
+    let refused = |reason: ReasonCode, message: &str| {
+        let mut raw = Raw::default();
+        let message = message.to_string();
+        take(
+            ResponseFrame::Refused { reason, message },
+            &mut raw,
+            &secrets,
+        );
+        match raw.refused {
+            Some(ExecError::Refused { reason, message }) => (reason, message),
+            _ => panic!("not a refusal"),
+        }
+    };
+    let got = refused(ReasonCode::ReadRefused, "list_not_adopted");
+    assert_eq!(got, ("read_refused".into(), "list_not_adopted".into()));
+    let got = refused(ReasonCode::ReadRefused, "a list of mine");
+    assert_eq!(got, ("read_refused".into(), "a [REDACTED] of mine".into()));
+    let got = refused(ReasonCode::BadRequest, "list_not_adopted");
+    assert_eq!(got.1, "[REDACTED]_not_adopted");
+    let got = refused(ReasonCode::Other("read_it".into()), "");
+    assert_eq!(got.0, "[REDACTED]_it");
 }
 
 #[test]

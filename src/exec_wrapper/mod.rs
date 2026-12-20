@@ -37,6 +37,8 @@ mod protected;
 #[cfg(target_os = "linux")]
 mod reads;
 #[cfg(target_os = "linux")]
+mod root_read;
+#[cfg(target_os = "linux")]
 mod run;
 #[cfg(target_os = "linux")]
 mod runtime;
@@ -102,6 +104,8 @@ const MSG_INSTALL_UNAVAILABLE: &str = "the host's installer did not answer: it i
 #[cfg(target_os = "linux")]
 const MSG_COMPOSE_UNAVAILABLE: &str = "the host's compose helper did not answer: it is not installed, sudo does not allow it for this user, it took too long, or it said something it should not";
 #[cfg(target_os = "linux")]
+const MSG_READ_UNAVAILABLE: &str = "the host's ferrowarden-read did not answer: it is not installed, sudo does not allow it for this user, it took too long, or it said something it should not";
+#[cfg(target_os = "linux")]
 const MSG_NOT_FOUND: &str = "the program was not found";
 #[cfg(target_os = "linux")]
 const MSG_EXEC_FAILED: &str = "the program could not be started";
@@ -162,21 +166,21 @@ mod linux {
 
     use super::state::{self, StateError};
     use super::{
-        agent, bind, compose, confine, install, names, protected, reads, run, runtime, sweep, sys,
-        Refusal,
+        agent, bind, compose, confine, install, names, protected, reads, root_read, run, runtime,
+        sweep, sys, Refusal,
     };
     use super::{
         MSG_BAD_REQUEST, MSG_BIND_FILE_ARGV, MSG_BIND_FILE_CHANGED, MSG_BUSY, MSG_CHECK_INCOMPLETE,
         MSG_COMPOSE_UNAVAILABLE, MSG_CONFINE_INCOMPLETE, MSG_CONFINE_KERNEL, MSG_DAEMON_HOSTS,
         MSG_GIT_KEY, MSG_GIT_KEY_TIME, MSG_INSTALL_UNAVAILABLE, MSG_NOT_FOUND, MSG_NOT_LOGIN_SHELL,
         MSG_NOT_PREPARED, MSG_NOT_PROTECTED, MSG_PROTECTED_OPEN, MSG_PROTECTED_SUBIDS,
-        MSG_READS_CHANGEABLE, MSG_READS_INCOMPLETE, MSG_RUNTIME_PROTECTED,
+        MSG_READS_CHANGEABLE, MSG_READS_INCOMPLETE, MSG_READ_UNAVAILABLE, MSG_RUNTIME_PROTECTED,
         MSG_RUNTIME_PROTECTED_HOST, MSG_RUNTIME_READ, MSG_RUNTIME_UNLISTABLE, MSG_RUN_DIR,
         MSG_STARTED_READABLE, MSG_SYSTEM_RC, MSG_UID0, MSG_UNSETTLED, MSG_USER_MANAGER,
     };
     use crate::frame::{
         Compose, ExitStatus, ReasonCode, Request, RequestLimits, ResponseFrame, ResponseWriter,
-        TargetKind, COMPOSE_RECHECK, DEFAULT_OUTPUT_CEILING,
+        RootRead, TargetKind, COMPOSE_RECHECK, DEFAULT_OUTPUT_CEILING,
     };
 
     /// Where the per-user state lives. Fixed in the binary.
@@ -266,7 +270,11 @@ mod linux {
         /// What a compose request runs: `sudo -n <compose_helper> ...`
         /// (`/usr/local/sbin/ferrowarden-compose`), through the same `sudo`.
         pub compose_helper: PathBuf,
-        /// How long an install or compose call that timed out waits for
+        /// What a root read runs: `sudo -n <read_helper>` with no other
+        /// argument (`/usr/local/sbin/ferrowarden-read`), through the same
+        /// `sudo`.
+        pub read_helper: PathBuf,
+        /// How long a call of a root helper that timed out waits for
         /// `sudo` (and so the helper) to exit after SIGTERM, before SIGKILL
         /// ([`install::END_WAIT`]).
         pub install_wait: Duration,
@@ -299,6 +307,7 @@ mod linux {
                 sudo: PathBuf::from(install::SUDO),
                 installer: PathBuf::from(install::INSTALLER),
                 compose_helper: PathBuf::from(compose::HELPER),
+                read_helper: PathBuf::from(root_read::HELPER),
                 install_wait: install::END_WAIT,
             }
         }
@@ -597,6 +606,9 @@ mod linux {
         /// whose message is not fixed (it is a reason code of at most 64
         /// lowercase letters and underscores, checked by `install::run`).
         InstallRefused(String),
+        /// The same for a root read: the helper's own reason, checked by
+        /// `root_read::run`.
+        ReadRefused(String),
     }
 
     impl From<Refusal> for Stop {
@@ -652,6 +664,13 @@ mod linux {
                 });
                 false
             }
+            Err(Stop::ReadRefused(reason)) => {
+                let _ = writer.send(&ResponseFrame::Refused {
+                    reason: ReasonCode::ReadRefused,
+                    message: reason,
+                });
+                false
+            }
             Err(Stop::ChannelClosed) => false,
         };
         // Only now may the next run of this user start: the sweep it makes
@@ -690,12 +709,51 @@ mod linux {
                     timed_out: false,
                     ended_cleanly: true,
                     bind_file_sha384: None,
+                    definition_sha384: None,
                     failed_prepare: None,
                 })
             }
             compose::Outcome::Unavailable => {
                 Err(Refusal::new(ReasonCode::ComposeUnavailable, MSG_COMPOSE_UNAVAILABLE).into())
             }
+        }
+    }
+
+    /// One root read, under the run user's lock: the helper's answer, and
+    /// the output of its command as it comes.
+    fn answer_root_read(
+        cfg: &Config,
+        request: &Request,
+        call: &RootRead,
+        out_fd: RawFd,
+        writer: &mut ResponseWriter<sys::FdWriter>,
+        deadline: &sys::Deadline,
+    ) -> Result<ResponseFrame, Stop> {
+        // The last look at the channel, as for a run.
+        if sys::peer_gone(out_fd, Duration::ZERO) {
+            return Err(Stop::ChannelClosed);
+        }
+        let mut session = run::Session::new(writer, cfg.output_ceiling);
+        let timeout = Duration::from_millis(request.timeout_ms);
+        match root_read::run(cfg, call, timeout, out_fd, deadline, &mut session) {
+            root_read::Outcome::Ran {
+                definition,
+                exit,
+                timed_out,
+                ended,
+            } => Ok(ResponseFrame::End {
+                exit,
+                timed_out,
+                ended_cleanly: ended,
+                bind_file_sha384: None,
+                definition_sha384: Some(definition),
+                failed_prepare: None,
+            }),
+            root_read::Outcome::Refused(reason) => Err(Stop::ReadRefused(reason)),
+            root_read::Outcome::Unavailable => {
+                Err(Refusal::new(ReasonCode::ReadUnavailable, MSG_READ_UNAVAILABLE).into())
+            }
+            root_read::Outcome::ChannelClosed => Err(Stop::ChannelClosed),
         }
     }
 
@@ -834,6 +892,7 @@ mod linux {
                     timed_out: false,
                     ended_cleanly: true,
                     bind_file_sha384: None,
+                    definition_sha384: None,
                     failed_prepare: None,
                 }),
                 install::Outcome::Refused(reason) => Err(Stop::InstallRefused(reason)),
@@ -849,6 +908,12 @@ mod linux {
         // same checks, with nothing to confine or sweep.
         if let Some(call) = &request.compose {
             return answer_compose(cfg, &request, call, out_fd, writer, deadline);
+        }
+
+        // And so is a root read: what its command may reach is the helper's to
+        // confine.
+        if let Some(call) = &request.root_read {
+            return answer_root_read(cfg, &request, call, out_fd, writer, deadline);
         }
 
         let read = request.kind == TargetKind::Read;
@@ -967,6 +1032,7 @@ mod linux {
             timed_out: executed.outcome.timed_out,
             ended_cleanly: clean,
             bind_file_sha384,
+            definition_sha384: None,
             failed_prepare: executed.failed_prepare,
         })
     }

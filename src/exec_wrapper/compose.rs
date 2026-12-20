@@ -18,6 +18,7 @@
 //! should not, and nothing of what it said is passed on.
 
 use std::ffi::OsStr;
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use super::answer;
@@ -70,7 +71,8 @@ pub fn run(cfg: &Config, compose: &Compose, timeout: Duration) -> Outcome {
     input.extend_from_slice(&(compose.list.len() as u32).to_be_bytes());
     input.extend_from_slice(&compose.list);
 
-    let Some(mut child) = helper::spawn(&cfg.sudo, &cfg.compose_helper, &words) else {
+    let Some(mut child) = helper::spawn(&cfg.sudo, &cfg.compose_helper, &words, Stdio::null())
+    else {
         return Outcome::Unavailable;
     };
     match helper::converse(&mut child, &input, deadline, MAX_ANSWER) {

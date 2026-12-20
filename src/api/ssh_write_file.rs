@@ -536,6 +536,7 @@ async fn admit(
             },
         }),
         compose: None,
+        root_read: None,
     };
     let options = Options::new(
         state.config.crypto.ssh(),
