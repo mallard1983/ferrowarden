@@ -3812,8 +3812,8 @@ fn nothing_in_a_run_can_gain_privileges() {
 // ── The host checks (#98, part 2a) ───────────────────────────────────────────
 
 use super::{
-    MSG_CHECK_INCOMPLETE, MSG_DAEMON_HOSTS, MSG_PROTECTED_OPEN, MSG_PROTECTED_SUBIDS,
-    MSG_RUNTIME_PROTECTED, MSG_RUNTIME_READ, MSG_RUNTIME_UNLISTABLE,
+    MSG_CHECK_INCOMPLETE, MSG_DAEMON_HOSTS, MSG_PROTECTED_OPEN, MSG_PROTECTED_OWNED,
+    MSG_PROTECTED_SUBIDS, MSG_RUNTIME_PROTECTED, MSG_RUNTIME_READ, MSG_RUNTIME_UNLISTABLE,
 };
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::PathBuf;
@@ -3936,13 +3936,40 @@ fn a_protected_path_the_run_user_can_open_refuses_the_run() {
     // refused.
     let (_, message) = refused_checked(&h, TargetKind::Read, &[secret.parent().unwrap()]);
     assert_eq!(message, MSG_PROTECTED_OPEN);
-    // Made unreadable (as a file another user owns is), the run goes ahead;
+    // A file of another user that this one can't read lets the run go ahead;
     // so does a pattern that matches nothing.
-    fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
     let nothing = h._tmp.path().join("nothing/**/.env");
-    let (reply, ran) = run_checked(&h, TargetKind::Write, &[&secret, &nothing]);
+    let (reply, ran) = run_checked(&h, TargetKind::Write, &[Path::new(ROOTS), &nothing]);
     ended_ok(&reply);
     assert!(ran);
+}
+
+/// A file of root's that no other user can read, on every Linux.
+const ROOTS: &str = "/etc/shadow";
+
+#[test]
+fn a_protected_path_the_run_user_owns_refuses_the_run_whatever_its_mode() {
+    let h = host();
+    let stack = h._tmp.path().join("stack");
+    let secret = stack.join(".env");
+    fs::create_dir_all(&stack).unwrap();
+    fs::write(&secret, "PASSWORD=x").unwrap();
+    let shut = |path: &Path, mode| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    for kind in [TargetKind::Read, TargetKind::Write] {
+        // Nobody can open the file, and the run could `chmod` it.
+        shut(&secret, 0o000);
+        let (reason, message) = refused_checked(&h, kind, &[&secret]);
+        assert_eq!(reason, ReasonCode::HostNotPrepared);
+        assert_eq!(message, MSG_PROTECTED_OWNED);
+        // The same for a directory on the way to it.
+        shut(&stack, 0o000);
+        let (reason, message) = refused_checked(&h, kind, &[&secret]);
+        shut(&stack, 0o700);
+        assert_eq!(reason, ReasonCode::HostNotPrepared);
+        assert_eq!(message, MSG_PROTECTED_OWNED);
+    }
 }
 
 #[test]
@@ -4031,16 +4058,15 @@ fn a_runtime_that_cannot_be_listed_or_does_not_answer_refuses_the_run() {
 #[test]
 fn on_a_target_with_protected_paths_the_own_runtime_is_held_to_the_subordinate_ids() {
     // The fake runtime is served by this process, so it is the run user's
-    // own (rootless). A protected file the run user owns is reachable by
-    // its rootless containers even at mode 0, which the run user alone could
-    // not open.
+    // own (rootless). A protected file that one of its subordinate IDs owns
+    // is reachable by its rootless containers, though the run user alone
+    // can't open it.
     let mut h = host();
     let sock = fake_docker(h._tmp.path(), NO_CONTAINERS, NO_VOLUMES);
     h.cfg.runtime_sockets = Some(vec![sock]);
-    let secret = h._tmp.path().join("acme.json");
-    fs::write(&secret, "{}").unwrap();
-    fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
-    let (reason, message) = refused_checked(&h, TargetKind::Write, &[&secret]);
+    h.cfg.subuid = h._tmp.path().join("subuid");
+    fs::write(&h.cfg.subuid, format!("{}:0:1\n", uid())).unwrap();
+    let (reason, message) = refused_checked(&h, TargetKind::Write, &[Path::new(ROOTS)]);
     assert_eq!(reason, ReasonCode::HostNotPrepared);
     assert_eq!(message, MSG_PROTECTED_SUBIDS);
     // A pattern that matches nothing leaves nothing to reach.

@@ -124,8 +124,9 @@ fn probe(path: &Path) -> Result<Probe, Incomplete> {
 /// What a walk found: the paths the patterns match that the run user can
 /// reach, and the directories it stopped at because the run user cannot
 /// search them. Behind such a directory there may be more matches, which the
-/// run user cannot open, but its rootless containers might: they act as
-/// other IDs, so [`first_reachable_by`] looks at these directories too.
+/// run user cannot open, unless the directory is its own and it changes the
+/// mode ([`first_owned_by`]). Its rootless containers act as other IDs, so
+/// [`first_reachable_by`] looks at these directories too.
 pub(super) struct Expansion {
     pub paths: Vec<PathBuf>,
     pub blocked: Vec<PathBuf>,
@@ -327,7 +328,8 @@ pub(super) fn expansion_with(
 /// open: it can read it, or it is a directory it can read or search (a
 /// searchable directory opens everything under it by name). `None` when it
 /// can open none. A path that has vanished since it was found cannot be
-/// opened.
+/// opened. This is about the modes as they are: [`first_owned_by`] asks
+/// whether the run user could change them.
 pub(super) fn first_open(paths: &[PathBuf]) -> Result<Option<usize>, Incomplete> {
     for (i, path) in paths.iter().enumerate() {
         if may(path, libc::R_OK)? {
@@ -340,6 +342,22 @@ pub(super) fn first_open(paths: &[PathBuf]) -> Result<Option<usize>, Incomplete>
         };
         if is_dir && may(path, libc::X_OK)? {
             return Ok(Some(i));
+        }
+    }
+    Ok(None)
+}
+
+/// The index of the first of `paths` that `uid`, the run user, owns. An owner
+/// can always change the mode, so a file of mode 0000, or a directory the walk
+/// was stopped at ([`Expansion::blocked`]), is as good as open to it. `None`
+/// when it owns none. One whose owner can't be looked up any more is
+/// [`Incomplete`]; one that has gone has no owner.
+pub(super) fn first_owned_by(paths: &[PathBuf], uid: u32) -> Result<Option<usize>, Incomplete> {
+    for (i, path) in paths.iter().enumerate() {
+        match probe(path)? {
+            Probe::Found(md) if md.uid() == uid => return Ok(Some(i)),
+            Probe::Found(_) | Probe::Gone => {}
+            Probe::Denied => return Err(Incomplete),
         }
     }
     Ok(None)
