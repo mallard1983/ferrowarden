@@ -850,6 +850,12 @@ for vol in vaultwarden-data ferrowarden-keys internal-pki; do
     echo "No $from/${vol}.tar.gz: skipping it"
     continue
   fi
+  # Into a volume of its own first: an archive that can't be read whole stops here,
+  # with the volume as it was.
+  docker volume rm "ferrowarden_${vol}-restore" 2>/dev/null || true
+  docker volume create "ferrowarden_${vol}-restore"
+  docker run --rm -v "ferrowarden_${vol}-restore:/data" -v "$from:/backup" alpine \
+    tar xzpf "/backup/${vol}.tar.gz" --numeric-owner -C /data
   docker volume create "ferrowarden_${vol}"
   # A volume that is still there: its journal's newest segments may not be archived yet,
   # so it is moved apart first; then the volume is emptied, so that nothing made after
@@ -858,9 +864,9 @@ for vol in vaultwarden-data ferrowarden-keys internal-pki; do
     docker run --rm -e j="$journal" -v "ferrowarden_${vol}:/data" -v /backup-keys:/out alpine \
       sh -c 'if [ -d "/data/$j" ]; then mv "/data/$j" "/out/audit-current-$(date +%Y%m%d%H%M%S)"; fi'
   fi
-  docker run --rm -v "ferrowarden_${vol}:/data" alpine find /data -mindepth 1 -delete
-  docker run --rm -v "ferrowarden_${vol}:/data" -v "$from:/backup" alpine \
-    tar xzpf "/backup/${vol}.tar.gz" --numeric-owner -C /data
+  docker run --rm -v "ferrowarden_${vol}:/data" -v "ferrowarden_${vol}-restore:/from:ro" alpine \
+    sh -c 'find /data -mindepth 1 -delete && cp -a /from/. /data/'
+  docker volume rm "ferrowarden_${vol}-restore"
 done
 
 # Restore secret files from their separate backup
