@@ -189,7 +189,7 @@ This is the same idea as the host binding on vault credentials ([security.md](se
 
 ## What is removed from the response
 
-Every session value of the calling key is removed from every response of that key, whether or not the request used it. The exact value, in its raw, JSON-escaped, URL-encoded and four base64 forms, is replaced with `[CAPTURED:name]`. This covers the body, the header values (including `Set-Cookie`) and error bodies. A target that echoes the token back, or an error page that quotes it, does not leak it.
+Every session value of the calling key is removed from every response of that key, whether or not the request used it. The exact value, in its raw, JSON-escaped, URL-encoded and four base64 forms, is replaced with `[CAPTURED:name]`. This covers the body, the header values (including `Set-Cookie`) and error bodies. A target that echoes the token back, or an error page that quotes it, does not leak it. The sessions this request sent and the one it just captured are always among them, even when the session is deleted, replaced or cleared before the answer is scrubbed.
 
 A value that was **found** at a capture source but could not be stored is removed too, as `[REDACTED]`: it was `too_long`, `expired`, a `card_number`, the vault was locked meanwhile (`vault_locked`), the key's policy was changed meanwhile (`key_changed`), or the key was at its `limit_reached`.
 

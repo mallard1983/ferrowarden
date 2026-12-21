@@ -1053,6 +1053,81 @@ async fn the_preview_says_what_would_need_approval_and_asks_for_nothing() {
     assert_eq!(s.up.hits(), 0);
 }
 
+/// The preview's `request_check` for one request by key `id` that uses `item`.
+async fn preview_check(s: &Setup, id: &str, item: &str) -> serde_json::Value {
+    let body = json!({ "request": s.payload(item)["request"] }).to_string();
+    let path = format!("/v1/admin/keys/{id}/preview");
+    let (st, j) = admin(&s.app, "POST", &path, Some(&body)).await;
+    assert_eq!(st, StatusCode::OK, "{j}");
+    j["request_check"].clone()
+}
+
+#[tokio::test]
+async fn the_preview_refuses_outside_a_window_and_for_unusable_redaction_rules_as_a_forward_does() {
+    let s = setup(|_| {}).await;
+    let (id, token) = s.key("agent-a", "[]").await;
+    set_windows(&s, "ordinary", item_windows(&closed_window())).await;
+    let check = preview_check(&s, &id, "ordinary").await;
+    let (st, resp) = fwd(&s.app, &token, s.payload("ordinary")).await;
+    assert_eq!(check["allowed"], false, "{check}");
+    assert_eq!(check["status"], st.as_u16(), "{check}");
+    assert_eq!(check["reason"], resp["code"], "{check}");
+    assert_eq!(check["reason"], "outside_window", "{check}");
+
+    set_windows(&s, "ordinary", crate::windows::ItemWindows::Invalid).await;
+    let check = preview_check(&s, &id, "ordinary").await;
+    assert_eq!(check["status"], 403, "{check}");
+    assert_eq!(check["reason"], "credential_windows_invalid", "{check}");
+
+    set_windows(&s, "ordinary", item_windows(&open_window())).await;
+    {
+        let mut creds = s.state.credentials.write().await;
+        creds.get_mut("ordinary").unwrap()[0].redact = crate::redact::ItemRedact::Invalid;
+        fake(&s.state).show(&creds);
+    }
+    let check = preview_check(&s, &id, "ordinary").await;
+    let (st, resp) = fwd(&s.app, &token, s.payload("ordinary")).await;
+    assert_eq!(check["allowed"], false, "{check}");
+    assert_eq!(check["status"], st.as_u16(), "{check}");
+    assert_eq!(check["reason"], resp["code"], "{check}");
+    assert_eq!(check["reason"], "credential_redact_invalid", "{check}");
+    assert_eq!(fake(&s.state).value_reads(), 0);
+    assert_eq!(s.up.hits(), 0);
+}
+
+#[tokio::test]
+async fn the_preview_reports_an_every_use_cap_as_every_use() {
+    let s = setup(|_| {}).await;
+    let (id, _) = s.key("agent-a", "[]").await;
+    let reasons = |check: &serde_json::Value| check["approval"][0]["reasons"].clone();
+    let check = preview_check(&s, &id, "sensitive").await;
+    assert_eq!(reasons(&check), json!(["vault_field"]), "{check}");
+    {
+        let mut creds = s.state.credentials.write().await;
+        creds.get_mut("sensitive").unwrap()[0].approval_cap =
+            crate::vault::model::ApprovalCap::Minutes(0);
+        fake(&s.state).show(&creds);
+    }
+    let check = preview_check(&s, &id, "sensitive").await;
+    assert_eq!(check["allowed"], true, "{check}");
+    assert_eq!(check["approval"][0]["credential"], "sensitive");
+    assert_eq!(
+        reasons(&check),
+        json!(["vault_field", "every_use"]),
+        "{check}"
+    );
+    // A zero cap on an item that needs no approval does nothing.
+    {
+        let mut creds = s.state.credentials.write().await;
+        creds.get_mut("ordinary").unwrap()[0].approval_cap =
+            crate::vault::model::ApprovalCap::Minutes(0);
+        fake(&s.state).show(&creds);
+    }
+    let check = preview_check(&s, &id, "ordinary").await;
+    assert_eq!(check["approval"], json!([]), "{check}");
+    assert!(s.pending().is_empty());
+}
+
 #[tokio::test]
 async fn the_approval_list_of_a_key_is_validated_patched_and_never_null() {
     let s = setup(|_| {}).await;

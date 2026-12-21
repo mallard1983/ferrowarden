@@ -374,6 +374,35 @@ async fn a_trailing_dot_does_not_get_past_the_vault_or_notifier_names() {
 }
 
 #[tokio::test]
+async fn more_than_one_trailing_dot_does_not_get_past_the_vault_or_notifier_names() {
+    // The URL parser keeps every trailing dot of a name.
+    let parsed = Url::parse("http://vaultwarden../").unwrap();
+    assert_eq!(parsed.host_str(), Some("vaultwarden.."));
+    let mut c = notify_cfg("", true, ["http://gotify.lan:8080", "", ""]);
+    c.vault.url = "http://vaultwarden:8087".to_string();
+    let p = TargetPolicy::from_config(&c);
+    for url in [
+        "http://vaultwarden..:8087/identity",
+        "http://VAULTWARDEN.:8087/",
+        "http://vaultwarden...:9999/",
+    ] {
+        let m = blocked_with(p.check_url(&Url::parse(url).unwrap()).await);
+        assert!(m.contains("vault backend"), "{url}: {m}");
+    }
+    let m = blocked_with(
+        p.check_url(&Url::parse("http://gotify.lan..:9999/").unwrap())
+            .await,
+    );
+    assert!(m.contains("notification endpoint"), "{m}");
+    // One form for every comparison: the policy's, a credential's binding
+    // and a session's origin.
+    assert_eq!(host_key("Shop.Example.."), "shop.example");
+    let origin = crate::sessions::Origin::of(&Url::parse("http://Shop.Example../").unwrap());
+    let plain = crate::sessions::Origin::of(&Url::parse("http://shop.example/").unwrap());
+    assert_eq!(origin, plain);
+}
+
+#[tokio::test]
 async fn a_protected_name_that_never_resolved_pauses_forwarding() {
     // `.invalid` never resolves (RFC 2606).
     for (vault, notifier) in [

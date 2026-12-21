@@ -861,6 +861,22 @@ pub fn scrub_json_body(body: &str, set: &ScrubSet) -> String {
     let Ok(mut doc) = serde_json::from_str::<Value>(body) else {
         return scrub_response_with(body, set);
     };
+    // A number is judged by its text as the target wrote it: a parsed number
+    // can lose digits (a big integer or a long decimal held as an `f64`).
+    // Every number token whose text holds a secret becomes a JSON string
+    // first, and the rest works on that text.
+    let quoted = quote_secret_numbers(body, set).map(Zeroizing::new);
+    let body = match &quoted {
+        Some(text) => {
+            crate::proxy::substitute::zeroize_json(&mut doc);
+            match serde_json::from_str::<Value>(text) {
+                Ok(again) => doc = again,
+                Err(_) => return scrub_response_with(body, set),
+            }
+            text.as_str()
+        }
+        None => body,
+    };
     // The exact-value replacement on the text keeps the body's bytes and
     // formatting, and also finds a value spread across JSON tokens. Its
     // result is kept only when it is still JSON with nothing left to remove
@@ -902,6 +918,49 @@ pub fn scrub_json_body(body: &str, set: &ScrubSet) -> String {
             }
         }
     }
+}
+
+/// `text` (valid JSON) with every number token whose own text holds a secret
+/// replaced by a JSON string of its scrubbed text (`"[REDACTED]"` or a
+/// session label). `None` when no number needs it.
+fn quote_secret_numbers(text: &str, set: &ScrubSet) -> Option<String> {
+    let b = text.as_bytes();
+    let mut out: Option<String> = None;
+    // Bytes of `text` before `copied` are already in `out`.
+    let mut copied = 0;
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'"' => {
+                // Skip the string: an escape takes the byte after it along.
+                i += 1;
+                while i < b.len() && b[i] != b'"' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = i;
+                while i < b.len() && matches!(b[i], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')
+                {
+                    i += 1;
+                }
+                let token = &text[start..i];
+                if text_needs_scrub(token, set) {
+                    let o = out.get_or_insert_with(|| String::with_capacity(text.len()));
+                    o.push_str(&text[copied..start]);
+                    let scrubbed = Zeroizing::new(scrub_response_with(token, set));
+                    o.push_str(&Value::String(scrubbed.to_string()).to_string());
+                    copied = i;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    out.map(|mut o| {
+        o.push_str(&text[copied..]);
+        o
+    })
 }
 
 /// The body returned, as a JSON string, in place of a JSON body that held a

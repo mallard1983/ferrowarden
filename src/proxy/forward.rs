@@ -1,4 +1,4 @@
-use base64::engine::general_purpose::STANDARD;
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine;
 use reqwest::header::HeaderMap;
 use reqwest::{Method, Url};
@@ -174,7 +174,12 @@ impl ProxyRequest {
                 .filter(|p| p.eq_ignore_ascii_case("basic "))
                 .map(|_| value.trim_start()[6..].trim())
             {
-                if let Ok(decoded) = STANDARD.decode(basic) {
+                // Padded or not, standard or URL-safe: the first alphabet
+                // that decodes it.
+                let decoded = [&STANDARD, &STANDARD_NO_PAD, &URL_SAFE, &URL_SAFE_NO_PAD]
+                    .iter()
+                    .find_map(|engine| engine.decode(basic).ok());
+                if let Some(decoded) = decoded {
                     let decoded = Zeroizing::new(decoded);
                     hit |= variants
                         .iter()

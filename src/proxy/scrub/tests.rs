@@ -343,6 +343,43 @@ fn a_secret_that_comes_back_as_a_json_number_is_removed() {
     assert_eq!(v["n"], 7);
 }
 
+/// A number serde_json cannot hold exactly: its parsed form has lost digits,
+/// and only the text as the target wrote it shows the secret.
+fn assert_inexact_number_is_redacted(secret: &str, kept: &str) {
+    let body = format!(r#"{{"id": {secret}, "a": [1, {secret}], "s": "{{\"x\": 1}}", "n": 7}}"#);
+    let out = scrub_json_body(&body, &[Secret::redacted(secret)]);
+    let v = parses(&out);
+    assert!(
+        v["id"] == REDACTED && v["a"][1] == REDACTED,
+        "not redacted (the value is not printed)"
+    );
+    assert!(
+        !out.contains(kept),
+        "the scrubbed output keeps digits of the secret (not printed)"
+    );
+    assert_eq!(v["a"][0], 1);
+    assert_eq!(v["s"], r#"{"x": 1}"#);
+    assert_eq!(v["n"], 7);
+}
+
+#[test]
+fn a_secret_echoed_as_a_big_integer_number_is_redacted() {
+    // 24 digits: more than a u64 holds, so serde_json reads an f64.
+    let secret = std::iter::repeat_with(|| crate::test_values::random_digits(24))
+        .find(|d| !d.starts_with('0'))
+        .unwrap();
+    assert_inexact_number_is_redacted(&secret, &secret[1..12]);
+}
+
+#[test]
+fn a_secret_echoed_as_a_long_decimal_number_is_redacted() {
+    let digits = std::iter::repeat_with(|| crate::test_values::random_digits(20))
+        .find(|d| !d.starts_with('0'))
+        .unwrap();
+    let secret = format!("{}.{}", &digits[..1], &digits[1..]);
+    assert_inexact_number_is_redacted(&secret, &digits[1..12]);
+}
+
 #[test]
 fn a_secret_in_an_earlier_duplicate_member_is_removed() {
     let secret = crate::test_values::random_secret();

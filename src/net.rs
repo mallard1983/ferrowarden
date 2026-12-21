@@ -268,12 +268,17 @@ pub struct TargetPolicy {
     last_resolved: std::sync::Mutex<std::collections::HashMap<(String, u16), Vec<IpAddr>>>,
 }
 
-/// The form every host name is compared in: no IPv6 brackets, no trailing
-/// root dot (`vault.example.com.` names the same host as
-/// `vault.example.com`), lower case.
+/// The form every host name is compared in, the one function for it
+/// everywhere (the target policy, credential host bindings, session origins,
+/// SSH targets): no IPv6 brackets, no trailing dots (`vault.example.com.` and
+/// `vault.example.com..` name the same host as `vault.example.com`, so a name
+/// that differs only in trailing dots meets every block the plain name
+/// meets), lower case.
 pub fn host_key(host: &str) -> String {
-    let h = host.trim_start_matches('[').trim_end_matches(']');
-    h.strip_suffix('.').unwrap_or(h).to_ascii_lowercase()
+    host.trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
 }
 
 impl TargetPolicy {

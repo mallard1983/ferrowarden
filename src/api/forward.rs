@@ -36,7 +36,7 @@ pub struct ForwardPayload {
     pub request: ProxyRequest,
     /// Values to keep inside Ferrowarden instead of showing them to the agent
     /// (docs/sessions.md). May be left out; `null` and `[]` are errors.
-    #[serde(default, deserialize_with = "crate::sessions::present")]
+    #[serde(default, deserialize_with = "crate::policy::some_not_null")]
     pub capture: Option<Vec<CaptureSpec>>,
 }
 
@@ -376,8 +376,14 @@ async fn prepare(
 /// switched on, but not against the session store: sessions are runtime state
 /// of an agent key, not something a policy decides.
 ///
+/// The items' time windows and redaction rules are checked as for a forward
+/// (`outside_window`, `credential_redact_invalid`), with the time of the
+/// preview.
+///
 /// Returns the credentials of the request that would need approval under
-/// `policy`, and why. A preview never creates an approval request.
+/// `policy`, and why: `every_use` for a card, and for an item whose
+/// approval cap is 0 (a forward would ask for this exact request, once). A
+/// preview never creates an approval request.
 pub(crate) async fn check_only(
     state: &Arc<AppState>,
     policy: &KeyPolicy,
@@ -386,7 +392,15 @@ pub(crate) async fn check_only(
     let (_, used) = check_request(state, req, None, None)?;
     policy.check_request(&req.normalized_method(), &used.vault)?;
     let (_, plan) = prepare(state, req, &used.vault, true).await?;
-    let required = approvals::required_items(policy, &plan.approval_fields());
+    // No session is looked up, so none adds items.
+    let inherited = Inherited::default();
+    check_item_windows(state, &plan, &inherited, &[]).await?;
+    check_item_redact(state, &plan, &inherited, &[]).await?;
+    let global = state.config.approval.max_grant_minutes;
+    let (mut required, limits) = approvals::requirements(policy, &plan, &inherited, global);
+    for (item, reasons) in &mut required {
+        reasons.every_use |= limits.cap_of(item, global) == 0;
+    }
     let card_uses = plan.card_uses();
     // A card needs approval on every use, whatever the policy says.
     Ok(if card_uses.is_empty() {
@@ -997,6 +1011,7 @@ async fn run_forward(
     let now = Utc::now();
     let mut results = Vec::with_capacity(captures.len());
     let mut unstored: Vec<Zeroizing<String>> = Vec::new();
+    let mut stored: Vec<(String, Zeroizing<String>)> = Vec::new();
     for c in captures {
         let outcome = sessions::capture(
             &state.sessions,
@@ -1007,6 +1022,7 @@ async fn run_forward(
             state.config.sessions.max_per_key,
         );
         results.push(outcome.result);
+        stored.extend(outcome.stored);
         unstored.extend(outcome.unstored);
         // An ambiguous source's values: none was stored, all are hidden.
         unstored.extend(outcome.candidates);
@@ -1019,13 +1035,15 @@ async fn run_forward(
     // could not be stored. Exact-value scrubbing covers secrets only:
     // usernames, TOTP codes and boolean fields are excluded (see
     // `Resolved::scrub`).
-    // The values this request sent come first: one replaced or deleted while
-    // the request was out is no longer in the store, and must still be
-    // hidden (a value still stored gets the same label either way).
+    // The values this request sent and the values just captured from this
+    // answer come first: one replaced, deleted or cleared since is no longer
+    // in the store, and must still be hidden (a value still stored gets the
+    // same label either way).
     let mut session_secrets: Vec<(String, Zeroizing<String>)> = session_values
         .iter()
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
+    session_secrets.extend(stored);
     session_secrets.extend(state.sessions.values_for_key(&agent.id));
     let session_labels: Vec<String> = session_secrets
         .iter()
