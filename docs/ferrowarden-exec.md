@@ -173,7 +173,7 @@ So the child installs a seccomp filter after `no_new_privs` and before the progr
 | `process_mrelease` | `EINVAL`: it takes only a process that is already dying |
 | `pidfd_open` | works, and gives nothing: `pidfd_send_signal` is a signal, `pidfd_getfd` and `setns` are refused |
 | `setpgid` | `ESRCH`: it takes only the caller and its children |
-| `keyctl(KEYCTL_SESSION_TO_PARENT)` | `EPERM` (the filter now refuses `keyctl` whole) |
+| `keyctl(KEYCTL_SESSION_TO_PARENT)` | `ENOSYS`: the filter refuses `keyctl` whole. Without the filter the kernel answered `EPERM` |
 | writing `oom_score_adj`, `coredump_filter`, `comm`, `sched` or `clear_refs` in `/proc/<pid>` | `EACCES`: the files are root's |
 | writing `timerslack_ns` or `attr/current` there | they open, and the write is `EPERM` |
 

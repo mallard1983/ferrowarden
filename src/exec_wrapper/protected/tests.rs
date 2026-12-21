@@ -1115,3 +1115,25 @@ fn a_link_on_the_way_counts_by_its_name_and_where_it_leads() {
     assert_eq!(neither, Ok(false));
     assert_eq!(by_name, Ok(true));
 }
+
+#[test]
+fn a_link_loop_above_a_pattern_is_not_a_way_there_but_its_names_still_count() {
+    if is_root() {
+        return;
+    }
+    let other = sys::getuid().wrapping_add(1);
+    let t = tempfile::tempdir().unwrap();
+    let lp = t.path().join("loop");
+    symlink(&lp, &lp).unwrap();
+    // `loop/.env` is protected: `loop` is a link to itself.
+    let leading = leading_dirs(&pats(&["/loop/.env"])[0], t.path());
+    assert_eq!(leading, vec![t.path().to_path_buf(), lp.clone()]);
+    // `t` can be written: the link can be renamed, by its name.
+    let writable = movable_by(&[], &leading, other);
+    mode(t.path(), 0o555);
+    // Nothing on the way can be changed, and the loop leads nowhere.
+    let shut = movable_by(&[], &leading, other);
+    mode(t.path(), 0o755);
+    assert_eq!(writable, Ok(true));
+    assert_eq!(shut, Ok(false));
+}

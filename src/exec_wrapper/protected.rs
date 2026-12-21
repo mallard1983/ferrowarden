@@ -443,8 +443,15 @@ pub(super) fn movable_by(
         }
         let resolved = match std::fs::canonicalize(path) {
             Ok(p) => p,
-            // Gone, or out of the run user's reach: no other way there.
-            Err(e) if matches!(errno(&e), libc::ENOENT | libc::ENOTDIR | libc::EACCES) => {
+            // Gone, out of the run user's reach, or a link that never ends
+            // (as `probe` and `may` take it): no other way there. The names
+            // on the way were looked at above.
+            Err(e)
+                if matches!(
+                    errno(&e),
+                    libc::ENOENT | libc::ENOTDIR | libc::EACCES | libc::ELOOP
+                ) =>
+            {
                 return Ok(false)
             }
             Err(_) => return Err(Incomplete),
