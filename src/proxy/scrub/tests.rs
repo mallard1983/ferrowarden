@@ -961,3 +961,25 @@ fn many_numbers_that_each_hold_a_secret_are_quoted_in_one_pass() {
         "digits of the secret are left (not printed)"
     );
 }
+
+#[test]
+fn a_number_session_value_inside_its_own_label_is_labelled_once() {
+    let digits = std::iter::repeat_with(|| crate::test_values::random_digits(24))
+        .find(|d| !d.starts_with('0'))
+        .unwrap();
+    let label = format!("[CAPTURED:s{digits}]");
+    for body in [
+        format!(r#"{{"n": {digits}}}"#),
+        format!(r#"{{"n": "{digits}"}}"#),
+    ] {
+        let out = scrub_json_body(
+            &body,
+            &[Secret {
+                value: &digits,
+                replacement: &label,
+            }],
+        );
+        let v = parses(&out);
+        assert!(v["n"] == label.as_str(), "the label was not put in once");
+    }
+}
