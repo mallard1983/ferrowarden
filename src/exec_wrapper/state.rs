@@ -249,9 +249,6 @@ fn make_removable(root: &Path) {
     }
 }
 
-/// A new directory of mode 0700, made exclusively: it fails if anything is
-/// there. The mode is set again after, because the process's umask can only
-/// have taken bits away.
 /// [`make_private_dir`] at `path` after removing whatever is there (without
 /// following a link): a directory below the run's private directory that
 /// an earlier command of the same run may have put something in.
@@ -260,6 +257,9 @@ pub(super) fn fresh_private_dir(path: &Path) -> Result<(), RunDirError> {
     make_private_dir(path)
 }
 
+/// A new directory of mode 0700, made exclusively: it fails if anything is
+/// there. The mode is set again after, because the process's umask can only
+/// have taken bits away.
 pub(super) fn make_private_dir(path: &Path) -> Result<(), RunDirError> {
     // data-inventory: exec-run-dir
     fs::create_dir(path).map_err(|_| RunDirError)?;

@@ -2531,6 +2531,40 @@ mod scan {
         assert_eq!(f.found(), [501, 502, 600, 601, 602]);
     }
 
+    /// A parent that started after its child has taken the pid of the
+    /// child's real parent, which ended between the two reads: it is not an
+    /// ancestor, so it makes no session root and no queued run of a leftover.
+    #[test]
+    fn a_parent_younger_than_its_child_is_not_its_parent() {
+        let f = fake();
+        f.own_session(false);
+        // A leftover (started at 1500) whose parent's pid a new root `sshd`
+        // (started at 2000) has now: it looks like a session root.
+        f.add_started(98, 1, 0, S, "sshd", 2000);
+        f.add_started(500, 98, uid(), S, "leftover", 1500);
+        // In another login: a leftover under a pid that a younger channel
+        // process has now would be the one child on that channel's line to
+        // a wrapper that has not started yet.
+        f.add(700, 99, 0, S, "sshd");
+        f.user(701, 700, "sshd-session");
+        f.add_started(702, 701, uid(), S, "sshd-session", 3000);
+        f.add_started(703, 702, uid(), S, "leftover", 2500);
+        // A process of the same age as its parent is its child (one clock
+        // tick holds both), and a real login's chain stays exempt.
+        f.add_started(800, 99, 0, S, "sshd", 1000);
+        f.user(801, 800, "sshd-session");
+        assert_eq!(f.found(), [500, 703]);
+        // The wrapper's own parent check reads the start times too.
+        let f = fake();
+        f.add_started(100, 99, uid(), S, "sshd-session", 1000);
+        f.add_started(ME, 100, uid(), S, "ferrowarden-exec", 900);
+        assert!(!sweep::parent_is_session_root(&f.h.cfg, uid(), ME));
+        let f = fake();
+        f.add_started(99, 1, 0, S, "sshd", 1100);
+        f.own_session(false);
+        assert!(!sweep::parent_is_session_root(&f.h.cfg, uid(), ME));
+    }
+
     #[test]
     fn with_no_session_above_it_only_this_process_is_exempt() {
         let f = fake();
@@ -2820,21 +2854,33 @@ mod scan {
             f.add_started(pid, 1, uid(), S, "sleep", 5);
             let scanned = sweep::Leftover { pid, start: 5 };
             let root = f.root.as_path();
+            // Whether a signal was sent, one way or the other; a kernel
+            // without `pidfd_open` takes the plain way, as the sweep does.
+            let kill = |l: &sweep::Leftover| {
+                if !pidfd {
+                    return sweep::kill_checked(root, uid(), l);
+                }
+                match sweep::kill_pinned(root, uid(), l) {
+                    sweep::Pinned::Sent => true,
+                    sweep::Pinned::Skipped => false,
+                    sweep::Pinned::Unavailable => sweep::kill_checked(root, uid(), l),
+                }
+            };
             // Another start time: a new process with the old pid.
             let other = sweep::Leftover { pid, start: 6 };
-            assert!(!sweep::kill_leftover(root, uid(), &other, pidfd));
+            assert!(!kill(&other));
             assert!(child.try_wait().unwrap().is_none(), "pidfd: {pidfd}");
             // The same start time but another user.
             f.add_started(pid, 1, uid() + 1, S, "sleep", 5);
-            assert!(!sweep::kill_leftover(root, uid(), &scanned, pidfd));
+            assert!(!kill(&scanned));
             assert!(child.try_wait().unwrap().is_none(), "pidfd: {pidfd}");
             // No longer in the tree.
             fs::remove_dir_all(root.join(pid.to_string())).unwrap();
-            assert!(!sweep::kill_leftover(root, uid(), &scanned, pidfd));
+            assert!(!kill(&scanned));
             assert!(child.try_wait().unwrap().is_none(), "pidfd: {pidfd}");
             // The process the scan found.
             f.add_started(pid, 1, uid(), S, "sleep", 5);
-            assert!(sweep::kill_leftover(root, uid(), &scanned, pidfd));
+            assert!(kill(&scanned));
             let status = child.wait().unwrap();
             assert_eq!(
                 std::os::unix::process::ExitStatusExt::signal(&status),
@@ -3812,8 +3858,9 @@ fn nothing_in_a_run_can_gain_privileges() {
 // ── The host checks (#98, part 2a) ───────────────────────────────────────────
 
 use super::{
-    MSG_CHECK_INCOMPLETE, MSG_DAEMON_HOSTS, MSG_PROTECTED_OPEN, MSG_PROTECTED_OWNED,
-    MSG_PROTECTED_SUBIDS, MSG_RUNTIME_PROTECTED, MSG_RUNTIME_READ, MSG_RUNTIME_UNLISTABLE,
+    MSG_CHECK_INCOMPLETE, MSG_DAEMON_HOSTS, MSG_PROTECTED_ABOVE, MSG_PROTECTED_OPEN,
+    MSG_PROTECTED_OWNED, MSG_PROTECTED_SUBIDS, MSG_RUNTIME_PROTECTED, MSG_RUNTIME_READ,
+    MSG_RUNTIME_UNLISTABLE,
 };
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::PathBuf;
@@ -3941,8 +3988,10 @@ fn a_protected_path_the_run_user_can_open_refuses_the_run() {
     if !roots_is_foreign() {
         return;
     }
-    let nothing = h._tmp.path().join("nothing/**/.env");
-    let (reply, ran) = run_checked(&h, TargetKind::Write, &[Path::new(ROOTS), &nothing]);
+    // (Under directories of root's: one of the run user's above it would
+    // refuse the run, as the test below shows.)
+    let nothing = Path::new("/etc/ferrowarden-test-nothing/**/.env");
+    let (reply, ran) = run_checked(&h, TargetKind::Write, &[Path::new(ROOTS), nothing]);
     ended_ok(&reply);
     assert!(ran);
 }
@@ -3961,6 +4010,38 @@ fn roots_is_foreign() -> bool {
         eprintln!("{ROOTS} is not root's or this user can open it: that part is skipped");
     }
     foreign
+}
+
+/// A directory above a protected path that the run user owns lets it rename
+/// the file out of its protected name, and a root read would then show it:
+/// refused, with no runtime in sight, also when the pattern matches nothing
+/// now because the file was moved away already.
+#[test]
+fn a_directory_above_a_protected_path_that_the_run_user_owns_refuses_the_run() {
+    let h = host();
+    let moved = h._tmp.path().join("stack/.env");
+    let moved_pattern = h._tmp.path().join("stack/**/.env");
+    for kind in [TargetKind::Read, TargetKind::Write] {
+        for p in [moved.as_path(), moved_pattern.as_path()] {
+            let (reason, message) = refused_checked(&h, kind, &[p]);
+            assert_eq!(reason, ReasonCode::HostNotPrepared);
+            assert_eq!(message, MSG_PROTECTED_ABOVE);
+        }
+    }
+    // A file of root's that the run user can't open, under a link in a
+    // directory of the run user's: the link can be pointed elsewhere.
+    if !roots_is_foreign() {
+        return;
+    }
+    let link = h._tmp.path().join("etc");
+    std::os::unix::fs::symlink("/etc", &link).unwrap();
+    let through = link.join("shadow");
+    let (_, message) = refused_checked(&h, TargetKind::Write, &[&through]);
+    assert_eq!(message, MSG_PROTECTED_ABOVE);
+    // The same file by its own name, root's all the way up, is fine.
+    let (reply, ran) = run_checked(&h, TargetKind::Write, &[Path::new(ROOTS)]);
+    ended_ok(&reply);
+    assert!(ran);
 }
 
 #[test]
@@ -4089,8 +4170,8 @@ fn on_a_target_with_protected_paths_the_own_runtime_is_held_to_the_subordinate_i
     assert_eq!(reason, ReasonCode::HostNotPrepared);
     assert_eq!(message, MSG_PROTECTED_SUBIDS);
     // A pattern that matches nothing leaves nothing to reach.
-    let nothing = h._tmp.path().join("none.json");
-    let (reply, ran) = run_checked(&h, TargetKind::Write, &[&nothing]);
+    let nothing = Path::new("/etc/ferrowarden-test-none.json");
+    let (reply, ran) = run_checked(&h, TargetKind::Write, &[nothing]);
     ended_ok(&reply);
     assert!(ran);
 }
@@ -5026,6 +5107,33 @@ mod bind_and_git {
         n
     }
 
+    /// The agent loads no PKCS#11 or FIDO library: `ssh-pkcs11-helper` would
+    /// run it outside the run's Landlock domain.
+    #[test]
+    fn the_agent_is_started_with_no_provider_library_allowed() {
+        assert_eq!(
+            super::super::agent::agent_args(Path::new("/s")),
+            ["-D", "-P", "!*", "-a", "/s"].map(std::ffi::OsStr::new)
+        );
+        if !have_tools() {
+            return;
+        }
+        let h = host();
+        let (key, _) = new_key(&h);
+        let mut req = h.sh(
+            "for p in /proc/[0-9]*; do c=$(tr '\\0' ' ' < \"$p/cmdline\" 2>/dev/null); \
+             case \"$c\" in /usr/bin/ssh-agent*\"$SSH_AUTH_SOCK \") echo \"$c\";; esac; done",
+        );
+        req.git_key = Some(key);
+        let reply = run(&h, &req);
+        ended_ok(&reply);
+        let sock = run_dir(&h).join("agent").join("agent.sock");
+        assert_eq!(
+            reply.stdout_text(),
+            format!("/usr/bin/ssh-agent -D -P !* -a {} \n", sock.display())
+        );
+    }
+
     #[test]
     fn the_main_command_has_the_key_in_a_private_agent_that_is_gone_after() {
         if !have_tools() {
@@ -5142,6 +5250,40 @@ mod bind_and_git {
         }
     }
 
+    /// System V IPC, a POSIX message queue and a key would outlive the run,
+    /// and nothing removes them: every process of a run, a `prepare` command
+    /// too, is told the calls are not there.
+    #[test]
+    fn a_run_can_make_no_ipc_object_no_message_queue_and_no_key() {
+        const PYTHON: &str = "/usr/bin/python3";
+        if !Path::new(PYTHON).exists() {
+            return;
+        }
+        let script = format!(
+            "import ctypes\n\
+             l = ctypes.CDLL(None, use_errno=True)\n\
+             def e(*a):\n    r = l.syscall(*[ctypes.c_long(x) if isinstance(x, int) else x for x in a])\n    return 'made' if r >= 0 else str(ctypes.get_errno())\n\
+             print(e({shm}, 0, 4096, 0o1600), e({sem}, 0, 1, 0o1600), e({msg}, 0, 0o1600),\n      \
+             e({mq}, b'ferrowarden-test', 0o102, 0o600, None),\n      \
+             e({key}, b'user', b'ferrowarden-test', b'v', 1, -3), e({ctl}, 0, -3, 1))\n",
+            shm = libc::SYS_shmget,
+            sem = libc::SYS_semget,
+            msg = libc::SYS_msgget,
+            mq = libc::SYS_mq_open,
+            key = libc::SYS_add_key,
+            ctl = libc::SYS_keyctl,
+        );
+        let not_there = format!("{0} {0} {0} {0} {0} {0}\n", libc::ENOSYS);
+        for kind in kinds() {
+            let h = host();
+            let mut req = h.request(&[PYTHON, "-c", &script]);
+            req.prepare = vec![prepare(&[PYTHON, "-c", &script], false)];
+            let reply = run(&h, &as_kind(req, kind));
+            ended_ok(&reply);
+            assert_eq!(reply.stdout_text(), not_there.repeat(2), "{kind:?}");
+        }
+    }
+
     #[test]
     fn a_prepare_command_has_no_agent() {
         if !have_tools() {
@@ -5228,6 +5370,49 @@ mod bind_and_git {
         req.git_key = Some(key);
         assert_eq!(run(&h, &req).refusal(), ReasonCode::GitKeyUnusable);
         assert_eq!(agents_alive(&h), 0);
+    }
+
+    /// The main command is refused after the agent ran: the run is swept as
+    /// any other, and one that leaves something behind is not a plain
+    /// refusal but a run that did not end cleanly, which marks the user.
+    #[test]
+    fn a_main_command_refused_after_the_agent_is_swept_and_marked() {
+        const PYTHON: &str = "/usr/bin/python3";
+        if !Path::new(PYTHON).exists() {
+            return;
+        }
+        let mut h = host();
+        let Some(make) = proc_that_cannot_be_killed(&mut h) else {
+            return;
+        };
+        // An agent that listens where it is told, and leaves a process the
+        // sweep cannot kill; an `ssh-add` that reads the key and exits 0.
+        let agent = h._tmp.path().join("fake-agent");
+        fs::write(
+            &agent,
+            format!(
+                "#!{PYTHON}\nimport os, socket, sys\n\
+                 os.system({make:?})\n\
+                 s = socket.socket(socket.AF_UNIX)\n\
+                 s.bind(sys.argv[sys.argv.index('-a') + 1])\n\
+                 s.listen(8)\n\
+                 while True:\n    s.accept()[0].close()\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&agent, fs::Permissions::from_mode(0o755)).unwrap();
+        h.cfg.ssh_agent = agent;
+        let add = h._tmp.path().join("fake-add");
+        fs::write(&add, "#!/bin/sh\ncat >/dev/null\n").unwrap();
+        fs::set_permissions(&add, fs::Permissions::from_mode(0o755)).unwrap();
+        h.cfg.ssh_add = add;
+        let mut req = h.request(&["/nonexistent/program"]);
+        req.git_key = Some(Zeroizing::new(b"not a key".to_vec()));
+        let reply = run(&h, &req);
+        let (_, _, clean) = reply.end();
+        assert!(!clean);
+        // The marker: the next run is refused while the leftover remains.
+        assert_eq!(run(&h, &h.sh("true")).refusal(), ReasonCode::Unsettled);
     }
 
     #[test]

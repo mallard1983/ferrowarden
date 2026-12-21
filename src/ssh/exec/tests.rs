@@ -116,6 +116,20 @@ fn command(args: &[&str], stdin: &[u8]) -> ExecRequest {
     }
 }
 
+/// [`run_guarded`] with a guard that lets the run through.
+async fn run(
+    target: &Target,
+    key: &SshKeyMaterial,
+    request: ExecRequest,
+    secrets: &[Secret<'_>],
+    opts: &Options,
+) -> Result<ExecOutcome, ExecError> {
+    run_guarded(target, key, request, secrets, opts, &|| {
+        Box::pin(async { Ok(()) })
+    })
+    .await
+}
+
 async fn run_on(
     server: &TestServer,
     request: ExecRequest,

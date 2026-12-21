@@ -67,6 +67,14 @@
 //! `ENOENT` or `ESRCH` through the old descriptor and is never read in the old
 //! process's place.
 //!
+//! The entries are still read one after another, so a process's `PPid` can
+//! name a parent that has ended since, and whose pid a later process has by
+//! the time that entry is read: a leftover could then seem to be a session
+//! root, or to sit in a queued run's channel. So a parent counts as one only
+//! when it started no later than its child ([`parent_of`]; the start time of
+//! every process is read): no process was started by one younger than
+//! itself.
+//!
 //! A process is signalled through a `pidfd` opened for it, after its start
 //! time (field 22 of `/proc/PID/stat`) and uid have been read again and found
 //! as the scan saw them, so a pid that was reused since the scan is skipped,
@@ -150,12 +158,12 @@ struct Proc {
     zombie: bool,
     /// The start time (`stat`, field 22), read through the same directory
     /// descriptor as `status`, so it belongs to the process whose uid,
-    /// parent and name were read. 0 for a process the scan has no use for
-    /// the start time of (not of the run user).
+    /// parent and name were read.
     start: u64,
-    /// Inside the sweep's scope: true with no scope (`Config::sweep_scope`),
-    /// else whether the process's environment, read through the same
-    /// directory descriptor, holds the scope's entry.
+    /// Inside the tests' sweep's scope ([`Scope`]): true with no scope, else
+    /// whether the process's environment, read through the same directory
+    /// descriptor, holds the scope's entry.
+    #[cfg(test)]
     in_scope: bool,
 }
 
@@ -210,6 +218,7 @@ fn parse_status(text: &[u8]) -> Result<Proc, Incomplete> {
             comm,
             zombie,
             start: 0,
+            #[cfg(test)]
             in_scope: true,
         }),
         _ => Err(Incomplete),
@@ -338,26 +347,62 @@ fn some_task_alive(root: &Path, pid: u32) -> Result<bool, Incomplete> {
     Ok(false)
 }
 
-/// Every process, with the start time of those of `uid`. Each
+/// Which processes a sweep answers for. The binary's answers for all of them;
+/// only the tests have another ([`Scope`] there).
+#[cfg(not(test))]
+struct Scope;
+
+#[cfg(not(test))]
+impl Scope {
+    fn of(_: &Config) -> Self {
+        Scope
+    }
+
+    /// Whether every process is in it: then a process that ends before it
+    /// can be read counts against the pass by the usual rule.
+    fn is_all(&self) -> bool {
+        true
+    }
+
+    /// Whether the process of an opened `/proc/PID` is in it.
+    fn holds(&self, _dir: &OwnedFd) -> bool {
+        true
+    }
+}
+
+/// The tests' sweep (`Config::sweep_scope`): with an entry, each process's
+/// environment is read, through the same directory as the rest, and only a
+/// process whose environment holds the entry is killed, or counts when it
+/// vanishes. The tests run in parallel as one user, and the processes of the
+/// other tests start and end all the time: counting them would keep every
+/// pass from being quiet. A process that ends before its environment can be
+/// read cannot be told to be in the scope, so a scoped scan does not count
+/// it; the made-up `/proc` tests, which have no scope, cover that rule, as
+/// they cover the dead (see [`leftovers`]).
+#[cfg(test)]
+struct Scope(Option<Vec<u8>>);
+
+#[cfg(test)]
+impl Scope {
+    fn of(cfg: &Config) -> Self {
+        Scope(cfg.sweep_scope.clone())
+    }
+
+    fn is_all(&self) -> bool {
+        self.0.is_none()
+    }
+
+    fn holds(&self, dir: &OwnedFd) -> bool {
+        self.0.as_deref().is_none_or(|entry| in_scope(dir, entry))
+    }
+}
+
+/// Every process, with its start time. Each
 /// is read through one open `/proc/PID` directory, so the uid, parent, name
 /// and start time of an entry are of one process. `bool`: some process ended
-/// before it could be read through (see [`Pass::vanished`]).
-///
-/// With a `scope` (the tests' sweep, `Config::sweep_scope`), each process's
-/// environment is read first, through the same directory, and only a process
-/// whose environment holds the scope's entry counts when it vanishes. The
-/// tests run in parallel as one user, and the processes of the other tests
-/// start and end all the time: counting them would keep every pass from
-/// being quiet. A process that ends before its environment can be read
-/// cannot be told to be in the scope, so a scoped scan does not count it;
-/// the made-up `/proc` tests, which have no scope, cover that rule, as they
-/// cover the dead (see [`leftovers`]). The real sweep has no scope and is
-/// unchanged by this.
-fn scan(
-    root: &Path,
-    uid: u32,
-    scope: Option<&[u8]>,
-) -> Result<(HashMap<u32, Proc>, bool), Incomplete> {
+/// before it could be read through (see [`Pass::vanished`]), among those
+/// `scope` answers for.
+fn scan(root: &Path, uid: u32, scope: &Scope) -> Result<(HashMap<u32, Proc>, bool), Incomplete> {
     let mut all = HashMap::new();
     let mut vanished = false;
     for entry in fs::read_dir(root).map_err(|_| Incomplete)? {
@@ -375,52 +420,63 @@ fn scan(
         };
         // A process that ended before its directory could be opened cannot
         // be attributed to anyone, so it counts (see `Pass::vanished`),
-        // except in a scoped scan (see above).
+        // except in a scoped scan (see [`Scope`]).
         let Some(dir) = open_proc_dir(root, pid)? else {
-            vanished |= scope.is_none() && vanish_counts(None, uid);
+            vanished |= scope.is_all() && vanish_counts(None, uid);
             continue;
         };
         // Read while the process is still there: once it has ended, its
         // directory's owner can no longer be read.
         let owner = dir_owner(&dir);
-        let in_scope = match scope {
-            None => true,
-            Some(entry) => in_scope(&dir, entry),
-        };
+        let in_scope = scope.holds(&dir);
         let Some(status) = read_at(&dir, c"status")? else {
             // Ended since the directory was opened: it spoils the pass unless
             // it is known to have been another user's (or, scoped, unless it
             // is not known to have been in the scope).
-            vanished |= match scope {
-                None => vanish_counts(owner, uid),
-                Some(_) => in_scope,
-            };
+            vanished |= in_scope && (!scope.is_all() || vanish_counts(owner, uid));
             continue;
         };
         let mut p = parse_status(&status)?;
-        p.in_scope = in_scope;
+        #[cfg(test)]
+        {
+            p.in_scope = in_scope;
+        }
         if p.zombie {
             // A dead leader with live threads is a live group.
             p.zombie = !some_task_alive(root, pid)?;
         }
-        if p.uid == uid {
-            let Some(stat) = read_at(&dir, c"stat")? else {
-                vanished |= in_scope;
-                continue;
-            };
-            p.start = parse_start(&stat)?;
-        }
+        let Some(stat) = read_at(&dir, c"stat")? else {
+            // Ended in between. Its uid is known: only the run user's counts.
+            vanished |= p.uid == uid && in_scope;
+            continue;
+        };
+        p.start = parse_start(&stat)?;
         all.insert(pid, p);
     }
     Ok((all, vanished))
 }
 
 /// Whether the environment of an opened `/proc/PID` holds exactly `entry`
-/// (`NAME=value`). Used only by the tests' scoped sweep. One that cannot be
-/// read (the process has ended, or is another user's or not dumpable) is
-/// "no".
+/// (`NAME=value`): the tests' scoped sweep. One that cannot be read (the
+/// process has ended, or is another user's or not dumpable) is "no".
+#[cfg(test)]
 fn in_scope(dir: &OwnedFd, entry: &[u8]) -> bool {
     matches!(read_at(dir, c"environ"), Ok(Some(env)) if env.split(|b| *b == 0).any(|e| e == entry))
+}
+
+/// The parent of `pid` in a scan: its `PPid`, when that process is in the
+/// scan and started no later than `pid`. One that started later took the pid
+/// of the real parent after that one ended (the child was read before, it
+/// after): it is not an ancestor, and the chain ends there.
+fn parent_of(all: &HashMap<u32, Proc>, pid: u32) -> Option<u32> {
+    let p = all.get(&pid)?;
+    let parent = all.get(&p.ppid)?;
+    started_first(parent, p).then_some(p.ppid)
+}
+
+/// Whether `parent` can be the parent of `child`: it started no later.
+fn started_first(parent: &Proc, child: &Proc) -> bool {
+    parent.start <= child.start
 }
 
 /// The first 15 bytes of a `comm`: the kernel's limit, which is all a `Name:`
@@ -439,17 +495,20 @@ fn is_session_root(p: &Proc, parent: &Proc, uid: u32) -> bool {
 /// The same, for a process in a scan.
 fn session_root(all: &HashMap<u32, Proc>, uid: u32, pid: u32) -> bool {
     all.get(&pid).is_some_and(|p| {
-        all.get(&p.ppid)
+        parent_of(all, pid)
+            .and_then(|parent| all.get(&parent))
             .is_some_and(|parent| is_session_root(p, parent, uid))
     })
 }
 
-/// One process's `status`, read through its opened `/proc/PID`. `None`: it
-/// is gone or cannot be read.
+/// One process's `status` and start time, read through its opened
+/// `/proc/PID`. `None`: it is gone or cannot be read.
 fn read_proc(root: &Path, pid: u32) -> Option<Proc> {
     let dir = open_proc_dir(root, pid).ok()??;
     let text = read_at(&dir, c"status").ok()??;
-    parse_status(&text).ok()
+    let mut p = parse_status(&text).ok()?;
+    p.start = parse_start(&read_at(&dir, c"stat").ok()??).ok()?;
+    Some(p)
 }
 
 /// Whether the parent of `me` is a session root of `uid`, by the sweep's own
@@ -468,7 +527,10 @@ pub(super) fn parent_is_session_root(cfg: &Config, uid: u32, me: u32) -> bool {
     let Some(grandparent) = read_proc(root, parent.ppid) else {
         return false;
     };
-    is_session_root(&parent, &grandparent, uid)
+    // A parent younger than its child has taken the pid of one that ended.
+    started_first(&parent, &own)
+        && started_first(&grandparent, &parent)
+        && is_session_root(&parent, &grandparent, uid)
 }
 
 /// Processes of `uid` the sweep would kill, right now. `me` is this process's
@@ -476,7 +538,8 @@ pub(super) fn parent_is_session_root(cfg: &Config, uid: u32, me: u32) -> bool {
 /// gave this process there).
 pub(super) fn leftovers(cfg: &Config, uid: u32, me: u32) -> Result<Pass, Incomplete> {
     let root = cfg.proc_root.as_path();
-    let (all, vanished) = scan(root, uid, cfg.sweep_scope.as_deref())?;
+    let scope = Scope::of(cfg);
+    let (all, vanished) = scan(root, uid, &scope)?;
 
     let is_session_root = |pid: u32| session_root(&all, uid, pid);
     // A wrapper: a process of the run user that has this process's name.
@@ -496,7 +559,7 @@ pub(super) fn leftovers(cfg: &Config, uid: u32, me: u32) -> Result<Pass, Incompl
     {
         let mut seen = HashSet::new();
         let mut at = me;
-        while let Some(p) = all.get(&at) {
+        while all.contains_key(&at) {
             if is_session_root(at) {
                 own_root = Some(at);
                 break;
@@ -504,7 +567,10 @@ pub(super) fn leftovers(cfg: &Config, uid: u32, me: u32) -> Result<Pass, Incompl
             if !seen.insert(at) {
                 break;
             }
-            at = p.ppid;
+            let Some(parent) = parent_of(&all, at) else {
+                break;
+            };
+            at = parent;
             own_chain.push(at);
         }
         if own_root.is_none() {
@@ -534,14 +600,14 @@ pub(super) fn leftovers(cfg: &Config, uid: u32, me: u32) -> Result<Pass, Incompl
             if is_session_root(at) {
                 break Reach::Root;
             }
-            let Some(p) = all.get(&at) else {
-                break Reach::Nowhere;
-            };
-            if !seen.insert(at) {
+            if !all.contains_key(&at) || !seen.insert(at) {
                 break Reach::Nowhere;
             }
             path.push(at);
-            at = p.ppid;
+            let Some(parent) = parent_of(&all, at) else {
+                break Reach::Nowhere;
+            };
+            at = parent;
         };
         // Back down the path: the child of a session root is a channel process.
         for node in path.into_iter().rev() {
@@ -567,14 +633,16 @@ pub(super) fn leftovers(cfg: &Config, uid: u32, me: u32) -> Result<Pass, Incompl
             if let Some(r) = wmemo.get(&at) {
                 break *r;
             }
-            let Some(p) = all.get(&at) else {
-                break false;
-            };
-            if is_session_root(at) || at == me || !seen.insert(at) {
+            if !all.contains_key(&at) || is_session_root(at) || at == me || !seen.insert(at) {
                 break false;
             }
             path.push(at);
-            at = p.ppid;
+            let Some(parent) = parent_of(&all, at) else {
+                // No parent to be a wrapper: pid 0 is never a process.
+                at = 0;
+                break false;
+            };
+            at = parent;
         };
         // Down the path: a process is below a wrapper if its parent is one,
         // or is below one.
@@ -607,7 +675,11 @@ pub(super) fn leftovers(cfg: &Config, uid: u32, me: u32) -> Result<Pass, Incompl
         }
         let mut at = pid;
         while machinery.insert(at) && at != channel {
-            at = all[&at].ppid;
+            // `reach` came down this chain, so each parent is there.
+            let Some(parent) = parent_of(&all, at) else {
+                break;
+            };
+            at = parent;
         }
     }
 
@@ -621,8 +693,11 @@ pub(super) fn leftovers(cfg: &Config, uid: u32, me: u32) -> Result<Pass, Incompl
     // with two children: the second one is not part of any single line from
     // `sshd` to a wrapper.
     let mut kids: HashMap<u32, (u32, u32)> = HashMap::new();
-    for (pid, p) in all.iter().filter(|(_, p)| !p.zombie) {
-        let k = kids.entry(p.ppid).or_insert((0, *pid));
+    for (pid, _) in all.iter().filter(|(_, p)| !p.zombie) {
+        let Some(parent) = parent_of(&all, *pid) else {
+            continue;
+        };
+        let k = kids.entry(parent).or_insert((0, *pid));
         k.0 += 1;
         k.1 = *pid;
     }
@@ -646,7 +721,7 @@ pub(super) fn leftovers(cfg: &Config, uid: u32, me: u32) -> Result<Pass, Incompl
     // made-up `/proc` tests, which have no scope, cover this.
     let dead = all
         .iter()
-        .filter(|(_, p)| p.uid == uid && p.zombie && cfg.sweep_scope.is_none())
+        .filter(|(_, p)| p.uid == uid && p.zombie && scope.is_all())
         .map(|(&pid, p)| Leftover {
             pid,
             start: p.start,
@@ -670,7 +745,11 @@ pub(super) fn leftovers(cfg: &Config, uid: u32, me: u32) -> Result<Pass, Incompl
             }
             Reach::Me | Reach::Nowhere => false,
         };
-        if exempt || !p.in_scope {
+        if exempt {
+            continue;
+        }
+        #[cfg(test)]
+        if !p.in_scope {
             continue;
         }
         out.push(Leftover {
@@ -799,33 +878,53 @@ fn still_the_same(root: &Path, uid: u32, l: &Leftover) -> bool {
             Ok(Some(p)) if p.uid == uid)
 }
 
-/// SIGKILL to a leftover, unless its pid has been reused since the scan.
-/// Returns whether a signal was sent. With `pidfd`, the process is pinned by
-/// a `pidfd_open` first and checked after: whatever the pid means later, the
-/// signal goes to the process that was pinned, and it is only sent if that is
-/// the one the scan found. Where `pidfd_open` is not available (or `pidfd` is
-/// false) the check comes right before a plain `kill`.
-pub(super) fn kill_leftover(root: &Path, uid: u32, l: &Leftover, pidfd: bool) -> bool {
-    if pidfd {
-        match sys::pidfd_open(l.pid) {
-            Ok(fd) => {
-                if !still_the_same(root, uid, l) {
-                    return false;
-                }
-                match sys::pidfd_send_signal(&fd, libc::SIGKILL) {
-                    Ok(()) => return true,
-                    // It ended in between.
-                    Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return false,
-                    // No `pidfd_send_signal`: the fallback below.
-                    Err(_) => {}
-                }
-            }
-            Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return false,
-            // ENOSYS (before Linux 5.3), or a sandbox that refuses the call,
-            // or no descriptor to spare: the fallback below.
-            Err(_) => {}
-        }
+/// SIGKILL to a leftover, unless its pid has been reused since the scan: by
+/// [`kill_pinned`], or by [`kill_checked`] where `pidfd_open` is not
+/// available.
+pub(super) fn kill_leftover(root: &Path, uid: u32, l: &Leftover) {
+    if kill_pinned(root, uid, l) == Pinned::Unavailable {
+        kill_checked(root, uid, l);
     }
+}
+
+/// What [`kill_pinned`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Pinned {
+    /// The signal went to the process the scan found.
+    Sent,
+    /// Nothing was sent: the pid is another process's now, or none's.
+    Skipped,
+    /// The kernel (or a sandbox) has no `pidfd_open` or
+    /// `pidfd_send_signal`, or there is no descriptor to spare.
+    Unavailable,
+}
+
+/// SIGKILL through a `pidfd`: the process is pinned by `pidfd_open` first
+/// and checked after, so whatever the pid means later, the signal goes to the
+/// process that was pinned, and only if that is the one the scan found.
+pub(super) fn kill_pinned(root: &Path, uid: u32, l: &Leftover) -> Pinned {
+    match sys::pidfd_open(l.pid) {
+        Ok(fd) => {
+            if !still_the_same(root, uid, l) {
+                return Pinned::Skipped;
+            }
+            match sys::pidfd_send_signal(&fd, libc::SIGKILL) {
+                Ok(()) => Pinned::Sent,
+                // It ended in between.
+                Err(e) if e.raw_os_error() == Some(libc::ESRCH) => Pinned::Skipped,
+                Err(_) => Pinned::Unavailable,
+            }
+        }
+        Err(e) if e.raw_os_error() == Some(libc::ESRCH) => Pinned::Skipped,
+        // ENOSYS (before Linux 5.3), or a sandbox that refuses the call, or
+        // no descriptor to spare.
+        Err(_) => Pinned::Unavailable,
+    }
+}
+
+/// SIGKILL with the check right before a plain `kill`, for a kernel without
+/// `pidfd_open`. Returns whether a signal was sent.
+pub(super) fn kill_checked(root: &Path, uid: u32, l: &Leftover) -> bool {
     if !still_the_same(root, uid, l) {
         return false;
     }
@@ -892,7 +991,7 @@ pub fn sweep(cfg: &Config, uid: u32, me: u32) -> bool {
             }
             dead_before = scanned.dead.iter().copied().collect();
             for l in scanned.found {
-                kill_leftover(&cfg.proc_root, uid, &l, true);
+                kill_leftover(&cfg.proc_root, uid, &l);
             }
         }
         thread::sleep(NAP);

@@ -137,6 +137,11 @@ pub const RUNNER_PROGRAMS: &[&str] = &[
     "bpftrace",
     // The dynamic loader, started by name: it runs the program after it.
     "ld.so",
+    // Run a command later, outside the run: `at` and `batch` take it on
+    // stdin or from a file, `crontab` installs a table of them.
+    "at",
+    "batch",
+    "crontab",
 ];
 
 /// The dynamic loader under the names it is installed as
@@ -174,6 +179,36 @@ pub const OPTION_RUNNERS: &[(&[&str], &[char], &[&str])] = &[
         &['H', 'M'],
         &["--host", "--machine"],
     ),
+    // `wget -e use_askpass=PROG` and `--use-askpass` start a program, and a
+    // configuration file can say the same.
+    (
+        &["wget"],
+        &['e'],
+        &["--use-askpass", "--execute", "--config"],
+    ),
+    // A macro `%(cmd)` runs a shell command when it is expanded, and these
+    // options name macros or a spec file to expand; `--pipe` sends the output
+    // to a shell command.
+    (
+        &["rpm"],
+        &['E', 'D'],
+        &[
+            "--eval",
+            "--define",
+            "--predefine",
+            "--macros",
+            "--rcfile",
+            "--load",
+            "--specfile",
+            "--pipe",
+        ],
+    ),
+    // NSE scripts are Lua with `os.execute`: `--script` names them, and
+    // `--datadir` the directory the default ones are read from.
+    (&["nmap"], &[], &["--script", "--datadir", "--interactive"]),
+    // A PKCS#11 or FIDO provider is a shared library the program loads.
+    (&["ssh-keygen"], &['D', 'w'], &[]),
+    (&["ssh-add"], &['s', 'S'], &[]),
 ];
 
 /// Programs that take their program text as an argument, so a rule cannot
@@ -183,10 +218,85 @@ pub const OPTION_RUNNERS: &[(&[&str], &[char], &[&str])] = &[
 pub const PROGRAM_ARG_PROGRAMS: &[&str] = &["awk", "gawk", "mawk", "nawk", "sed"];
 
 /// Editors and pagers. Each runs commands from its arguments or its input
-/// (`vim -c '!id'`, `less` and `man` shell escapes, `ed` and `ex` `!`), so
-/// none can be allowed, not even for a "read".
+/// (`vim -c '!id'`, `less` and `man` shell escapes, `ed` and `ex` `!`, `pg`
+/// `!`, nano's and joe's commands that run a program), so none can be
+/// allowed, not even for a "read".
 pub const EDITOR_PROGRAMS: &[&str] = &[
-    "vi", "vim", "nvim", "view", "ex", "ed", "emacs", "less", "more", "man",
+    "vi",
+    "vim",
+    "nvim",
+    "view",
+    "ex",
+    "ed",
+    "emacs",
+    "less",
+    "more",
+    "man",
+    "rvim",
+    "rview",
+    "vimdiff",
+    "gvim",
+    "vim.tiny",
+    "vim.basic",
+    "vim.nox",
+    "nano",
+    "pico",
+    "joe",
+    "jed",
+    "mg",
+    "micro",
+    "most",
+    "pg",
+];
+
+/// Programs with a command language of their own that runs a shell command
+/// or a program, from their arguments, a file they are given or their input:
+/// database clients (`psql` `\!`, `mysql` and `mariadb` `system`, `sqlite3`
+/// `.shell` and `.system`, also through `-cmd`, the Mongo shells' `run` and
+/// `require`), calculators (`dc` `!`, `bc` `!` in the BSD and other builds),
+/// `gnuplot` and `octave` `system`, the REPLs `jshell`, `ghci` and `ipython`
+/// (`ghc -e`, `ipython`'s `!`), `m4` `syscmd`, file-transfer and terminal
+/// clients (`ftp`, `lftp`, `ncftp` and `smbclient` `!`, `telnet` `!`), `mail`
+/// and `mailx` `~!`, and build tools, whose recipes are shell commands
+/// (`make --eval`, `$(shell)`, an `rpmbuild` spec). Refused outright: none
+/// has a form a rule could tell from one that runs a command.
+pub const COMMAND_LANGUAGE_PROGRAMS: &[&str] = &[
+    "psql",
+    "mysql",
+    "mariadb",
+    "mysqlsh",
+    "sqlite3",
+    "sqlite",
+    "mongo",
+    "mongosh",
+    "dc",
+    "bc",
+    "gnuplot",
+    "octave",
+    "octave-cli",
+    "jshell",
+    "ghc",
+    "ghci",
+    "runghc",
+    "runhaskell",
+    "ipython",
+    "ipython3",
+    "m4",
+    "ftp",
+    "pftp",
+    "tnftp",
+    "lftp",
+    "ncftp",
+    "smbclient",
+    "telnet",
+    "mail",
+    "mailx",
+    "s-nail",
+    "make",
+    "gmake",
+    "bmake",
+    "rpmbuild",
+    "rpmspec",
 ];
 
 /// Shells. Allowed only as `shell /absolute/script [arguments]`: `-c` and a
@@ -209,6 +319,8 @@ pub const INTERPRETERS: &[&str] = &[
     "osascript",
     "pwsh",
     "powershell",
+    "julia",
+    "irb",
 ];
 
 /// Interpreter families named by prefix, because distributions version them
@@ -227,14 +339,20 @@ pub const FIND_ACTIONS: &[&str] = &[
 
 /// Container runtimes and the command line tools of container hosts. The
 /// verbs below run a command in, attach to, debug or copy files in and out of
-/// a container, and so reach into one without any rule naming what is
-/// there. Refused when any argument is one of them: conservative (a container
-/// that is called `exec` makes the same refusal). The container gate
+/// a container that runs already, or run a command beside the containers
+/// (`podman unshare` in their user namespace, `podman runlabel` as an image's
+/// label says), and so reach into one without any rule naming what is there.
+/// Refused when any argument is one of them: conservative (a container that
+/// is called `exec` makes the same refusal). The container gate
 /// ([`super::containers`], #97) is checked before this list and refuses, by
-/// name, what reaches a protected container in other ways too (`run` with its
-/// volumes or namespaces, `export`, `commit`); this list stays, so that no
-/// rule can run a command inside any container, protected or not: the program
-/// that runs there is one no rule looked at.
+/// name, what reaches a protected container in other ways too (`run`,
+/// `create` and a swarm service with its volumes, namespaces or pod,
+/// `export`, `commit`). This list keeps a rule from running a command inside
+/// a container that runs already, protected or not. It does not keep one
+/// from starting a new container: `docker run IMAGE CMD` runs the command
+/// the rule's words give (a `*` may stand for it) in a container made for
+/// it, and the host's checks of the runtimes the run user can reach are what
+/// hold there.
 pub const CONTAINER_RUNTIMES: &[&str] = &[
     "docker", "podman", "nerdctl", "kubectl", "crictl", "ctr", "lxc", "incus", "pct", "runc",
     "crun",
@@ -242,7 +360,7 @@ pub const CONTAINER_RUNTIMES: &[&str] = &[
 
 /// The verbs of [`CONTAINER_RUNTIMES`] that are refused wherever they stand
 /// in the arguments.
-pub const CONTAINER_VERBS: &[&str] = &["exec", "attach", "debug", "cp"];
+pub const CONTAINER_VERBS: &[&str] = &["exec", "attach", "debug", "cp", "unshare", "runlabel"];
 
 /// `git` options that make git run a program the argument names: `-c` (any
 /// config value, `core.sshCommand`, `core.pager`, ...), `--config-env`,
@@ -361,18 +479,27 @@ pub const RSYNC_LONG_OPTIONS: &[&str] = &["--rsh", "--rsync-path"];
 /// long option for them.
 pub const SCP_SFTP_LETTERS: &[char] = &['S', 'o', 'F', 'D'];
 
+/// The letter that, in a single-dash bundle of `sftp`, names a batch file of
+/// its commands (`-b`, `-b -` for stdin). sftp's `!` runs a shell command,
+/// so `sftp` is refused with it, and with stdin, where its commands are read
+/// from too.
+pub const SFTP_BATCH_LETTERS: &[char] = &['b'];
+
 /// `zip` long option that runs a program (the unzip command of `-TT`),
 /// refused by abbreviation, together with any argument that starts `-TT`.
 pub const ZIP_LONG_OPTIONS: &[&str] = &["--unzip-command"];
 
-const PRIVILEGE: Reason = "a program that runs as another user (sudo, doas, su, runuser, pkexec): there are no sudo rules in v0.5.0";
-const RUNNER: Reason = "a program that runs another program from its arguments (env, xargs, timeout, nohup, ssh and the like)";
-const OPTION_RUNNER: Reason = "an option that runs a program (sort --compress-program, split --filter, rg --pre, fd -x, tcpdump -z, nc -e, systemctl --host and the like)";
+const PRIVILEGE: Reason = "a program that runs as another user (sudo, doas, su, runuser, pkexec): there are no sudo rules, and a read as root goes through ferrowarden-read";
+const RUNNER: Reason = "a program that runs another program from its arguments or later (env, xargs, timeout, nohup, ssh, at, crontab and the like)";
+const OPTION_RUNNER: Reason = "an option that runs a program (sort --compress-program, split --filter, rg --pre, fd -x, tcpdump -z, nc -e, systemctl --host, wget -e, rpm --eval, nmap --script, ssh-keygen -D and the like)";
 const IP: Reason =
     "ip with netns exec or vrf exec, which run a program, or -batch, whose commands no rule saw";
 const PROGRAM_ARG: Reason =
     "awk or sed, which take their program as an argument (and can run commands)";
 const EDITOR: Reason = "an editor or pager (vi, vim, less, man and the like), which runs commands from its arguments or input";
+const COMMAND_LANGUAGE: Reason = "a program whose commands can run a shell command (psql, mysql, sqlite3, dc, bc, gnuplot, ftp, telnet, mail, make and the like)";
+const SFTP_BATCH: Reason =
+    "sftp with -b or stdin, whose commands no rule saw (sftp's ! runs a shell command)";
 const TAR: Reason = "tar with an option that runs a program (--to-command, --checkpoint-action, --use-compress-program, --info-script, ... or -I, -F)";
 const RSYNC: Reason = "rsync with --rsh or --rsync-path, or -e, which run a program";
 const SCP_SFTP: Reason =
@@ -381,7 +508,7 @@ const ZIP: Reason = "zip with -TT or --unzip-command, which run a program";
 const INTERPRETER: Reason = "a shell or interpreter that is not run as `interpreter /absolute/script`: -c, -e, - or a script on stdin would run text no rule saw";
 const FIND: Reason = "find with an action that runs a program or writes files (-exec, -execdir, -ok, -okdir, -delete, -fprint, -fprint0, -fprintf, -fls)";
 const CONTAINER: Reason =
-    "a container runtime with exec, attach, debug or cp, which run a command no rule saw inside a container";
+    "a container runtime with exec, attach, debug, cp, unshare or runlabel, which run a command no rule saw inside a container or beside them";
 const GIT: Reason =
     "git with an option or subcommand that runs a program (-c, config, --exec-path, --upload-pack, --exec, grep -O, init --template, bisect run, submodule foreach, filter-branch, send-email, difftool --extcmd, ...)";
 const GIT_REPOSITORY: Reason = "git with -C, --git-dir, --work-tree or --bare where the rule has a wildcard: they choose the repository, whose configuration and hooks name programs, so the rule must write them out";
@@ -510,6 +637,9 @@ fn check(args: &[Arg<'_>], mode: Mode) -> Result<(), Reason> {
     if EDITOR_PROGRAMS.contains(&base) {
         return Err(EDITOR);
     }
+    if COMMAND_LANGUAGE_PROGRAMS.contains(&base) {
+        return Err(COMMAND_LANGUAGE);
+    }
     if is_interpreter(base) {
         let script_ok = match mode {
             // The rule names the script: a literal absolute path, no stdin.
@@ -558,6 +688,12 @@ fn check(args: &[Arg<'_>], mode: Mode) -> Result<(), Reason> {
     if (base == "scp" || base == "sftp") && literals.iter().any(|a| bundle_has(a, SCP_SFTP_LETTERS))
     {
         return Err(SCP_SFTP);
+    }
+    let stdin = match mode {
+        Mode::Rule { stdin } | Mode::Request { stdin } => stdin,
+    };
+    if base == "sftp" && (stdin || literals.iter().any(|a| bundle_has(a, SFTP_BATCH_LETTERS))) {
+        return Err(SFTP_BATCH);
     }
     if base == "zip"
         && literals

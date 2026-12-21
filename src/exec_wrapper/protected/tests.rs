@@ -1005,3 +1005,113 @@ fn acl_write_malformed_or_unknown_tag_is_incomplete() {
         Err(Incomplete)
     );
 }
+
+// ---- the directories above a protected path ----
+
+#[test]
+fn leading_dirs_are_the_names_before_the_first_wildcard() {
+    let root = Path::new("/");
+    let of = |p: &str| leading_dirs(&pats(&[p])[0], root);
+    let paths = |list: &[&str]| list.iter().map(PathBuf::from).collect::<Vec<_>>();
+    assert_eq!(of("/srv/app/.env"), paths(&["/", "/srv", "/srv/app"]));
+    assert_eq!(of("/srv/app/**/.env"), paths(&["/", "/srv", "/srv/app"]));
+    assert_eq!(of("/home/*/.ssh/**"), paths(&["/", "/home"]));
+    assert_eq!(of("/a"), paths(&["/"]));
+    assert_eq!(of("/**/x"), paths(&["/"]));
+    let t = tempfile::tempdir().unwrap();
+    assert_eq!(
+        leading_dirs(&pats(&["/a/b"])[0], t.path()),
+        vec![t.path().to_path_buf(), t.path().join("a")]
+    );
+}
+
+#[test]
+fn a_directory_above_that_the_run_user_owns_lets_it_move_the_path() {
+    if is_root() {
+        return;
+    }
+    let me = sys::getuid();
+    let t = tempfile::tempdir().unwrap();
+    put(t.path(), "a/secret");
+    let secret = t.path().join("a/secret");
+    // The directories above are this user's.
+    assert_eq!(movable_by(std::slice::from_ref(&secret), &[], me), Ok(true));
+    // A pattern that matches nothing now: its leading directories count.
+    let gone = leading_dirs(&pats(&["/gone/**/.env"])[0], t.path());
+    assert_eq!(movable_by(&[], &gone, me), Ok(true));
+    // Root's all the way up.
+    assert_eq!(
+        movable_by(&[PathBuf::from("/etc/shadow")], &[], me),
+        Ok(false)
+    );
+    let roots = leading_dirs(&pats(&["/etc/ferrowarden-none/**/.env"])[0], Path::new("/"));
+    assert_eq!(movable_by(&[], &roots, me), Ok(false));
+    assert_eq!(movable_by(&[], &[], me), Ok(false));
+}
+
+#[test]
+fn a_directory_above_that_the_run_user_can_write_lets_it_move_the_path_unless_sticky() {
+    if is_root() {
+        return;
+    }
+    // Another uid, so only the modes decide (this process is the one that
+    // writes).
+    let other = sys::getuid().wrapping_add(1);
+    let t = tempfile::tempdir().unwrap();
+    put(t.path(), "a/secret");
+    put(t.path(), "s/f");
+    let secret = t.path().join("a/secret");
+    let in_sticky = t.path().join("s/f");
+    let a = t.path().join("a");
+    let s = t.path().join("s");
+    // `t` writable: the entry `a` can be renamed.
+    let writable = movable_by(std::slice::from_ref(&secret), &[], other);
+    mode(t.path(), 0o555);
+    mode(&a, 0o555);
+    let shut = movable_by(std::slice::from_ref(&secret), &[], other);
+    mode(&a, 0o755);
+    let open_a = movable_by(std::slice::from_ref(&secret), &[], other);
+    mode(&s, 0o1777);
+    let sticky = movable_by(std::slice::from_ref(&in_sticky), &[], other);
+    mode(&s, 0o777);
+    let not_sticky = movable_by(&[in_sticky], &[], other);
+    mode(t.path(), 0o755);
+    assert_eq!(writable, Ok(true));
+    assert_eq!(shut, Ok(false));
+    assert_eq!(open_a, Ok(true));
+    assert_eq!(sticky, Ok(false));
+    assert_eq!(not_sticky, Ok(true));
+}
+
+#[test]
+fn a_link_on_the_way_counts_by_its_name_and_where_it_leads() {
+    if is_root() {
+        return;
+    }
+    let other = sys::getuid().wrapping_add(1);
+    let t = tempfile::tempdir().unwrap();
+    let names = t.path().join("names");
+    let real = t.path().join("real");
+    fs::create_dir_all(real.join("d")).unwrap();
+    fs::create_dir(&names).unwrap();
+    fs::write(real.join("d/f"), b"x").unwrap();
+    symlink(real.join("d"), names.join("l")).unwrap();
+    let path = names.join("l/f");
+    // `names/l` leads to `real/d`, and neither it nor `names` can be
+    // written; `real`, above where it leads, can.
+    mode(&real.join("d"), 0o555);
+    mode(&names, 0o555);
+    mode(t.path(), 0o555);
+    let through = movable_by(std::slice::from_ref(&path), &[], other);
+    mode(&real, 0o555);
+    let neither = movable_by(std::slice::from_ref(&path), &[], other);
+    // The link's own directory, by name.
+    mode(&names, 0o755);
+    let by_name = movable_by(&[path], &[], other);
+    for d in [t.path().to_path_buf(), names, real.clone(), real.join("d")] {
+        mode(&d, 0o755);
+    }
+    assert_eq!(through, Ok(true));
+    assert_eq!(neither, Ok(false));
+    assert_eq!(by_name, Ok(true));
+}

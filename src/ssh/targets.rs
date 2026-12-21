@@ -1349,13 +1349,6 @@ impl TargetStore {
         self.class
     }
 
-    /// The file this store uses, if any.
-    // Read by the tests, and by the admin UI's SSH page (#19).
-    #[allow(dead_code)]
-    pub fn path(&self) -> Option<&Path> {
-        self.path.as_deref()
-    }
-
     /// Run `f` on the list with the file locked against other processes and
     /// threads. The list is saved afterwards when `f` returns `Ok(true)`; the
     /// [`Durability`] is that save's (`Confirmed` when nothing was saved).

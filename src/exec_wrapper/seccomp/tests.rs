@@ -81,7 +81,7 @@ fn every_other_call_is_allowed_and_no_other_numbers_get_past() {
     for abi in &ABIS {
         let judged = [abi.prlimit64, abi.setpriority, abi.ioprio_set];
         for nr in 0..1000 {
-            if !judged.contains(&nr) && !abi.sched.contains(&nr) {
+            if !judged.contains(&nr) && !abi.sched.contains(&nr) && !abi.whole.contains(&nr) {
                 assert_eq!(answer(abi.arch, nr, [OTHER, OTHER, NEW]), ALLOW, "{nr}");
             }
         }
@@ -92,6 +92,43 @@ fn every_other_call_is_allowed_and_no_other_numbers_get_past() {
     }
     // MIPS, say.
     assert_eq!(answer(0x0000_0008, 0, [0; 3]), KILL_PROCESS);
+}
+
+#[test]
+fn what_would_outlive_the_run_is_not_there() {
+    for abi in &ABIS {
+        for &nr in abi.whole {
+            assert_eq!(answer(abi.arch, nr, [0, 0, 0]), NOT_THERE, "{nr}");
+            assert_eq!(answer(abi.arch, nr, [OTHER, OTHER, NEW]), NOT_THERE, "{nr}");
+        }
+    }
+    // The architecture's own numbers, by name.
+    let own = &ABIS[0];
+    for nr in [
+        libc::SYS_shmget,
+        libc::SYS_shmat,
+        libc::SYS_shmctl,
+        libc::SYS_shmdt,
+        libc::SYS_semget,
+        libc::SYS_semop,
+        libc::SYS_semtimedop,
+        libc::SYS_semctl,
+        libc::SYS_msgget,
+        libc::SYS_msgsnd,
+        libc::SYS_msgrcv,
+        libc::SYS_msgctl,
+        libc::SYS_mq_open,
+        libc::SYS_mq_unlink,
+        libc::SYS_mq_timedsend,
+        libc::SYS_mq_timedreceive,
+        libc::SYS_mq_notify,
+        libc::SYS_mq_getsetattr,
+        libc::SYS_add_key,
+        libc::SYS_request_key,
+        libc::SYS_keyctl,
+    ] {
+        assert!(own.whole.contains(&(nr as u32)), "{nr}");
+    }
 }
 
 fn errno() -> i32 {
@@ -264,6 +301,46 @@ fn a_run_cannot_change_a_process_outside_it_and_can_change_itself() {
 }
 
 #[test]
+fn a_run_can_make_no_ipc_object_or_key() {
+    // None of these makes anything: no key, no create flag, a key type that
+    // is not there. Without the filter the kernel answers them itself.
+    const NO_KEY: libc::c_long = 0x4657_0001;
+    let name = c"ferrowarden-test-none";
+    let kind = c"ferrowarden-no-such-type";
+    let at = |p: *const libc::c_char| p as libc::c_long;
+    let cases: [Case; 7] = [
+        ("shmget", libc::SYS_shmget, [NO_KEY, 4096, 0, 0]),
+        ("semget", libc::SYS_semget, [NO_KEY, 1, 0, 0]),
+        ("msgget", libc::SYS_msgget, [NO_KEY, 0, 0, 0]),
+        (
+            "mq_open",
+            libc::SYS_mq_open,
+            [at(name.as_ptr()), libc::O_RDONLY as libc::c_long, 0, 0],
+        ),
+        (
+            "add_key",
+            libc::SYS_add_key,
+            [at(kind.as_ptr()), at(name.as_ptr()), 0, 0],
+        ),
+        (
+            "request_key",
+            libc::SYS_request_key,
+            [at(kind.as_ptr()), at(name.as_ptr()), 0, 0],
+        ),
+        // KEYCTL_GET_KEYRING_ID of the session keyring, not made if missing.
+        ("keyctl", libc::SYS_keyctl, [0, -3, 0, 0]),
+    ];
+    for (name, nr, args) in cases {
+        assert_ne!(
+            confined(false, || call(nr, args)),
+            libc::ENOSYS,
+            "{name}, no filter"
+        );
+        assert_eq!(confined(true, || call(nr, args)), libc::ENOSYS, "{name}");
+    }
+}
+
+#[test]
 fn what_a_run_starts_has_the_filter_too() {
     let outside = Outsider::start();
     let pid = outside.pid();
@@ -342,5 +419,14 @@ fn the_calls_of_a_32_bit_program_are_no_way_round() {
         assert_ne!(confined(false, || -call_32(nr, args)), libc::ENOSYS, "{nr}");
         // On itself it is the kernel's to answer.
         assert_ne!(confined(true, || -call_32(nr, own)), libc::EPERM, "{nr}");
+    }
+    // System V IPC through `ipc` (117): `SHMGET` (23) of a key that is not
+    // there, with no create flag, and the call of its own (395).
+    for (nr, args) in [
+        (117, [23, 0x4657_0001, 4096]),
+        (395, [0x4657_0001, 4096, 0]),
+    ] {
+        assert_eq!(confined(true, || -call_32(nr, args)), libc::ENOSYS, "{nr}");
+        assert_ne!(confined(false, || -call_32(nr, args)), libc::ENOSYS, "{nr}");
     }
 }

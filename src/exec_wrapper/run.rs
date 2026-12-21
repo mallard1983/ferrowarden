@@ -349,8 +349,6 @@ pub fn spawn(
     let report_fd = report_w.as_raw_fd();
     #[cfg(test)]
     let stall = STALL_START.with(|s| s.get());
-    #[cfg(not(test))]
-    let stall = false;
 
     // SAFETY: fork. In the child only async-signal-safe calls are made, on
     // memory prepared above, until execve or _exit (see `child_exec`).
@@ -366,6 +364,7 @@ pub fn spawn(
                 &ChildFds {
                     stdio: [in_r.as_raw_fd(), out_w.as_raw_fd(), err_w.as_raw_fd()],
                     report_fd,
+                    #[cfg(test)]
                     stall,
                 },
                 &close_list,
@@ -557,7 +556,8 @@ struct ChildFds {
     stdio: [RawFd; 3],
     /// Where it reports a failed step.
     report_fd: RawFd,
-    /// Tests only (false in the binary): stop before reporting anything.
+    /// Tests only: stop before reporting anything.
+    #[cfg(test)]
     stall: bool,
 }
 
@@ -605,8 +605,9 @@ unsafe fn child_exec(
             libc::close(fd);
         }
     }
-    // Tests only (`stall` is false in the binary): wait here for a signal
-    // that never comes, until the parent kills this process.
+    // Tests only: wait here for a signal that never comes, until the parent
+    // kills this process.
+    #[cfg(test)]
     while std::ptr::read_volatile(&fds.stall) {
         libc::pause();
     }

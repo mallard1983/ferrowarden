@@ -80,9 +80,10 @@ fn cstring(path: &Path) -> Result<CString, Incomplete> {
 
 /// `faccessat(AT_FDCWD, path, mode, 0)`: whether this process may do `mode`
 /// to `path`. Never opens it (opening a FIFO blocks and opening a device has
-/// effects). "No" is `EACCES`, `EPERM`, or the path not being there
-/// (`ENOENT`, `ENOTDIR`, or `ELOOP` for a link that never ends: nothing can
-/// open those either); any other errno is [`Incomplete`].
+/// effects). "No" is `EACCES`, `EPERM`, the path not being there (`ENOENT`,
+/// `ENOTDIR`, or `ELOOP` for a link that never ends: nothing can open those
+/// either), or, for a write, a read-only file system (`EROFS`); any other
+/// errno is [`Incomplete`].
 fn may(path: &Path, mode: libc::c_int) -> Result<bool, Incomplete> {
     let c = cstring(path)?;
     // SAFETY: `c` is a NUL-terminated string that outlives the call, and
@@ -92,7 +93,9 @@ fn may(path: &Path, mode: libc::c_int) -> Result<bool, Incomplete> {
         return Ok(true);
     }
     match errno(&io::Error::last_os_error()) {
-        libc::EACCES | libc::EPERM | libc::ENOENT | libc::ENOTDIR | libc::ELOOP => Ok(false),
+        libc::EACCES | libc::EPERM | libc::ENOENT | libc::ENOTDIR | libc::ELOOP | libc::EROFS => {
+            Ok(false)
+        }
         _ => Err(Incomplete),
     }
 }
@@ -369,6 +372,101 @@ pub(super) fn first_owned_by(paths: &[PathBuf], uid: u32) -> Result<Option<usize
         }
     }
     Ok(None)
+}
+
+/// The directories a pattern names before its first wildcard, from `root`
+/// down: `/srv/app/.env` gives `/`, `/srv` and `/srv/app`, and
+/// `/home/*/.ssh/**` gives `/` and `/home`. They are above whatever the
+/// pattern matches, also when it matches nothing now because what it named
+/// was moved away. The last name of a pattern with no wildcard is the path
+/// itself, not a directory above it.
+pub(super) fn leading_dirs(pattern: &Pattern, root: &Path) -> Vec<PathBuf> {
+    let comps = pattern.comps();
+    let fixed = comps
+        .iter()
+        .take_while(|c| matches!(c, Comp::Lit(_)))
+        .count();
+    let above = if fixed == comps.len() {
+        fixed.saturating_sub(1)
+    } else {
+        fixed
+    };
+    let mut dir = root.to_path_buf();
+    let mut out = vec![dir.clone()];
+    for c in &comps[..above] {
+        if let Comp::Lit(name) = c {
+            dir.push(name);
+            out.push(dir.clone());
+        }
+    }
+    out
+}
+
+/// Whether `uid`, the run user (this process), could rename or remove an
+/// entry of the directory `dir`: it owns it (an owner can change the mode),
+/// or it may write to and search it and the directory is not sticky (in a
+/// sticky one only an entry's owner can rename it, and an entry the run user
+/// owns on the way to a protected path is refused by itself). A directory
+/// that is not there, or that the run user cannot reach, it cannot change
+/// through this name.
+fn lets_rename(dir: &Path, uid: u32) -> Result<bool, Incomplete> {
+    let md = match probe(dir)? {
+        Probe::Found(md) => md,
+        Probe::Gone | Probe::Denied => return Ok(false),
+    };
+    if !md.is_dir() {
+        return Ok(false);
+    }
+    if md.uid() == uid {
+        return Ok(true);
+    }
+    Ok(md.mode() & 0o1000 == 0 && may(dir, libc::W_OK | libc::X_OK)?)
+}
+
+/// Whether `uid` could move a protected path out of its name: it could
+/// rename or remove an entry of a directory above one of `paths` (the paths
+/// the patterns match, and the directories the walk could not enter) or of
+/// one of `dirs` or a directory above them ([`leading_dirs`]). A later root
+/// read would then show the file under its new name. Each is looked at by
+/// its own name and by where it leads, so a link on the way counts both
+/// ways.
+pub(super) fn movable_by(
+    paths: &[PathBuf],
+    dirs: &[PathBuf],
+    uid: u32,
+) -> Result<bool, Incomplete> {
+    let above = |path: &Path, skip: usize| -> Result<bool, Incomplete> {
+        for dir in path.ancestors().skip(skip) {
+            if lets_rename(dir, uid)? {
+                return Ok(true);
+            }
+        }
+        let resolved = match std::fs::canonicalize(path) {
+            Ok(p) => p,
+            // Gone, or out of the run user's reach: no other way there.
+            Err(e) if matches!(errno(&e), libc::ENOENT | libc::ENOTDIR | libc::EACCES) => {
+                return Ok(false)
+            }
+            Err(_) => return Err(Incomplete),
+        };
+        for dir in resolved.ancestors().skip(skip) {
+            if lets_rename(dir, uid)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    for path in paths {
+        if above(path, 1)? {
+            return Ok(true);
+        }
+    }
+    for dir in dirs {
+        if above(dir, 0)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The IDs a rootless container of the run user acts as: its own uid and its

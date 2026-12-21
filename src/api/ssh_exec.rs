@@ -2,7 +2,7 @@
 //! (docs/design/ssh-v0.5.0.md, issue #17).
 //!
 //! A command a rule allows is run on the target, through the SSH client and
-//! the `ferrowarden-exec` wrapper ([`crate::ssh::exec::run`]), once every check
+//! the `ferrowarden-exec` wrapper ([`crate::ssh::exec::run_guarded`]), once every check
 //! below has passed. A command the rules refuse gets its own answer (a
 //! hard-coded refusal, a protected path, or no rule, all 403) and nothing is
 //! fetched or connected.
