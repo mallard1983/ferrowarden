@@ -59,29 +59,13 @@ fn main() -> std::process::ExitCode {
     };
     let internal = refused(compose::reason::INTERNAL);
     // As for the installer: a hard limit on the call before anything else,
-    // then no core dump and no other process of root's user in its memory,
-    // which will hold a project's values. (Compose is ended with it:
-    // `docker.rs`, `die_with_parent`.)
-    if install::arm_deadline(compose::run::CALL_MAX_SECS).is_err() {
+    // then no core dump, no other process of root's user in its memory,
+    // which will hold a project's values, and nothing the caller left open
+    // (`src/install/start.rs`). (Compose is ended with it: `docker.rs`,
+    // `die_with_parent`.)
+    if install::start::harden("ferrowarden-compose", compose::run::CALL_MAX_SECS).is_err() {
         return finish(&internal);
     }
-    // SAFETY: plain calls with constant arguments; the rlimit is a local.
-    let closed = unsafe {
-        let none = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        libc::umask(0o077);
-        libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) == 0
-            && libc::setrlimit(libc::RLIMIT_CORE, &none) == 0
-    };
-    if !closed {
-        return finish(&internal);
-    }
-    // A panic says nothing of what it was doing.
-    std::panic::set_hook(Box::new(|_| {
-        let _ = std::io::stderr().write_all(b"ferrowarden-compose: internal error\n");
-    }));
     let Ok(args) = std::env::args_os()
         .skip(1)
         .map(std::ffi::OsString::into_string)

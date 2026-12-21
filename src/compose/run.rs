@@ -40,8 +40,9 @@ use super::policy::{self, Verdict};
 use super::{reason, Refusal};
 use crate::compose_ticket::{self, Action, ComposeTicket};
 use crate::install::accounts::{self, Accounts, RunIds};
+use crate::install::helper::{lock_and_spend, read_part, Places, Stop};
 use crate::install::hostconf::{self, HostConf};
-use crate::install::{clockfloor, fsx, lock, read_exact, spent, written};
+use crate::install::{fsx, written};
 
 /// The longest one call lives, in seconds. An `up` may have images to pull.
 pub(crate) const CALL_MAX_SECS: u64 = 1800;
@@ -211,18 +212,7 @@ struct Input {
 
 fn read_input(fd: RawFd) -> Result<Input, Refusal> {
     let deadline = Instant::now() + INPUT_TIME;
-    let part = |max: usize| -> Result<Vec<u8>, Refusal> {
-        let bad = Refusal(reason::BAD_INPUT);
-        let mut len = [0u8; 4];
-        read_exact(fd, &mut len, deadline).map_err(|()| bad)?;
-        let len = u32::from_be_bytes(len) as usize;
-        if len == 0 || len > max {
-            return Err(bad);
-        }
-        let mut out = vec![0u8; len];
-        read_exact(fd, &mut out, deadline).map_err(|()| bad)?;
-        Ok(out)
-    };
+    let part = |max| read_part(fd, max, deadline).map_err(|()| Refusal(reason::BAD_INPUT));
     Ok(Input {
         ticket: part(compose_ticket::MAX_TICKET)?,
         list: part(compose_ticket::MAX_LIST as usize)?,
@@ -274,18 +264,21 @@ fn wrote_on(
 /// Whether every input of a generation that is protected now was protected
 /// when it was made and is one the installer wrote for the host the
 /// generation was checked against (the record's, not the calling ticket's).
-fn inputs_still_ours<'p>(
+fn inputs_still_ours<'p, E>(
     written: &[written::Written],
     record: &Record,
     inputs: impl Iterator<Item = &'p str>,
-    protected_now: &dyn Fn(&str) -> bool,
-) -> bool {
-    let mut inputs = inputs;
-    inputs.all(|path| {
-        !protected_now(path)
-            || (record.protected.contains(path)
+    protected_now: &dyn Fn(&str) -> Result<bool, E>,
+) -> Result<bool, E> {
+    for path in inputs {
+        if protected_now(path)?
+            && !(record.protected.contains(path)
                 && wrote_on(written, &record.host, record.port, path, None))
-    })
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 struct Helper<'a> {
@@ -296,10 +289,7 @@ struct Helper<'a> {
 }
 
 fn now_unix() -> Result<u64, Refusal> {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .or_else(not_prepared)
+    crate::install::helper::now_unix().or_else(not_prepared)
 }
 
 /// What came of a call. A refused one may have removed containers before it
@@ -396,26 +386,32 @@ fn call(
         return helper.status(project);
     }
 
-    // The helper's own lock first, and only then the shared one: a call that
-    // waits for its turn does not keep `write-file` out meanwhile.
-    let until = Instant::now() + LOCK_TIME;
-    let own = cfg.state_dir.join("lock");
-    let _own = helper.lock(&cfg.state_dir, &own, true, until)?;
-    let shared = helper.lock(&cfg.lock_dir, &cfg.protected_lock, false, until)?;
-
-    let sync = fsx::Fs::reopen_dir(&helper.state).or_else(not_prepared)?;
-    let now = clockfloor::advance(&helper.state, &sync, cfg.trusted_uid, now_unix()?)
-        .or_else(not_prepared)?;
-    if now >= ticket.expires {
-        return refuse(reason::TICKET_EXPIRED);
-    }
-    let spent_dir = helper.state_subdir("spent")?;
-    spent::prune(&spent_dir, now);
-    match spent::spend(&spent_dir, &ticket.ticket_id, ticket.expires) {
-        Ok(()) => {}
-        Err(spent::SpendError::Spent) => return refuse(reason::TICKET_SPENT),
-        Err(spent::SpendError::Failed) => return refuse(reason::STATE_FAILED),
-    }
+    // The helper's own lock, held to the end, so one call runs at a time;
+    // then the shared one; the clock floor; and the ticket is spent.
+    let at = Places {
+        state_dir: &cfg.state_dir,
+        state: &helper.state,
+        lock_dir: &cfg.lock_dir,
+        protected_lock: &cfg.protected_lock,
+        owner: cfg.trusted_uid,
+    };
+    let held = lock_and_spend(
+        &helper.fs,
+        &at,
+        Instant::now() + LOCK_TIME,
+        &ticket.ticket_id,
+        ticket.expires,
+    )
+    .map_err(|stop| {
+        Refusal(match stop {
+            Stop::Lock(code) => code,
+            Stop::NotPrepared => reason::HOST_NOT_PREPARED,
+            Stop::Expired => reason::TICKET_EXPIRED,
+            Stop::Spent => reason::TICKET_SPENT,
+            Stop::StateFailed => reason::STATE_FAILED,
+        })
+    })?;
+    let (_own, shared) = (held.own, held.shared);
     helper.start_log()?;
 
     let lists = helper.state_subdir("lists")?;
@@ -507,19 +503,6 @@ impl<'a> Helper<'a> {
         })
     }
 
-    fn lock(
-        &self,
-        dir: &Path,
-        file: &Path,
-        exclusive: bool,
-        until: Instant,
-    ) -> Result<OwnedFd, Refusal> {
-        let left = until.saturating_duration_since(Instant::now());
-        lock::take(&self.fs, dir, file, self.cfg.trusted_uid, exclusive, left)
-            .map_err(|r| Refusal(r.0))
-    }
-
-    /// A directory of the state directory, made for good when it is missing.
     fn state_subdir(&self, name: &str) -> Result<OwnedFd, Refusal> {
         self.fs
             .open_private_dir(&self.cfg.state_dir.join(name), true)
@@ -749,13 +732,19 @@ impl<'a> Helper<'a> {
         // secret. And it must still be one that `write-file` wrote on the
         // host the generation's `up` named, not the host this call's ticket
         // names: one machine may be listed under two host names.
-        if !inputs_still_ours(
+        let ours = inputs_still_ours(
             &host.written,
             &record,
             then.inputs().map(|(_, path)| path),
             &|path| fs.protected(path),
-        ) {
-            return Ok(Some(Refusal(reason::INPUT_NOT_WRITTEN_HERE)));
+        );
+        match ours {
+            Ok(true) => {}
+            Ok(false) => return Ok(Some(Refusal(reason::INPUT_NOT_WRITTEN_HERE))),
+            Err(Refusal(hostfs::reason::HOST_UNREADABLE)) => {
+                return refuse(reason::RECHECK_INCOMPLETE)
+            }
+            Err(e) => return Err(e),
         }
         match policy::recheck(&record.verdict, &fs) {
             Ok(()) => Ok(None),
@@ -977,7 +966,7 @@ impl<'a> Helper<'a> {
         let mut files: BTreeMap<String, bool> = BTreeMap::new();
         let mut protected_env: BTreeSet<&str> = BTreeSet::new();
         for (path, (kind, captured)) in &before {
-            let protected = fs.protected(path);
+            let protected = fs.protected(path)?;
             if protected && !host.wrote(path, Some(&captured.sha384)) {
                 return refuse(reason::INPUT_NOT_WRITTEN_HERE);
             }
@@ -1167,6 +1156,11 @@ impl<'a> Helper<'a> {
                 label_network(network)?;
             }
         }
+        if let Some(Value::Object(volumes)) = found.rendered.get("volumes") {
+            for volume in volumes.values() {
+                no_reserved_label(volume)?;
+            }
+        }
         let run = Zeroizing::new(serde_json::to_vec(found.rendered).or(refuse(reason::INTERNAL))?);
         g.save(
             &run,
@@ -1178,9 +1172,12 @@ impl<'a> Helper<'a> {
                 protected: found
                     .before
                     .keys()
-                    .filter(|p| fs.protected(p))
-                    .map(|p| (*p).to_owned())
-                    .collect(),
+                    .filter_map(|p| match fs.protected(p) {
+                        Ok(true) => Some(Ok((*p).to_owned())),
+                        Ok(false) => None,
+                        Err(e) => Some(Err(e)),
+                    })
+                    .collect::<Result<_, _>>()?,
                 verdict: verdict.clone(),
             },
         )?;
@@ -1427,6 +1424,9 @@ fn service_files_are_inputs(named: &Value, env_inputs: &BTreeSet<&str>) -> Resul
 /// device files: a disk's device made in a bind mount, with a mode that lets
 /// everyone read it, would hand the whole disk to a run user of the host.
 fn harden(service: &mut Value, generation: &str) -> Result<(), Refusal> {
+    if let Some(deploy) = service.get("deploy") {
+        no_reserved_label(deploy)?;
+    }
     let service = service.as_object_mut().ok_or(Refusal(reason::INTERNAL))?;
     add_label(service, GENERATION_LABEL, generation)?;
     let drop = service.entry("cap_drop").or_insert(Value::Null);
@@ -1445,11 +1445,38 @@ fn label_network(network: &mut Value) -> Result<(), Refusal> {
     if network.is_null() {
         *network = serde_json::json!({});
     }
-    let network = network.as_object_mut().ok_or(Refusal(reason::INTERNAL))?;
     if network.get("external") == Some(&Value::Bool(true)) {
-        return Ok(());
+        return no_reserved_label(network);
     }
+    let network = network.as_object_mut().ok_or(Refusal(reason::INTERNAL))?;
     add_label(network, NETWORK_LABEL, "1")
+}
+
+/// Refuses a label of `of` (a service, its `deploy`, a network or a volume)
+/// that only the helper and Compose may set: these say which containers,
+/// networks and volumes are whose. Compose has turned every list of labels
+/// into a map.
+fn no_reserved_label(of: &Value) -> Result<(), Refusal> {
+    match of {
+        Value::Object(of) => reserved_labels(of),
+        Value::Null => Ok(()),
+        _ => refuse(reason::INTERNAL),
+    }
+}
+
+fn reserved_labels(of: &serde_json::Map<String, Value>) -> Result<(), Refusal> {
+    let labels = match of.get("labels") {
+        None | Some(Value::Null) => return Ok(()),
+        Some(Value::Object(labels)) => labels,
+        Some(_) => return refuse(reason::INTERNAL),
+    };
+    if labels
+        .keys()
+        .any(|k| k.starts_with("dev.ferrowarden.") || k.starts_with("com.docker.compose."))
+    {
+        return refuse(reason::LABEL_RESERVED);
+    }
+    Ok(())
 }
 
 fn add_label(
@@ -1457,18 +1484,12 @@ fn add_label(
     name: &str,
     value: &str,
 ) -> Result<(), Refusal> {
+    reserved_labels(of)?;
     let labels = of.entry("labels").or_insert(Value::Null);
     if labels.is_null() {
         *labels = serde_json::json!({});
     }
     let labels = labels.as_object_mut().ok_or(Refusal(reason::INTERNAL))?;
-    // These say which containers and networks are whose, so a project may not set them.
-    if labels
-        .keys()
-        .any(|k| k.starts_with("dev.ferrowarden.") || k.starts_with("com.docker.compose."))
-    {
-        return refuse(reason::LABEL_RESERVED);
-    }
     labels.insert(name.into(), value.into());
     Ok(())
 }

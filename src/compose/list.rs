@@ -4,9 +4,9 @@
 //! Nothing on a host held the operator's protected paths where root could
 //! trust them: a run request carries them, and the run user can write one. So
 //! a compose ticket is bound to a list by its SHA-384, and the list follows
-//! it on stdin ([`crate::compose_ticket`]). The helper keeps the newest list
-//! of each target ([`adopt`]) and works from all of them together
-//! ([`load_all`]).
+//! it on stdin (`compose_ticket.rs`; a read ticket does the same). The helper
+//! keeps the newest list of each target ([`adopt`]) and works from all of
+//! them together ([`load_all`]).
 //!
 //! # The list
 //!
@@ -36,10 +36,10 @@ use std::os::unix::ffi::OsStrExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha384};
 
-use crate::compose_ticket::MAX_LIST;
 use crate::install::fsx::{self, effective_uid, hex, unlinkat};
 use crate::install::spent;
 use crate::pattern::{parse, Comp, Pattern};
+use crate::ticket::MAX_LIST;
 use crate::ticket::MAX_TARGET;
 
 /// The most patterns of a list.
@@ -377,7 +377,7 @@ pub(crate) fn adopt(
         // One more than `load_all` reads would stop every later call. Its own
         // descriptor, since a listing moves the one it is made from.
         let again = fsx::Fs::reopen_dir(dir).map_err(|_| ())?;
-        let names = spent::list(&again).map_err(|_| ())?;
+        let names = spent::list_whole(&again, spent::LIST_MAX).map_err(|_| ())?;
         if names.iter().filter(|n| is_name(n)).count() >= MAX_LISTS {
             return Err(());
         }
@@ -418,7 +418,7 @@ pub(crate) fn load(dir: &OwnedFd, target: &str) -> Result<Option<Stored>, ()> {
 /// under the helper's protected-file lock, so no write of [`adopt`] is in
 /// progress.
 pub(crate) fn load_all(dir: &OwnedFd) -> Result<Vec<Stored>, ()> {
-    let names = spent::list(dir).map_err(|_| ())?;
+    let names = spent::list_whole(dir, spent::LIST_MAX).map_err(|_| ())?;
     let mut out = Vec::new();
     for name in &names {
         if is_temp_name(name) {

@@ -469,3 +469,39 @@ fn a_wildcard_matches_a_file_under_another_name() {
     t.lists = list("/srv/*/other/.env");
     assert!(t.bind("/srv/media/pics", true).is_ok());
 }
+
+/// An input is protected under every name the mount table gives it, and where
+/// a link in a protected path leads: a list or a record that names the file
+/// by another name still covers it.
+#[test]
+fn an_input_is_protected_under_any_name() {
+    let mut t = Tree::new();
+    t.written.clear();
+    t.dir("/srv/app/keys");
+    let input = "/srv/app/keys/db.env";
+    t.file(input, 0o600);
+    let protected = |t: &Tree| t.fs().protected(input).map_err(|r| r.0);
+    assert_eq!(protected(&t), Ok(false));
+    // The same files at /srv/vault/keys: listed or written there.
+    t.mounts = Mounts::parse(
+        b"1 0 8:1 / / rw - ext4 x rw\n2 1 8:1 /srv/vault/keys /srv/app/keys rw - ext4 x rw\n",
+    )
+    .unwrap();
+    assert_eq!(protected(&t), Ok(false));
+    t.lists = vec![ProtectedList::from_texts(vec!["/srv/vault/keys/*".into()]).unwrap()];
+    assert_eq!(protected(&t), Ok(true));
+    t.lists.clear();
+    t.written.push("/srv/vault/keys/db.env".into());
+    assert_eq!(protected(&t), Ok(true));
+    t.written.clear();
+    t.mounts = Mounts::parse(b"1 0 8:1 / / rw - ext4 x rw\n").unwrap();
+    // A protected path through a link that leads to it.
+    symlink(t.at("/srv/app/keys"), t.at("/keys")).unwrap();
+    t.lists = vec![ProtectedList::from_texts(vec!["/keys/db.env".into()]).unwrap()];
+    assert_eq!(protected(&t), Ok(true));
+    t.lists.clear();
+    t.written.push("/keys/db.env".into());
+    assert_eq!(protected(&t), Ok(true));
+    t.written.clear();
+    assert_eq!(protected(&t), Ok(false));
+}

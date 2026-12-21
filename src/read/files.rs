@@ -7,6 +7,16 @@
 //!   name, that is not protected under any name the mount table gives it. A
 //!   link, a device, a socket and whatever is mounted below an allowed
 //!   directory are left out.
+//!
+//!   And a file that is not the run user's is refused when the run user can
+//!   change a directory it is in, from `/` down (`file_movable`): one it
+//!   (or one of its containers' ids) owns counts whatever its mode. The run
+//!   user could have moved it there, from a protected name: the protected
+//!   files that are looked for by their inode are only those that are at
+//!   their protected place now. Root's logs in root's directories pass; so
+//!   does a file the run user (or one of its containers' ids) owns, which it
+//!   can read without the helper.
+//!   What is refused is someone else's file where the run user can put one.
 //! * **What programs need**: the shared libraries in the system's library
 //!   directories, the loader's cache and the time zone. Opened with the run
 //!   user's ids, so nothing is shown that this user could not read without
@@ -323,16 +333,65 @@ impl<S: Show> Walk<'_, S> {
         if self.guard.protected(path, &st)? || self.guard.holds_place(path)? {
             return refuse(reason::FILE_PROTECTED);
         }
+        let movable = self.movable_above(path)?;
         match kind(&st) {
-            libc::S_IFDIR => self.allowed_dir(path, &fd, 0),
+            libc::S_IFDIR => self.allowed_dir(path, &fd, 0, movable),
             // Removed since it was opened: the command would miss it.
             libc::S_IFREG if st.st_nlink == 0 => refuse(reason::ALLOW_UNUSABLE),
-            libc::S_IFREG => self.allowed_file(path, &fd, &st),
+            libc::S_IFREG => self.allowed_file(path, &fd, &st, movable),
             _ => refuse(reason::ALLOW_UNUSABLE),
         }
     }
 
-    fn allowed_file(&mut self, path: &str, fd: &OwnedFd, st: &libc::stat) -> Result<(), Refusal> {
+    /// Whether the run user can change the directory `dir` is open on: put
+    /// a file in it, or take one out. A directory the run user (or one of
+    /// its containers' ids) owns counts whatever its mode: the owner can
+    /// `chmod` it back. So does one whose group is one of the run user's (or
+    /// its containers') with the group's write bit: the kernel's check below
+    /// asks for the run user's own groups only.
+    fn user_changes(&self, dir: &OwnedFd) -> Result<bool, Refusal> {
+        if !self.on(Layer::Movable) {
+            return Ok(false);
+        }
+        let st = fstat(dir.as_raw_fd()).map_err(unreadable)?;
+        if self.user.owns(st.st_uid) || (self.user.in_group(st.st_gid) && st.st_mode & 0o020 != 0) {
+            return Ok(true);
+        }
+        // Always as the run user: the layer of the program files is not this.
+        sys::as_user(self.user, || sys::may_write(dir))
+            .map_err(|_| Refusal(reason::VIEW_FAILED))?
+            .map_err(unreadable)
+    }
+
+    /// Whether the run user can change a directory above `path`, from `/`
+    /// down. Each was opened by its name, without a link, a moment ago.
+    fn movable_above(&self, path: &str) -> Result<bool, Refusal> {
+        for dir in Path::new(path).ancestors().skip(1) {
+            let fd = sys::openat2(
+                libc::AT_FDCWD,
+                dir.as_os_str(),
+                libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+                sys::RESOLVE_NO_SYMLINKS,
+            )
+            .map_err(unreadable)?;
+            if self.user_changes(&fd)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// `movable`: the run user can change a directory the file is in.
+    fn allowed_file(
+        &mut self,
+        path: &str,
+        fd: &OwnedFd,
+        st: &libc::stat,
+        movable: bool,
+    ) -> Result<(), Refusal> {
+        if movable && !self.user.owns(st.st_uid) {
+            return refuse(reason::FILE_MOVABLE);
+        }
         if self.on(Layer::Links) {
             match st.st_nlink {
                 // Removed since it was opened.
@@ -348,10 +407,18 @@ impl<S: Show> Walk<'_, S> {
         self.show.file(path, fd, false)
     }
 
-    fn allowed_dir(&mut self, path: &str, dir: &OwnedFd, depth: usize) -> Result<(), Refusal> {
+    /// `movable`: the run user can change a directory above this one.
+    fn allowed_dir(
+        &mut self,
+        path: &str,
+        dir: &OwnedFd,
+        depth: usize,
+        movable: bool,
+    ) -> Result<(), Refusal> {
         if depth > MAX_DEPTH {
             return refuse(reason::TREE_TOO_BIG);
         }
+        let movable = movable || self.user_changes(dir)?;
         self.show.dir(path)?;
         let dir = fsx::Fs::reopen_dir(dir).map_err(unreadable)?;
         let mut resolve = sys::RESOLVE_BENEATH | sys::RESOLVE_NO_SYMLINKS;
@@ -377,9 +444,9 @@ impl<S: Show> Walk<'_, S> {
                 return refuse(reason::FILE_PROTECTED);
             }
             if is_dir {
-                self.allowed_dir(&path, &fd, depth + 1)?;
+                self.allowed_dir(&path, &fd, depth + 1, movable)?;
             } else {
-                self.allowed_file(&path, &fd, &st)?;
+                self.allowed_file(&path, &fd, &st, movable)?;
             }
         }
         Ok(())

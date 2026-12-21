@@ -92,6 +92,9 @@ pub(crate) mod reason {
     pub const FILE_PROTECTED: &str = "file_protected";
     /// A file the view would show has another name somewhere.
     pub const FILE_LINKED: &str = "file_linked";
+    /// A file the view would show is not the run user's, and the run user
+    /// can change a directory it is in, so it could have been moved there.
+    pub const FILE_MOVABLE: &str = "file_movable";
     pub const TREE_TOO_BIG: &str = "tree_too_big";
     /// Something on the host could not be read or understood.
     pub const HOST_UNREADABLE: &str = "host_unreadable";
@@ -129,6 +132,9 @@ pub(crate) enum Layer {
     Aliases,
     /// A file is compared with the protected ones by its inode.
     Inodes,
+    /// A file that is not the run user's, in a directory the run user can
+    /// change, is refused.
+    Movable,
     /// What is mounted below an allowed directory is left out.
     MountsBelow,
     /// Program files are opened as the run user.

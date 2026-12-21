@@ -4,6 +4,14 @@
 //! every helper call holds it shared from reading the protected list to the
 //! end of the call. An existing lock file must be a regular file owned by the
 //! trusted user, with one name and no group or other permission bits at all.
+//!
+//! Shared holders may overlap without end: one read can start while another
+//! runs. So a writer does not only wait for the lock. It first takes the
+//! turnstile beside it (`<lock>.wait`, the same kind of file), exclusively,
+//! and holds it until it has the lock. A shared holder takes the turnstile,
+//! shared, and lets it go at once before it takes the lock: while a writer
+//! waits, no new shared holder gets in, and the writer has the lock as soon
+//! as the ones that were in have finished.
 
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::Path;
@@ -15,10 +23,11 @@ use super::{reason, Refusal};
 /// How often a busy lock is tried again.
 const RETRY: Duration = Duration::from_millis(25);
 
-/// Takes the lock, exclusively or shared, waiting up to `limit`. The directory must be
-/// owned by the trusted user and closed to everyone else (the walk checks
-/// it); the file is created `0600` if it is not there and is never followed
-/// if it is a symlink. The lock is released when the descriptor is dropped.
+/// Takes the lock, exclusively or shared, waiting up to `limit`, through its
+/// turnstile (see the module comment). The directory must be owned by the
+/// trusted user and closed to everyone else (the walk checks it); each file
+/// is created `0600` if it is not there and is never followed if it is a
+/// symlink. The lock is released when the descriptor is dropped.
 pub(crate) fn take(
     fs: &Fs,
     dir: &Path,
@@ -29,7 +38,29 @@ pub(crate) fn take(
 ) -> Result<OwnedFd, Refusal> {
     let not_ready = Refusal(reason::HOST_NOT_PREPARED);
     let name = file.file_name().ok_or(not_ready)?;
+    let mut turnstile = name.to_owned();
+    turnstile.push(".wait");
     let dirfd = fs.open_dir(dir).map_err(|_| not_ready)?;
+    let deadline = Instant::now() + limit;
+    // A writer holds the turnstile until it has the lock, and lets it go
+    // with this function's end; a shared holder only passes through it.
+    let gate = flock_until(&dirfd, &turnstile, owner, exclusive, deadline)?;
+    if !exclusive {
+        drop(gate);
+        return flock_until(&dirfd, name, owner, false, deadline);
+    }
+    flock_until(&dirfd, name, owner, true, deadline)
+}
+
+/// Opens the lock file `name` in `dir`, checks it, and takes it by `deadline`.
+fn flock_until(
+    dirfd: &OwnedFd,
+    name: &std::ffi::OsStr,
+    owner: u32,
+    exclusive: bool,
+    deadline: Instant,
+) -> Result<OwnedFd, Refusal> {
+    let not_ready = Refusal(reason::HOST_NOT_PREPARED);
     let fd = openat(
         dirfd.as_raw_fd(),
         name,
@@ -52,7 +83,6 @@ pub(crate) fn take(
     } else {
         libc::LOCK_SH
     };
-    let deadline = Instant::now() + limit;
     loop {
         // The deadline is looked at before every try, the first included:
         // `flock` is never called after it.
@@ -136,6 +166,68 @@ mod tests {
         );
         std::fs::remove_file(&other).unwrap();
         assert!(take_in(&root, Duration::from_secs(5)).is_ok());
+    }
+
+    fn take_shared(root: &Path, limit: Duration) -> Result<OwnedFd, Refusal> {
+        let fs = Fs::new(root.to_path_buf(), uid());
+        take(
+            &fs,
+            Path::new("/run"),
+            Path::new("/run/l.lock"),
+            uid(),
+            false,
+            limit,
+        )
+    }
+
+    /// Waits, for 10 seconds at most, until someone holds the lock file at
+    /// `path` exclusively: a lock of its own, from another open file, is
+    /// refused.
+    fn wait_until_held(path: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            assert!(Instant::now() < deadline, "the lock was not taken in time");
+            if let Ok(probe) = std::fs::File::open(path) {
+                // SAFETY: a plain call on a descriptor we hold.
+                let rc = unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+                if rc != 0 && errno() == libc::EWOULDBLOCK {
+                    return;
+                }
+                // Free, or not yet: the probe's own lock goes with it.
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Shared holders that overlap one another do not keep a writer out:
+    /// while it waits, a new one does not get in.
+    #[test]
+    fn a_waiting_writer_comes_before_new_shared_holders() {
+        let (_d, root) = tree();
+        let first = take_shared(&root, Duration::from_secs(5)).unwrap();
+        let writer = {
+            let root = root.clone();
+            std::thread::spawn(move || take_in(&root, Duration::from_secs(10)))
+        };
+        // The writer is waiting at the lock, and holds the turnstile.
+        wait_until_held(&root.join("run/l.lock.wait"));
+        assert_eq!(
+            take_shared(&root, Duration::from_millis(300)).err(),
+            Some(Refusal(reason::LOCK_BUSY))
+        );
+        drop(first);
+        let held = writer.join().unwrap().unwrap();
+        drop(held);
+        // And once it is done, shared holders get in again.
+        assert!(take_shared(&root, Duration::from_secs(5)).is_ok());
+    }
+
+    #[test]
+    fn shared_holders_overlap() {
+        let (_d, root) = tree();
+        let first = take_shared(&root, Duration::from_secs(5)).unwrap();
+        assert!(take_shared(&root, Duration::from_millis(300)).is_ok());
+        drop(first);
     }
 
     #[test]

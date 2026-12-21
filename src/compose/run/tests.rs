@@ -157,6 +157,37 @@ fn a_network_of_the_project_is_labelled_and_an_external_one_is_not() {
     );
     let taken = serde_json::json!({"labels": {NETWORK_LABEL: "1"}});
     assert_eq!(label(taken), Err(Refusal(reason::LABEL_RESERVED)));
+    let external =
+        serde_json::json!({"external": true, "labels": {"com.docker.compose.project": "x"}});
+    assert_eq!(label(external), Err(Refusal(reason::LABEL_RESERVED)));
+}
+
+/// A reserved label is refused wherever a project can set one: on a service,
+/// in its `deploy`, on a network and on a volume.
+#[test]
+fn a_reserved_label_is_refused_everywhere() {
+    for key in [
+        "com.docker.compose.project",
+        "dev.ferrowarden.compose.generation",
+    ] {
+        let labels = serde_json::json!({ key: "x" });
+        let mut s = serde_json::json!({ "deploy": { "labels": labels } });
+        assert_eq!(harden(&mut s, "g1"), Err(Refusal(reason::LABEL_RESERVED)));
+        let volume = serde_json::json!({ "labels": labels });
+        assert_eq!(
+            no_reserved_label(&volume),
+            Err(Refusal(reason::LABEL_RESERVED))
+        );
+    }
+    let mut s = serde_json::json!({ "deploy": { "labels": { "a": "b" } } });
+    assert!(harden(&mut s, "g1").is_ok());
+    for fine in [
+        Value::Null,
+        serde_json::json!({}),
+        serde_json::json!({ "labels": { "a": "b" } }),
+    ] {
+        assert_eq!(no_reserved_label(&fine), Ok(()));
+    }
 }
 
 /// What the helper prints, the wrapper relays: every shape of answer passes
@@ -304,45 +335,42 @@ fn a_generation_is_judged_by_the_records_of_its_own_host() {
         sha384: [1; 48],
     }];
     let inputs = || ["/srv/app/.env", "/srv/app/plain"].into_iter();
-    let protected = |p: &str| p == "/srv/app/.env";
+    let protected = |p: &str| Ok::<_, ()>(p == "/srv/app/.env");
     // Started through a.lab, which has the record; the call that rechecks
     // names another host, which is not looked at.
-    assert!(inputs_still_ours(
-        &written,
-        &record("a.lab"),
-        inputs(),
-        &protected
-    ));
+    assert_eq!(
+        inputs_still_ours(&written, &record("a.lab"), inputs(), &protected),
+        Ok(true)
+    );
     // The generation's own host has no record of the file.
-    assert!(!inputs_still_ours(
-        &written,
-        &record("b.lab"),
-        inputs(),
-        &protected
-    ));
+    assert_eq!(
+        inputs_still_ours(&written, &record("b.lab"), inputs(), &protected),
+        Ok(false)
+    );
     // Protected now but not when the generation was made.
     let mut not_then = record("a.lab");
     not_then.protected.clear();
-    assert!(!inputs_still_ours(
-        &written,
-        &not_then,
-        inputs(),
-        &protected
-    ));
+    assert_eq!(
+        inputs_still_ours(&written, &not_then, inputs(), &protected),
+        Ok(false)
+    );
     // The generation's host on another port has no record of it either.
     let mut other_port = record("a.lab");
     other_port.port = 2222;
-    assert!(!inputs_still_ours(
-        &written,
-        &other_port,
-        inputs(),
-        &protected
-    ));
+    assert_eq!(
+        inputs_still_ours(&written, &other_port, inputs(), &protected),
+        Ok(false)
+    );
     // Not protected now: nothing to say.
-    assert!(inputs_still_ours(
-        &written,
-        &record("b.lab"),
-        inputs(),
-        &|_| false
-    ));
+    assert_eq!(
+        inputs_still_ours(&written, &record("b.lab"), inputs(), &|_| Ok::<_, ()>(
+            false
+        )),
+        Ok(true)
+    );
+    // A path that cannot be judged is not passed over.
+    assert_eq!(
+        inputs_still_ours(&written, &record("a.lab"), inputs(), &|_| Err(())),
+        Err(())
+    );
 }

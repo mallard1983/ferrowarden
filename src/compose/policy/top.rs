@@ -19,8 +19,6 @@ pub(super) struct Declared {
     pub secrets: BTreeMap<String, bool>,
     /// The same for configs.
     pub configs: BTreeMap<String, bool>,
-    /// Every registered file that a secret or config hands over.
-    pub handed: BTreeSet<String>,
 }
 
 impl Declared {
@@ -37,7 +35,6 @@ pub(super) fn check(top: &Obj, ctx: &Ctx) -> Result<Declared, Refusal> {
         networks: BTreeSet::new(),
         secrets: BTreeMap::new(),
         configs: BTreeMap::new(),
-        handed: BTreeSet::new(),
     };
     if top.get("name").and_then(Value::as_str) != Some(ctx.inputs.project) {
         return Err(refuse(reason::PROJECT_NAME));
@@ -280,7 +277,6 @@ fn sources(
                 let Some(is_protected) = ctx.inputs.files.get(f) else {
                     return Err(refuse(reason::FILE_NOT_REGISTERED));
                 };
-                declared.handed.insert(f.to_string());
                 *is_protected
             }
             (None, Some(c)) if configs => {

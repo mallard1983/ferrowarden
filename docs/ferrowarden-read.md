@@ -48,6 +48,10 @@ grep -o '/[^ ]*/containerd\.sock$' /proc/net/unix | sort -u
 
 A `runtime-via-docker` line is your word that nothing but Docker uses that containerd. Nothing checks it: a container started there with `ctr` or `nerdctl` isn't seen.
 
+**The run users' own runtimes and programs don't count.** A rootless Docker or Podman that a run user (or one of its containers' ids) runs isn't asked, and its `dockerd` isn't looked at. What its containers can reach, the run user can reach without the helper. The same goes for a program of a run user that is called `vault`, `bao`, `vaultwarden` or `ferrowarden`: every one of its uids must be a run user's.
+
+**Every other account's do, whoever it is.** A `dockerd` of any other user that serves on `tcp://` makes every read `containers_unknown`, and a program of any other user called `vault` (by its file or the name the kernel shows) makes every read `vault_not_named` until it has a `service` line. A vault can run under a service account or a person's own login, and the helper can't tell that from a program that only has the name, so it doesn't try. If a user on the host runs such a program, give it a `service` line with a directory of its own, or rename it.
+
 ## A definition
 
 A read is a file, `/etc/ferrowarden-exec/reads/<name>.conf`. The name is 1 to 63 lower-case letters, digits and `-`, with no `-` at either end.
@@ -80,6 +84,7 @@ The caller gives one value for each `choice`, in the order of the `choice` lines
 - **A directory** stands for every plain file in it, and below it. Links, devices, sockets and whatever is mounted below it are left out.
 - **A name may not go through a link.** `allow_unusable` says that a part of the path is one, or that nothing is there.
 - **One protected file in a directory refuses the whole read** (`file_protected`), and so does one file with a second name, a hard link (`file_linked`). Name the files you need instead.
+- **Someone else's file where the run user can put one refuses the whole read** (`file_movable`): a file that isn't the run user's (or one of its containers' ids), when the run user can change a directory it is in, from `/` down. A directory the run user (or one of its containers' ids) owns counts as one it can change whatever its mode, as the owner can `chmod` it back; so does one whose group is one of theirs and has the group's write bit. The run user could have moved a protected file there under a new name, and once it is away from its protected name nothing else tells. Logs that root writes in root's directories pass, and so do the run user's own files, which it can read without the helper.
 - **A protected path that goes through a link counts where it leads too**, with everything below it. So do the directories below that can't be allowed: with `/var/lib/docker` a link to `/data/docker`, nothing in `/data/docker` is shown. A pattern with a wildcard (`*` or `**`) is only matched against names, so write it for the real path.
 - At most 20,000 files in all, looked at within 30 seconds (`tree_too_big`).
 
@@ -182,7 +187,7 @@ In order:
 
 1. No argument, root, called by a run user, and the host's files as they should be.
 2. The ticket and the list arrive within 30 seconds. The ticket's signature, its window, its list, its host and port, the read's definition, its target and its choices are checked.
-3. The locks, within 30 seconds. `/run/ferrowarden-exec/protected.lock` is shared until the command has ended, so `write-file` puts no file on the host meanwhile. A `write-file` waits up to 30 seconds and is then refused as busy.
+3. The locks, within 30 seconds. `/run/ferrowarden-exec/protected.lock` is shared until the command has ended, so `write-file` puts no file on the host meanwhile. A `write-file` waits up to 30 seconds and is then refused as busy. While it waits, no new read starts (it waits at the turnstile `protected.lock.wait`), so reads that overlap can't keep a write out for good.
 4. The ticket is spent, and its list of protected paths is kept for that target. The list has the paths of every target with the same `host` in Ferrowarden. The helper goes by it, by the lists that other targets' calls have left on this host, and by what `write-file` has recorded.
 5. The container runtimes and `reads.conf`, within 10 seconds.
 6. For `firewall`, the copy of the rules, within 10 seconds each to read and to make it.
@@ -205,8 +210,9 @@ A refusal is `409` `ssh_read_refused`, and its message has the reason.
 | `allow_unusable` | An `allow` path is missing, goes through a link, or is neither a file nor a directory |
 | `file_protected` | A file or directory the read would show is protected: by a target's `protected_paths`, by `write-file`, by `reads.conf`, or as the data of a vault's container. Name only the files you need. A path you no longer protect in Ferrowarden counts until each target that made root reads here makes one again. For a target you deleted, remove its file in `/var/lib/ferrowarden-read/lists/` |
 | `file_linked` | A file the read would show has a second name (a hard link), which could be a secret's. Name only the files you need |
+| `file_movable` | A file the read would show isn't the run user's, and the run user can change a directory it is in, so it could have moved a protected file there under another name. Make the directories root's, or name only files the run user owns |
 | `tree_too_big` | Over 20,000 files, 2,000,000 directory entries, directories over 64 deep, or over 30 seconds to look at them. Allow less |
-| `containers_unknown` | A container runtime can't be asked, or its answer isn't understood ([container runtimes](#container-runtimes)). Or a vault's volume is somewhere the helper can't find, such as on a file system that isn't mounted. Or a `dockerd` that isn't the host's own, such as a rootless one, was started with `--config-file`: the helper doesn't open a file that such a process names |
+| `containers_unknown` | A container runtime can't be asked, or its answer isn't understood ([container runtimes](#container-runtimes)); a run user's own doesn't count. Or a vault's volume is somewhere the helper can't find, such as on a file system that isn't mounted. Or a `dockerd` that isn't the host's own, such as a rootless one, was started with `--config-file`: the helper doesn't open a file that such a process names |
 | `vault_not_named` | Ferrowarden or a vault runs outside a container and `reads.conf` has too few `service` lines, or one whose directory isn't there or goes through a link |
 | `firewall_not_copied`, `firewall_changing` | A rule can't be copied, so none is shown; the rules kept changing for 10 seconds |
 | `view_failed` | A protection could not be set up, so nothing ran. For `firewall`: `user.max_user_namespaces` may be 0 |

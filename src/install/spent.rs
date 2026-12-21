@@ -18,10 +18,11 @@ use super::fsx::{errno, hex, openat, unlinkat};
 
 /// How long past its expiry an entry is kept, in seconds.
 pub(crate) const KEEP_AFTER_EXPIRY: u64 = 3600;
-/// The most entries looked at in one pruning.
 /// The longest an entry can be: the 20 digits of a `u64` and the newline.
 const MAX_ENTRY_LEN: usize = 21;
-const PRUNE_MAX_ENTRIES: usize = 200_000;
+/// The most names one listing takes: the most entries looked at in one
+/// pruning, and the most a directory of records may have.
+pub(crate) const LIST_MAX: usize = 200_000;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum SpendError {
@@ -31,10 +32,27 @@ pub(crate) enum SpendError {
     Failed,
 }
 
-/// The names in a directory (not `.` or `..`), at most [`PRUNE_MAX_ENTRIES`]
-/// of them. A caller with a limit of its own, below that, refuses when the
-/// count passes it, so it never judges a directory it saw only part of.
-pub(crate) fn list(dir: &OwnedFd) -> io::Result<Vec<OsString>> {
+/// The names in a directory (not `.` or `..`), at most `max` of them, and
+/// whether there were more ([`Listing::cut`]).
+pub(crate) struct Listing {
+    pub names: Vec<OsString>,
+    /// There were more than `max` names, and the listing stopped there.
+    pub cut: bool,
+}
+
+/// Every name in a directory, or an error when there are more than `max`: a
+/// caller that judges a directory by what is in it never judges one it saw
+/// only part of.
+pub(crate) fn list_whole(dir: &OwnedFd, max: usize) -> io::Result<Vec<OsString>> {
+    let listing = list(dir, max)?;
+    if listing.cut {
+        return Err(io::Error::from(io::ErrorKind::FileTooLarge));
+    }
+    Ok(listing.names)
+}
+
+/// The names in a directory (not `.` or `..`), at most `max` of them.
+pub(crate) fn list(dir: &OwnedFd, max: usize) -> io::Result<Listing> {
     // SAFETY: `dup` takes a descriptor and returns a new one or -1.
     let copy = unsafe { libc::dup(dir.as_raw_fd()) };
     if copy < 0 {
@@ -61,21 +79,29 @@ pub(crate) fn list(dir: &OwnedFd) -> io::Result<Vec<OsString>> {
             // SAFETY: `stream` is open and not used again.
             unsafe { libc::closedir(stream) };
             return if e == 0 {
-                Ok(out)
+                Ok(Listing {
+                    names: out,
+                    cut: false,
+                })
             } else {
                 Err(io::Error::from_raw_os_error(e))
             };
         }
         // SAFETY: `d_name` is a NUL-terminated name in the entry.
         let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
-        if name != b"." && name != b".." {
-            out.push(OsString::from_vec(name.to_vec()));
+        if name == b"." || name == b".." {
+            continue;
         }
-        if out.len() >= PRUNE_MAX_ENTRIES {
+        // One name more than `max`: the listing is cut.
+        if out.len() >= max {
             // SAFETY: as above.
             unsafe { libc::closedir(stream) };
-            return Ok(out);
+            return Ok(Listing {
+                names: out,
+                cut: true,
+            });
         }
+        out.push(OsString::from_vec(name.to_vec()));
     }
 }
 
@@ -100,7 +126,10 @@ fn parse_entry(bytes: &[u8]) -> Option<u64> {
 /// partial write has no newline), is left alone. Failures are ignored: an
 /// entry that stays is only clutter.
 pub(crate) fn prune(dir: &OwnedFd, now: u64) {
-    let Ok(names) = list(dir) else { return };
+    // A partial listing prunes part of the store, which is all it is for.
+    let Ok(Listing { names, .. }) = list(dir, LIST_MAX) else {
+        return;
+    };
     for name in names.iter().filter(|n| is_entry_name(n)) {
         let Ok(fd) = openat(
             dir.as_raw_fd(),
@@ -172,6 +201,22 @@ mod tests {
         assert!(fd >= 0);
         // SAFETY: a new descriptor.
         unsafe { OwnedFd::from_raw_fd(fd) }
+    }
+
+    #[test]
+    fn a_listing_says_when_it_is_cut() {
+        let d = tempfile::tempdir().unwrap();
+        for n in 0..4 {
+            std::fs::write(d.path().join(n.to_string()), b"").unwrap();
+        }
+        // A listing moves the descriptor it is made from: each has its own.
+        let dir = || open(d.path());
+        let whole = list(&dir(), 4).unwrap();
+        assert_eq!((whole.names.len(), whole.cut), (4, false));
+        let part = list(&dir(), 3).unwrap();
+        assert_eq!((part.names.len(), part.cut), (3, true));
+        assert_eq!(list_whole(&dir(), 4).unwrap().len(), 4);
+        assert!(list_whole(&dir(), 3).is_err());
     }
 
     #[test]

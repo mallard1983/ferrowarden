@@ -17,11 +17,6 @@
 #[path = "../ssh/ticket.rs"]
 mod ticket;
 
-/// For its limit of a list, which `src/compose/list.rs` uses.
-#[cfg(target_os = "linux")]
-#[path = "../ssh/compose_ticket.rs"]
-mod compose_ticket;
-
 #[cfg(target_os = "linux")]
 #[path = "../ssh/read_ticket.rs"]
 mod read_ticket;
@@ -68,7 +63,7 @@ mod read;
 fn main() -> std::process::ExitCode {
     use std::io::Write as _;
 
-    use read::{end_cut_short, reason, run, sys, Ended, Refusal};
+    use read::{end_cut_short, reason, run, Ended, Refusal};
 
     let refused = |refusal: Refusal| {
         let mut out = std::io::stdout().lock();
@@ -79,27 +74,11 @@ fn main() -> std::process::ExitCode {
     };
     let internal = Refusal(reason::INTERNAL);
     // As for the other helpers: a hard limit on the call before anything
-    // else, then no core dump and nobody else in its memory. And nothing the
-    // caller left open stays open.
-    if install::arm_deadline(run::CALL_MAX_SECS).is_err() {
+    // else, then no core dump, nobody else in its memory and nothing the
+    // caller left open (`src/install/start.rs`).
+    if install::start::harden("ferrowarden-read", run::CALL_MAX_SECS).is_err() {
         return refused(internal);
     }
-    // SAFETY: plain calls with constant arguments; the rlimit is a local.
-    let no_core = unsafe {
-        let none = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        libc::umask(0o077);
-        libc::setrlimit(libc::RLIMIT_CORE, &none) == 0
-    };
-    if !no_core || sys::set_not_dumpable().is_err() || sys::close_from(3).is_err() {
-        return refused(internal);
-    }
-    // A panic says nothing of what it was doing.
-    std::panic::set_hook(Box::new(|_| {
-        let _ = std::io::stderr().write_all(b"ferrowarden-read: internal error\n");
-    }));
 
     let caller = run::Caller {
         // `sudo` sets it, whatever the caller's own environment says.

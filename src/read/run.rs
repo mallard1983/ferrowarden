@@ -46,7 +46,8 @@ use super::view::{self, View};
 use super::{reason, refuse, Ended, Layers, Refusal};
 use crate::compose_list::{self, ProtectedList};
 use crate::install::accounts::{self, Accounts, RunIds};
-use crate::install::{clockfloor, fsx, hostconf, lock, read_exact, spent, written};
+use crate::install::helper::{self, Places, Stop};
+use crate::install::{fsx, hostconf, written};
 use crate::mountinfo::{self, Mounts};
 use crate::read_ticket::{self, ReadTicket};
 
@@ -118,31 +119,14 @@ fn not_prepared<E>(_: E) -> Refusal {
     Refusal(reason::HOST_NOT_PREPARED)
 }
 
+/// The ticket and the list, as they arrive on stdin.
 fn read_input(fd: RawFd) -> Result<(Vec<u8>, Vec<u8>), Refusal> {
     let deadline = Instant::now() + INPUT_TIME;
-    let bad = Refusal(reason::BAD_INPUT);
-    let part = |max: usize| -> Result<Vec<u8>, Refusal> {
-        let mut len = [0u8; 4];
-        read_exact(fd, &mut len, deadline).map_err(|()| bad)?;
-        let len = u32::from_be_bytes(len) as usize;
-        if len == 0 || len > max {
-            return Err(bad);
-        }
-        let mut out = vec![0u8; len];
-        read_exact(fd, &mut out, deadline).map_err(|()| bad)?;
-        Ok(out)
-    };
+    let part = |max| helper::read_part(fd, max, deadline).map_err(|()| Refusal(reason::BAD_INPUT));
     Ok((
         part(read_ticket::MAX_TICKET)?,
         part(read_ticket::MAX_LIST as usize)?,
     ))
-}
-
-fn now_unix() -> Result<u64, Refusal> {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .map_err(not_prepared)
 }
 
 /// One call.
@@ -154,7 +138,7 @@ pub(crate) fn run(cfg: &Config, caller: &Caller) -> Result<Ended, Refusal> {
         return refuse(reason::NOT_ROOT);
     }
     let fs = fsx::Fs::new(PathBuf::from("/"), 0);
-    let user = run_user(&fs, caller.uid)?;
+    let (user, run_users) = run_user(&fs, caller.uid)?;
     let state = fs
         .open_private_dir(&cfg.state, false)
         .map_err(not_prepared)?;
@@ -175,7 +159,8 @@ pub(crate) fn run(cfg: &Config, caller: &Caller) -> Result<Ended, Refusal> {
     };
 
     let (ticket, list) = read_input(caller.input)?;
-    let ticket = ReadTicket::verify(&ticket, &key, now_unix()?).map_err(|e| Refusal(e.reason()))?;
+    let now = helper::now_unix().map_err(not_prepared)?;
+    let ticket = ReadTicket::verify(&ticket, &key, now).map_err(|e| Refusal(e.reason()))?;
     if list.len() as u64 != ticket.list_size
         || Sha384::digest(&list).as_slice() != ticket.list_sha384
     {
@@ -212,6 +197,7 @@ pub(crate) fn run(cfg: &Config, caller: &Caller) -> Result<Ended, Refusal> {
         &fs,
         &host_reads,
         &served.via_docker,
+        &|uid| run_users.iter().any(|u| u.owns(uid)),
         &mounts(&fs)?,
         &cfg.layers,
     )?;
@@ -278,8 +264,8 @@ fn mounts(fs: &fsx::Fs) -> Result<Mounts, Refusal> {
         .ok_or(Refusal(reason::HOST_UNREADABLE))
 }
 
-/// The run user that called.
-fn run_user(fs: &fsx::Fs, uid: Option<u32>) -> Result<RunIds, Refusal> {
+/// The run user that called, and every run user of the host.
+fn run_user(fs: &fsx::Fs, uid: Option<u32>) -> Result<(RunIds, Vec<RunIds>), Refusal> {
     let text = |path: &str| -> Result<String, Refusal> {
         let bytes = fs
             .read_plain(Path::new(path), accounts::MAX_FILE)
@@ -294,11 +280,13 @@ fn run_user(fs: &fsx::Fs, uid: Option<u32>) -> Result<RunIds, Refusal> {
         crate::install::RUN_SHELL,
     )
     .map_err(not_prepared)?;
-    accounts
-        .run_ids()
-        .into_iter()
+    let all = accounts.run_ids();
+    let caller = all
+        .iter()
         .find(|u| Some(u.uid) == uid && u.uid != 0)
-        .ok_or(Refusal(reason::NOT_RUN_USER))
+        .cloned()
+        .ok_or(Refusal(reason::NOT_RUN_USER))?;
+    Ok((caller, all))
 }
 
 /// The definition of the read, and the hash of its text.
@@ -331,33 +319,34 @@ fn settle(
     ticket: &ReadTicket,
     list: &ProtectedList,
 ) -> Result<(OwnedFd, Vec<ProtectedList>), Refusal> {
-    let until = Instant::now() + LOCK_TIME;
-    let take = |dir: &Path, file: &Path, exclusive: bool| {
-        let left = until.saturating_duration_since(Instant::now());
-        lock::take(fs, dir, file, 0, exclusive, left).map_err(|r| Refusal(r.0))
+    // The helper's own lock is released at the end of this function: reads
+    // may run side by side.
+    let at = Places {
+        state_dir: &cfg.state,
+        state,
+        lock_dir: &cfg.lock_dir,
+        protected_lock: &cfg.protected_lock,
+        owner: 0,
     };
-    // The helper's own lock first, and only then the shared one: a call that
-    // waits for its turn does not keep `write-file` out meanwhile. It is
-    // released at the end of this function: reads may run side by side.
-    let _own = take(&cfg.state, &cfg.state.join("lock"), true)?;
-    let shared = take(&cfg.lock_dir, &cfg.protected_lock, false)?;
-
-    let now = clockfloor::advance(state, state, 0, now_unix()?).map_err(not_prepared)?;
-    if now >= ticket.expires {
-        return refuse(reason::TICKET_EXPIRED);
-    }
-    let subdir = |name: &str| {
-        fs.open_private_dir(&cfg.state.join(name), true)
-            .map_err(not_prepared)
-    };
-    let spent_dir = subdir("spent")?;
-    spent::prune(&spent_dir, now);
-    match spent::spend(&spent_dir, &ticket.ticket_id, ticket.expires) {
-        Ok(()) => {}
-        Err(spent::SpendError::Spent) => return refuse(reason::TICKET_SPENT),
-        Err(spent::SpendError::Failed) => return refuse(reason::STATE_FAILED),
-    }
-    let lists = subdir("lists")?;
+    let held = helper::lock_and_spend(
+        fs,
+        &at,
+        Instant::now() + LOCK_TIME,
+        &ticket.ticket_id,
+        ticket.expires,
+    )
+    .map_err(|stop| {
+        Refusal(match stop {
+            Stop::Lock(code) => code,
+            Stop::NotPrepared => reason::HOST_NOT_PREPARED,
+            Stop::Expired => reason::TICKET_EXPIRED,
+            Stop::Spent => reason::TICKET_SPENT,
+            Stop::StateFailed => reason::STATE_FAILED,
+        })
+    })?;
+    let lists = fs
+        .open_private_dir(&cfg.state.join("lists"), true)
+        .map_err(not_prepared)?;
     // An older list than the one held is not taken, as `ferrowarden-compose`
     // does it: the sender hears that the host works from another.
     match compose_list::adopt(&lists, &ticket.target, ticket.list_rev, list) {
@@ -369,5 +358,5 @@ fn settle(
         .into_iter()
         .map(|s| s.list)
         .collect();
-    Ok((shared, lists))
+    Ok((held.shared, lists))
 }

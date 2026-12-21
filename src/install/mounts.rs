@@ -409,16 +409,34 @@ struct Progress {
 /// it, and until when. A refusal of it is the answer of the whole search.
 pub(crate) type Ask<'a> = dyn FnMut(&Path, u32, Instant) -> Result<(), &'static str> + 'a;
 
+/// Whose runtimes are asked besides root's.
+#[derive(Clone, Copy)]
+pub(crate) struct Others<'a> {
+    /// Any other user's: for a file that more than root can read.
+    pub asked: bool,
+    /// The uids whose runtimes are never asked: those of the run users and
+    /// their containers, which reach nothing the run user cannot reach
+    /// itself.
+    pub never: &'a dyn Fn(u32) -> bool,
+}
+
+impl Others<'_> {
+    /// Whether a runtime served by `uid` is asked, when `trusted` is root.
+    fn ask(&self, uid: u32, trusted: u32) -> bool {
+        uid == trusted || (self.asked && !(self.never)(uid))
+    }
+}
+
 /// One socket found in `/proc/net/unix` or named by a daemon (see the module
-/// comment). `rootless`: one that another user than `trusted` serves is asked
-/// too. `docker`: it is a Docker-API socket whatever its name is.
+/// comment). `others`: whose sockets are asked besides those `trusted`
+/// serves. `docker`: it is a Docker-API socket whatever its name is.
 /// `via`: the operator said it runs only what a Docker-API runtime lists.
 #[allow(clippy::too_many_arguments)]
 fn check_found(
     path: &Path,
     ask: &mut Ask<'_>,
     trusted: u32,
-    rootless: bool,
+    others: Others<'_>,
     deadline: Instant,
     docker: bool,
     via: bool,
@@ -436,9 +454,9 @@ fn check_found(
             path.file_name().and_then(OsStr::to_str),
             Some("docker.sock" | "podman.sock")
         );
-    if served_by != trusted && !rootless {
+    if !others.ask(served_by, trusted) {
         // A rootless runtime of that user: its containers cannot read a file
-        // that only root can.
+        // that only root can, or nothing that user cannot reach itself.
         return Ok(());
     }
     if docker {
@@ -481,7 +499,10 @@ pub(super) fn check_all(
         via_docker,
         &mut |socket, by, until| check_docker(&mounts, socket, dest, by, until),
         peer,
-        group_install,
+        Others {
+            asked: group_install,
+            never: &|_| false,
+        },
     )
 }
 
@@ -500,7 +521,7 @@ fn check_sockets(
     via_docker: &[PathBuf],
     ask: &mut Ask<'_>,
     peer: u32,
-    rootless: bool,
+    others: Others<'_>,
 ) -> Result<(), &'static str> {
     let mut progress = Progress::default();
     let via = |p: &Path| via_docker.iter().any(|v| v == p);
@@ -534,7 +555,7 @@ fn check_sockets(
                 path,
                 ask,
                 peer,
-                rootless,
+                others,
                 deadline,
                 false,
                 via(path),
@@ -554,7 +575,7 @@ fn check_sockets(
                 &d.path,
                 ask,
                 peer,
-                rootless,
+                others,
                 deadline,
                 true,
                 false,
@@ -639,7 +660,7 @@ pub(super) fn ask_all(
     sockets: &[Socket],
     ask: &mut Ask<'_>,
     peer: u32,
-    rootless: bool,
+    others: Others<'_>,
     deadline: Instant,
 ) -> Result<(), &'static str> {
     let table = read_table(fs, places.net_unix)?;
@@ -650,6 +671,9 @@ pub(super) fn ask_all(
         places.daemon_json,
         &table,
         places.max_entries,
+        // Root's, as a socket root serves: a process any of whose uids is
+        // root's. Another user's as its sockets are.
+        &|uids| uids.contains(&peer) || (others.asked && !uids.iter().all(|u| (others.never)(*u))),
     )?;
     let stores = stores::find(
         fs,
@@ -672,7 +696,7 @@ pub(super) fn ask_all(
         places.via_docker,
         ask,
         peer,
-        rootless,
+        others,
     )
 }
 
@@ -695,7 +719,10 @@ pub(super) fn check(
         sockets,
         &mut |socket, by, until| check_docker(&mounts, socket, dest, by, until),
         peer,
-        group_install,
+        Others {
+            asked: group_install,
+            never: &|_| false,
+        },
         deadline,
     )
 }

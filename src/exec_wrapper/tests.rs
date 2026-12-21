@@ -6204,7 +6204,11 @@ touch "$d/finished"; echo ok"#,
     #[test]
     fn the_helper_leaves_sigterm_at_its_default_and_unblocked() {
         let main = include_str!("../bin/ferrowarden-compose.rs");
-        assert!(main.contains("install::arm_deadline(compose::run::CALL_MAX_SECS)"));
+        assert!(main.contains(
+            "install::start::harden(\"ferrowarden-compose\", compose::run::CALL_MAX_SECS)"
+        ));
+        let start = include_str!("../install/start.rs");
+        assert!(start.contains("super::arm_deadline(max_secs)?;"));
         let install = include_str!("../install/mod.rs");
         assert!(install.contains("for sig in [libc::SIGALRM, libc::SIGTERM]"));
         assert!(install.contains("libc::SIG_DFL"));
@@ -6590,9 +6594,9 @@ mod root_read {
             Config::fixed().read_helper,
             Path::new("/usr/local/sbin/ferrowarden-read")
         );
-        // As for the Compose helper: `arm_deadline` sets SIGTERM to its
-        // default and unblocks it.
+        // As for the Compose helper: `harden` calls `arm_deadline`, which
+        // sets SIGTERM to its default and unblocks it.
         let main = include_str!("../bin/ferrowarden-read.rs");
-        assert!(main.contains("install::arm_deadline(run::CALL_MAX_SECS)"));
+        assert!(main.contains("install::start::harden(\"ferrowarden-read\", run::CALL_MAX_SECS)"));
     }
 }

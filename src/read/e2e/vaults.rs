@@ -22,13 +22,28 @@ struct Program(Child);
 
 impl Program {
     fn start(name: &str) -> Self {
+        Self::start_as("root", name)
+    }
+
+    /// Started by the account `user`.
+    fn start_as(user: &str, name: &str) -> Self {
         let path = format!("/srv/bin/{name}");
-        sh(&format!("mkdir -p /srv/bin && cp -f {ATTACK} {path}"));
-        let child = Command::new(path)
-            .arg("sleep")
+        sh(&format!(
+            "mkdir -p /srv/bin && cp -f {ATTACK} {path} && chmod 0755 /srv/bin {path}"
+        ));
+        let child = Command::new("setpriv")
+            .args(["--reuid", user, "--regid", user, "--clear-groups"])
+            .args([path.as_str(), "sleep"])
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
+        // Until it runs as itself, it is `setpriv`.
+        let comm = format!("/proc/{}/comm", child.id());
+        let until = Instant::now() + Duration::from_secs(10);
+        while std::fs::read_to_string(&comm).unwrap_or_default() != format!("{name}\n") {
+            assert!(Instant::now() < until, "the program did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         Self(child)
     }
 }
@@ -80,6 +95,15 @@ fn e2e_a_vault_outside_a_container_is_named_by_root() {
         assert!(lab.without(&[]).ran(), "{name}: two lines for two");
         drop((one, two));
     }
+    // A run user's program of that name does not count: it would let the
+    // agent stop every read. Another account's does, whoever it is.
+    let _ = std::fs::remove_file(HOST_READS);
+    let run_users = Program::start_as(RUN_USER, "vault");
+    assert!(lab.without(&[]).ran(), "a run user's");
+    let someone = Program::start_as("fwapp", "vault");
+    assert_eq!(lab.without(&[]).refused(), Some(reason::VAULT_NOT_NAMED));
+    drop((run_users, someone));
+
     // A file that is not root's alone, or not understood.
     host_reads("service vault\n");
     assert_eq!(lab.without(&[]).refused(), Some(reason::HOST_NOT_PREPARED));

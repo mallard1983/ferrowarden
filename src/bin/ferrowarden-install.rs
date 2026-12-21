@@ -51,38 +51,15 @@ fn finish(result: &Result<(), install::Refusal>) -> std::process::ExitCode {
 
 #[cfg(target_os = "linux")]
 fn main() -> std::process::ExitCode {
-    use std::io::Write as _;
-
     // The hard limit comes before anything else, even before stdin is read.
-    // Whatever is wrong with it, nothing goes on without it.
-    let internal: Result<(), install::Refusal> = Err(install::Refusal(install::reason::INTERNAL));
-    if install::arm_deadline(install::INSTALL_MAX_SECS).is_err() {
-        return finish(&internal);
-    }
     // What is in memory is a file's content and must not be dumped, and the
-    // files this makes are no one's but the owner's until it says otherwise.
-    // If the process cannot be made non-dumpable, or core files cannot be
-    // switched off, the content could end up in one: refuse without reading
-    // stdin. (Not tested beyond compiling: the calls cannot be made to fail
-    // from a test, and they have no other effect to look at here.)
-    // SAFETY: plain calls with constant arguments; the rlimit is a local.
-    let protected = unsafe {
-        let dump = libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
-        let none = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        let core = libc::setrlimit(libc::RLIMIT_CORE, &none);
-        libc::umask(0o077);
-        dump == 0 && core == 0
-    };
-    if !protected {
+    // files this makes are no one's but the owner's until it says otherwise
+    // (`src/install/start.rs`). If any of it cannot be done, refuse without
+    // reading stdin.
+    let internal: Result<(), install::Refusal> = Err(install::Refusal(install::reason::INTERNAL));
+    if install::start::harden("ferrowarden-install", install::INSTALL_MAX_SECS).is_err() {
         return finish(&internal);
     }
-    // A panic says nothing of what it was doing.
-    std::panic::set_hook(Box::new(|_| {
-        let _ = std::io::stderr().write_all(b"ferrowarden-install: internal error\n");
-    }));
 
     let extra_args = std::env::args_os().count().saturating_sub(1);
     let cfg = install::Config::fixed();
