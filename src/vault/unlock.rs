@@ -17,7 +17,9 @@ pub fn read_password_file(path: &std::path::Path) -> FerroResult<Zeroizing<Strin
 
     // Trim trailing newlines only — preserve any intentional whitespace in the
     // password. The same rule as every other secret file (config::secrets).
-    let password = crate::config::secrets::strip_line_end(&raw).to_string();
+    // Checked on the borrowed text, so a refused file leaves no copy; the one
+    // copy is made in a wiped string.
+    let password = crate::config::secrets::strip_line_end(&raw);
 
     if password.is_empty() {
         return Err(FerroError::Config("Unlock file is empty".to_string()));
@@ -30,7 +32,7 @@ pub fn read_password_file(path: &std::path::Path) -> FerroResult<Zeroizing<Strin
         ));
     }
 
-    Ok(Zeroizing::new(password))
+    Ok(Zeroizing::new(password.to_string()))
 }
 
 #[cfg(test)]
