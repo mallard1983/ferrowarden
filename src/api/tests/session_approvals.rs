@@ -499,7 +499,8 @@ async fn a_session_only_request_approved_while_it_waits_passes_unless_its_source
             s.edit_item("write_login", |e| e.id = "another_item".to_string())
                 .await;
         }
-        let _ = s.approve(&view.id, Some(r#"{"minutes":10}"#)).await;
+        let (st, body) = s.approve(&view.id, Some(r#"{"minutes":10}"#)).await;
+        assert_eq!(st, StatusCode::OK, "replace={replace}: {body}");
         let (st, body) = held.await.unwrap();
         if replace {
             assert_ne!(st, StatusCode::OK, "{body}");
@@ -541,6 +542,38 @@ async fn a_session_made_from_a_session_inherits_the_same_approval() {
 }
 
 // ── One-shot approval ────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_cap_zero_approval_does_not_cover_another_item_put_under_the_name_and_is_kept() {
+    let s = setup(|_| {}).await;
+    let view = s.held(s.login("write_once")).await;
+    assert!(view.is_one_shot());
+    let (st, body) = s.approve(&view.id, None).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let hits = s.up.hits();
+
+    // Another item now has the name: the identical request is a new
+    // question, and nothing is sent.
+    s.edit_item("write_once", |e| e.id = "id_other".to_string())
+        .await;
+    let again = s.held(s.login("write_once")).await;
+    assert_ne!(again.id, view.id);
+    assert_eq!(s.up.hits(), hits, "nothing was sent");
+
+    // The approval for the first item was not used up by that request: with
+    // the first item back, the identical request goes through on it.
+    s.edit_item("write_once", |e| e.id = "id_write_once".to_string())
+        .await;
+    let (st, body) = s.send(s.login("write_once")).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(s.up.hits(), hits + 1);
+    let forwards = events_of(&s.state, "forward");
+    assert_eq!(
+        forwards[0]["ferrowarden"]["details"]["approval_id"],
+        view.id.as_str(),
+        "the first approval"
+    );
+}
 
 #[tokio::test]
 async fn an_item_with_a_cap_of_zero_is_approved_one_request_at_a_time() {

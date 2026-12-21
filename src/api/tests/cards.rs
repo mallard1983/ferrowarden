@@ -1103,11 +1103,13 @@ async fn an_approval_does_not_cover_another_card_put_under_the_same_name() {
 
     // Another card now has the name.
     let base = s.up.base();
-    s.state
+    let first = s
+        .state
         .credentials
         .write()
         .await
-        .insert("Visa".into(), vec![CredentialEntry::card("c9", &[&base])]);
+        .insert("Visa".into(), vec![CredentialEntry::card("c9", &[&base])])
+        .unwrap();
     let vault = fake(&s.state);
     vault.set_value("c9", "number", &random_card_number());
     vault.set_value("c9", "code", &random_card_code());
@@ -1119,6 +1121,22 @@ async fn an_approval_does_not_cover_another_card_put_under_the_same_name() {
     assert_ne!(resp["approval_id"].as_str().unwrap(), id);
     assert_eq!(s.up.hits(), 0, "nothing was sent");
     assert_eq!(vault.value_reads(), 0, "no value was read");
+
+    // The approval for c1 was not used up: with c1 back under the name, the
+    // identical request goes through on it.
+    s.state
+        .credentials
+        .write()
+        .await
+        .insert("Visa".into(), first);
+    let (st, resp) = fwd(&s.app, &token, s.pay()).await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    assert_eq!(s.requests_with_card().len(), 1);
+    assert_eq!(
+        forward_events(&s)[0]["ferrowarden"]["details"]["approval_id"],
+        id.as_str(),
+        "the approval for c1"
+    );
 }
 
 #[test]

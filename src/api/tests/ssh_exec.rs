@@ -2951,8 +2951,16 @@ async fn a_grant_for_a_target_key_and_a_placeholder_of_its_label_keeps_both_item
             ("registry_rw:username".to_string(), "k9".to_string()),
         ]
     );
+    // Through the gate on the grant, on to the run (which stops at the key):
+    // the answer every later request that the grant covers must give too.
     let (status, j) = exec(&s, cmd.clone()).await;
-    assert_ne!(j["code"], "approval_pending", "{status} {j}");
+    let baseline = (status, j["code"].clone());
+    assert_eq!(baseline, (PASSED, json!(PASSED_CODE)), "{j}");
+    let passed_on_the_grant = |s: &Setup| {
+        let events = events_of(&s.state, "ssh_exec");
+        details(&events[0])["approval_result"] == "granted_by_grant"
+    };
+    assert!(passed_on_the_grant(&s));
 
     // Either item replaced under its name: the grant does not cover it.
     for (name, new_id) in [
@@ -2965,7 +2973,8 @@ async fn a_grant_for_a_target_key_and_a_placeholder_of_its_label_keeps_both_item
         let (status, j) = s.decide_with(&id, r#"{"minutes":5}"#).await;
         assert_eq!(status, StatusCode::OK, "{j}");
         let (status, j) = exec(&s, cmd.clone()).await;
-        assert_ne!(j["code"], "approval_pending", "{name}: {status} {j}");
+        assert_eq!((status, j["code"].clone()), baseline, "{name}: {j}");
+        assert!(passed_on_the_grant(&s), "{name}");
     }
 }
 
