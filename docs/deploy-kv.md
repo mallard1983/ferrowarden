@@ -366,8 +366,9 @@ docker volume rm "${vol}-restore"
 # The restored journal is kept apart; the next start makes a new one.
 docker run --rm -e j="$journal" -v "$vol:/data" -v /backup-keys:/out alpine \
   sh -c 'if [ -d "/data/$j" ]; then mv "/data/$j" "/out/audit-restored-$(date +%Y%m%d%H%M%S)"; fi'
-)
+# Started only when every step above worked.
 docker compose up -d
+)
 ```
 
 ### Backups and the store
