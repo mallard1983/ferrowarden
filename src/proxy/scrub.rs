@@ -271,20 +271,63 @@ struct Span {
 /// `aaaaa`), so that no part of a second one is left. One that overlaps the
 /// last makes it longer: a text of one repeated character holds as many places
 /// as characters, and they are one span.
+///
+/// In linear time: the fast search finds a place, and from there the
+/// Knuth-Morris-Pratt automaton goes on while a part of the needle is matched
+/// (a search started again one byte on would check a long needle again at
+/// every place). Where nothing is matched, the fast search takes over again.
 fn places(text: &[u8], needle: &[u8], form: usize) -> Vec<Span> {
+    let m = needle.len();
     let mut found: Vec<Span> = Vec::new();
+    if m == 0 {
+        return found;
+    }
+    let mut note = |start: usize, end: usize| match found.last_mut() {
+        Some(last) if start < last.end => last.end = end,
+        _ => found.push(Span { start, end, form }),
+    };
     let finder = memchr::memmem::Finder::new(needle);
+    let mut border: Option<Vec<usize>> = None;
     let mut from = 0;
     while let Some(at) = finder.find(&text[from..]) {
         let start = from + at;
-        let end = start + needle.len();
-        match found.last_mut() {
-            Some(last) if start < last.end => last.end = end,
-            _ => found.push(Span { start, end, form }),
+        let mut i = start + m;
+        note(start, i);
+        let border = border.get_or_insert_with(|| borders(needle));
+        let mut q = border[m - 1];
+        while q > 0 && i < text.len() {
+            while q > 0 && text[i] != needle[q] {
+                q = border[q - 1];
+            }
+            if text[i] == needle[q] {
+                q += 1;
+            }
+            i += 1;
+            if q == m {
+                note(i - m, i);
+                q = border[m - 1];
+            }
         }
-        from = start + 1;
+        from = i;
     }
     found
+}
+
+/// For each prefix of `needle`, the length of its longest proper prefix that
+/// is also its suffix.
+fn borders(needle: &[u8]) -> Vec<usize> {
+    let mut border = vec![0; needle.len()];
+    let mut k = 0;
+    for i in 1..needle.len() {
+        while k > 0 && needle[i] != needle[k] {
+            k = border[k - 1];
+        }
+        if needle[i] == needle[k] {
+            k += 1;
+        }
+        border[i] = k;
+    }
+    border
 }
 
 /// Two lists of spans, each in order and without overlaps, as one such list:

@@ -732,3 +732,45 @@ fn places_that_overlap_are_joined_as_they_are_found() {
     assert_eq!(spans.len(), 1);
     assert_eq!((spans[0].start, spans[0].end), (0, 100_000));
 }
+
+/// Places found by the linear search are the places there are: each start of
+/// a short needle in made-up texts, checked against a plain search.
+#[test]
+fn places_are_every_start_of_the_needle() {
+    let texts: [&[u8]; 5] = [
+        b"abababab",
+        b"aabaabaaab",
+        b"xyzabcabcabx",
+        b"aaaa",
+        b"abcab",
+    ];
+    let needles: [&[u8]; 5] = [b"abab", b"aab", b"abcab", b"a", b"aaa"];
+    for text in texts {
+        for needle in needles {
+            let mut want: Vec<(usize, usize)> = Vec::new();
+            for s in (0..=text.len().saturating_sub(needle.len()))
+                .filter(|&s| text[s..].starts_with(needle))
+            {
+                let e = s + needle.len();
+                match want.last_mut() {
+                    Some(last) if s < last.1 => last.1 = e,
+                    _ => want.push((s, e)),
+                }
+            }
+            let got: Vec<(usize, usize)> = places(text, needle, 0)
+                .iter()
+                .map(|s| (s.start, s.end))
+                .collect();
+            assert_eq!(got, want, "{:?} in {:?}", needle, text);
+        }
+    }
+}
+
+/// A long needle of one repeated character in a longer text of it: one
+/// span, found without checking the needle again at every place.
+#[test]
+fn a_long_repeated_needle_is_found_once_across_the_text() {
+    let spans = places(&b"a".repeat(1 << 20), &b"a".repeat(1 << 19), 0);
+    assert_eq!(spans.len(), 1);
+    assert_eq!((spans[0].start, spans[0].end), (0, 1 << 20));
+}
