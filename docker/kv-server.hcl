@@ -19,8 +19,10 @@ storage "raft" {
 
 listener "tcp" {
   address       = "0.0.0.0:8200"
-  tls_cert_file = "/pki/vaultwarden.crt"
-  tls_key_file  = "/pki/vaultwarden.key"
+  # vaultwarden.pem (the vaultwarden-tls volume) holds the certificate, then
+  # its key: the one file is both.
+  tls_cert_file = "/tls/vaultwarden.pem"
+  tls_key_file  = "/tls/vaultwarden.pem"
 }
 
 api_addr     = "https://kv-server:8200"

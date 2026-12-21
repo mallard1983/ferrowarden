@@ -2171,6 +2171,92 @@ fn the_documented_early_renewal_keeps_the_old_ca_in_the_bundle() {
     );
 }
 
+/// The state after the documented planned renewal (docs/operations.md, case 1)
+/// run while a next CA was waiting: `ca.crt` moved to `ca-previous.crt`,
+/// `ca.crt` and `ca.key` removed, `ca-next.*` left as they were. Returns the
+/// directories, the configuration and the waiting next CA's two files.
+fn renewed_by_hand_with_a_waiting_next_ca() -> (Dirs, PkiConfig, Vec<u8>, Vec<u8>) {
+    let (d, c) = after_prepare();
+    assert!(exists(&d, "ca-next.published"));
+    let (next_crt, next_key) = (read(&d, "ca-next.crt"), read(&d, "ca-next.key"));
+    fs::copy(d.pki.join("ca.crt"), d.pki.join("ca-previous.crt")).unwrap();
+    fs::remove_file(d.pki.join("ca.crt")).unwrap();
+    fs::remove_file(d.pki.join("ca.key")).unwrap();
+    (d, c, next_crt, next_key)
+}
+
+#[test]
+fn a_next_ca_left_from_before_the_ca_was_made_again_is_removed() {
+    let (d, c, stale_crt, _) = renewed_by_hand_with_a_waiting_next_ca();
+    let old_ca = der_of(&read(&d, "ca-previous.crt"));
+    let stale = der_of(&stale_crt);
+
+    // The new CA is made a day after the next CA was; the next CA ends a day
+    // before it, so it is removed, with its publication record.
+    let log = run_logged(&c, before_end(299)).unwrap();
+    assert!(
+        log.contains("not worth switching to") && log.contains("so it is removed"),
+        "{log}"
+    );
+    assert!(!exists(&d, "ca-next.crt") && !exists(&d, "ca-next.key"));
+    assert!(!exists(&d, "ca-next.published"));
+    let ca = current_ca(&d);
+    let certs = published(&d);
+    assert_eq!(certs.len(), 2);
+    assert_eq!(certs[0].as_ref(), ca.der.as_ref());
+    assert_eq!(certs[1].as_ref(), old_ca.as_ref());
+    assert!(!certs.iter().any(|c| c.as_ref() == stale.as_ref()));
+    let settled = snapshot(&d);
+    run_logged(&c, before_end(290)).unwrap();
+    assert_eq!(snapshot(&d), settled, "the next run changes nothing");
+
+    // The new CA is renewed as usual: a new next CA in its own renewal window,
+    // and a switch to it that leaves years, not days.
+    let new_end = ca.parts.not_after;
+    let at = |days_before: i64| {
+        UNIX_EPOCH + Duration::from_secs((new_end - days_before * 86_400) as u64)
+    };
+    let log = run_logged(&c, at(300)).unwrap();
+    assert!(log.contains("Created the next CA"), "{log}");
+    let next = next_ca(&d);
+    assert_ne!(next.der.as_ref(), stale.as_ref());
+    assert!(next.parts.not_after > new_end + secs_i64(CA_RENEW_WITHIN));
+    let log = run_logged(&c, at(60)).unwrap();
+    assert!(log.contains("Switching to the next CA"), "{log}");
+    let switched = current_ca(&d);
+    assert_eq!(switched.der.as_ref(), next.der.as_ref());
+    let certs = published(&d);
+    assert_eq!(certs[0].as_ref(), next.der.as_ref());
+    assert_eq!(certs[1].as_ref(), ca.der.as_ref());
+    assert!(!certs.iter().any(|c| c.as_ref() == stale.as_ref()));
+}
+
+#[test]
+fn an_expired_next_ca_left_from_before_the_ca_was_made_again_is_removed_not_an_error() {
+    // The waiting next CA is put back after the new CA was made, and the run
+    // comes only once it has expired: it is removed, not an error that stops
+    // every run.
+    let (d, c, stale_crt, stale_key) = renewed_by_hand_with_a_waiting_next_ca();
+    run_logged(&c, before_end(299)).unwrap();
+    fs::write(d.pki.join("ca-next.crt"), &stale_crt).unwrap();
+    fs::write(d.pki.join("ca-next.key"), &stale_key).unwrap();
+    let stale_end = not_after(&stale_crt);
+    let now = UNIX_EPOCH + Duration::from_secs((stale_end + 3600) as u64);
+    assert!(
+        secs(now) < current_ca(&d).parts.not_after,
+        "the new CA is still valid"
+    );
+    let log = run_logged(&c, now).unwrap();
+    assert!(log.contains("not worth switching to"), "{log}");
+    assert!(
+        !exists(&d, "ca-next.crt") || next_ca(&d).der.as_ref() != der_of(&stale_crt).as_ref(),
+        "the stale next CA is gone"
+    );
+    assert!(!published(&d)
+        .iter()
+        .any(|c| c.as_ref() == der_of(&stale_crt).as_ref()));
+}
+
 #[test]
 fn a_new_ca_never_shares_a_name_with_a_ca_in_its_bundle() {
     let taken = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();

@@ -679,6 +679,10 @@ fn the_services_and_volumes_that_hold_the_secrets_are_labelled() {
             "docker-compose.test-tls.yml",
             include_str!("../../../../docker-compose.test-tls.yml"),
         ),
+        (
+            "examples/kv/docker-compose.yml",
+            include_str!("../../../../examples/kv/docker-compose.yml"),
+        ),
     ] {
         let doc: serde_norway::Value = serde_norway::from_str(text).unwrap();
         let mut labelled = 0;

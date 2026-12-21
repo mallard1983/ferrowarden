@@ -566,7 +566,7 @@ services:
       ferrowarden.protected: "true"
     restart: unless-stopped
     entrypoint: ["/bin/sh", "/kv/entrypoint.sh"]
-    # The volume and the certificate are root's; nothing else is needed.
+    # The volume and the certificate's key are root's; nothing else is needed.
     user: "0"
     read_only: true
     cap_drop:
@@ -579,7 +579,10 @@ services:
       - ./docker/kv-server-entrypoint.sh:/kv/entrypoint.sh:ro
       - ./docker/kv-server.hcl:/kv/config.hcl:ro
       - kv-server-data:/kv/data
-      - internal-pki:/pki:ro
+      # The server certificate and its key (vaultwarden.pem) and the published
+      # CA bundle: never internal-pki, which holds the CA keys.
+      - vaultwarden-tls:/tls:ro
+      - internal-ca-public:/ca-public:ro
     depends_on:
       internal-certs:
         condition: service_completed_successfully
@@ -588,7 +591,7 @@ services:
     healthcheck:
       test:
         - "CMD-SHELL"
-        - "b=$$(command -v bao || command -v vault); \"$$b\" status -address=https://kv-server:8200 -ca-cert=/pki/ca.crt >/dev/null 2>&1; [ $$? -ne 1 ]"
+        - "b=$$(command -v bao || command -v vault); \"$$b\" status -address=https://kv-server:8200 -ca-cert=/ca-public/ca.crt >/dev/null 2>&1; [ $$? -ne 1 ]"
       interval: 3s
       timeout: 5s
       retries: 20
@@ -676,7 +679,8 @@ services:
       - ./docker/kv-setup.sh:/kv/setup.sh:ro
       - ./secrets-test:/secrets
       - kv-seed:/kvseed:ro
-      - internal-pki:/pki:ro
+      # The published CA bundle only (KV_CA_FILE's default).
+      - internal-ca-public:/ca-public:ro
     environment:
       KV_ADDR: "https://kv-server:8200"
       SECRETS_DIR: "/secrets"
@@ -822,12 +826,13 @@ services:
     environment:
       MOCK_API_PORT: "7777"
       # HTTPS for the card tests, with the internal certificate (its SANs
-      # include mock-api). The test stack's throwaway PKI, read-only.
+      # include mock-api). vaultwarden.pem holds the certificate, then its key:
+      # the one file is both. Read-only, and never internal-pki (the CA keys).
       MOCK_API_TLS_PORT: "7443"
-      MOCK_API_TLS_CERT: "/pki/vaultwarden.crt"
-      MOCK_API_TLS_KEY: "/pki/vaultwarden.key"
+      MOCK_API_TLS_CERT: "/tls/vaultwarden.pem"
+      MOCK_API_TLS_KEY: "/tls/vaultwarden.pem"
     volumes:
-      - internal-pki:/pki:ro
+      - vaultwarden-tls:/tls:ro
     depends_on:
       internal-certs:
         condition: service_completed_successfully
@@ -931,10 +936,11 @@ services:
       - -s3
       - -s3.port=0
       - -s3.port.https=9000
-      - -s3.cert.file=/pki/vaultwarden.crt
-      - -s3.key.file=/pki/vaultwarden.key
+      # vaultwarden.pem holds the certificate, then its key: the one file is both.
+      - -s3.cert.file=/tls/vaultwarden.pem
+      - -s3.key.file=/tls/vaultwarden.pem
       - -s3.config=/etc/seaweedfs/s3.json
-    # Root, because the certificate's key (in internal-pki) is root's, like
+    # Root, because the certificate's key (in vaultwarden-tls) is root's, like
     # mock-api and kv-server; DAC_OVERRIDE, because the data directory belongs
     # to the image's own user and every other capability is dropped.
     user: "0"
@@ -946,7 +952,10 @@ services:
       - "no-new-privileges:true"
     volumes:
       - seaweedfs-data:/data
-      - internal-pki:/pki:ro
+      # The server certificate and its key, and the published CA bundle for the
+      # health check: never internal-pki, which holds the CA keys.
+      - vaultwarden-tls:/tls:ro
+      - internal-ca-public:/ca-public:ro
       - ./secrets-test/archive_s3.json:/etc/seaweedfs/s3.json:ro
     depends_on:
       internal-certs:
@@ -954,7 +963,7 @@ services:
     # Up when the S3 port answers over verified TLS (an unauthenticated
     # request gets an HTTP error, which is an answer).
     healthcheck:
-      test: ["CMD-SHELL", "curl -s -o /dev/null --cacert /pki/ca.crt https://seaweedfs:9000/"]
+      test: ["CMD-SHELL", "curl -s -o /dev/null --cacert /ca-public/ca.crt https://seaweedfs:9000/"]
       interval: 3s
       timeout: 5s
       retries: 30
@@ -1137,8 +1146,10 @@ services:
     volumes:
       - ./docker/setup-entrypoint.sh:/setup-entrypoint.sh:ro
       - ./secrets-test:/secrets
-      - internal-pki:/pki:ro
+      # The published CA bundle only, never internal-pki (the CA keys).
+      - internal-ca-public:/ca-public:ro
     environment:
+      NODE_EXTRA_CA_CERTS: "/ca-public/ca.crt"
       BW_SERVER_URL: "https://vaultwarden"
       SETUP_EMAIL: "${SETUP_EMAIL:-admin@ferrowarden.test}"
       SETUP_MASTER_PASSWORD: "${SETUP_MASTER_PASSWORD:-ferrowarden-test-master-pw}"
@@ -1181,10 +1192,12 @@ services:
       - ./tests/seed/credentials.json:/seed/credentials.json:ro
       # The item whose collection hides passwords from the test account.
       - ./tests/seed/hidden.json:/seed/hidden.json:ro
-      - internal-pki:/pki:ro
+      # The published CA bundle only, never internal-pki (the CA keys).
+      - internal-ca-public:/ca-public:ro
     secrets:
       - bw_master_password
     environment:
+      NODE_EXTRA_CA_CERTS: "/ca-public/ca.crt"
       BW_SERVER_URL: "https://vaultwarden"
       SETUP_EMAIL: "${SETUP_EMAIL:-admin@ferrowarden.test}"
       HIDDEN_OWNER_EMAIL: "${HIDDEN_OWNER_EMAIL:-org-owner@ferrowarden.test}"
@@ -1222,10 +1235,12 @@ services:
       dockerfile: setup.Dockerfile
     entrypoint: ["node", "/usr/local/share/ferrowarden/bw-read-item.js"]
     volumes:
-      - internal-pki:/pki:ro
+      # The published CA bundle only, never internal-pki (the CA keys).
+      - internal-ca-public:/ca-public:ro
     secrets:
       - bw_master_password
     environment:
+      NODE_EXTRA_CA_CERTS: "/ca-public/ca.crt"
       BW_SERVER_URL: "https://vaultwarden"
       SETUP_EMAIL: "${SETUP_EMAIL:-admin@ferrowarden.test}"
       # The master password, read from the secret file by the script.
@@ -1260,7 +1275,8 @@ volumes:
   internal-pki:
   # Public CA certificate only (see internal-certs); mounted into ferrowarden.
   internal-ca-public:
-  # The Vaultwarden certificate and its key only (see internal-certs), for traefik.
+  # The Vaultwarden certificate and its key only (see internal-certs), for
+  # traefik, and for kv-server, mock-api and seaweedfs, which serve the same one.
   vaultwarden-tls:
   ferrowarden-keys:
     labels:

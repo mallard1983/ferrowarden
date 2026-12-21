@@ -173,7 +173,11 @@ networks:
 # ── Volumes ──────────────────────────────────────────────────────────────────
 volumes:
   # Agent key hashes, approvers and the id key. Allows them to survive restarts.
+  # Labelled like the other shipped volumes: on a host where agents run
+  # commands over SSH, the wrapper counts it as protected (docs/ssh-security.md).
   ferrowarden-data:
+    labels:
+      ferrowarden.protected: "true"
 
 # ── Secrets ──────────────────────────────────────────────────────────────────
 # Create these files before running docker compose up (docs/deploy-kv.md):

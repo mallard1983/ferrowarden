@@ -45,7 +45,7 @@
 #      (mode 600, one `name password otpauth-link-or-dash` line per account;
 #      kept as they are on a rerun while the server still has them) and the
 #      method ID to kv_ui_mfa_method. Never printed.
-#   8. Copies the CA's public certificate to $SECRETS_DIR/kv_ca.crt, for the
+#   8. Copies the published CA bundle to $SECRETS_DIR/kv_ca.crt, for the
 #      tests that call the server from the host.
 #
 # How a credential is handled: the CLI reads the root token from the
@@ -58,14 +58,15 @@
 #
 # Environment:
 #   KV_ADDR      the server (default https://kv-server:8200)
-#   KV_CA_FILE   the CA its certificate is signed by (default /pki/ca.crt)
+#   KV_CA_FILE   the CA bundle its certificate is signed by (default
+#                /ca-public/ca.crt, the internal-ca-public volume)
 #   SECRETS_DIR  where the files go (default /secrets)
 #   KV_SEED_DIR  the output of kv-seed-prep (default /kvseed)
 #   KV_MAX_WAIT  seconds to wait for the server (default 90)
 set -eu
 
 addr=${KV_ADDR:-https://kv-server:8200}
-ca_file=${KV_CA_FILE:-/pki/ca.crt}
+ca_file=${KV_CA_FILE:-/ca-public/ca.crt}
 secrets=${SECRETS_DIR:-/secrets}
 seed=${KV_SEED_DIR:-/kvseed}
 max_wait=${KV_MAX_WAIT:-90}

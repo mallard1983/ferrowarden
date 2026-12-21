@@ -14,9 +14,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         wget \
     && rm -rf /var/lib/apt/lists/*
 
-# Trust the internal CA (mounted from the internal-pki volume at /pki) for all
-# Node.js HTTPS calls: bw-register.js, bw-apikey.js and the seeders. If the
-# file is absent Node logs a warning and continues with the system CAs.
+# Trust the internal CA for all Node.js HTTPS calls: bw-register.js,
+# bw-apikey.js and the seeders. The default is for scripts/ci-deploy-check.sh,
+# which mounts the internal-pki volume at /pki; docker-compose.test.yml mounts
+# the published bundle (internal-ca-public) at /ca-public and points
+# NODE_EXTRA_CA_CERTS there. If the file is absent Node logs a warning and
+# continues with the system CAs.
 ENV NODE_EXTRA_CA_CERTS=/pki/ca.crt
 
 # Helper scripts live in /usr/local/share/ferrowarden (world-readable), not in

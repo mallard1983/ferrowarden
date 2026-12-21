@@ -106,9 +106,9 @@ pub enum Subtree {
     Dns(String),
     /// An iPAddress: an address and a mask of the same length (4 or 16 bytes).
     Ip { addr: Vec<u8>, mask: Vec<u8> },
-    /// Another name form (its GeneralName tag byte), which constrains names
-    /// of that form only: none that `internal-certs` issues.
-    Other(u8),
+    /// Another name form, which constrains names of that form only: none
+    /// that `internal-certs` issues.
+    Other,
 }
 
 /// The NameConstraints extension of a CA certificate.
@@ -291,7 +291,6 @@ fn subject_entries(name: &Tlv<'_>) -> Result<Vec<NameEntry>, String> {
     Ok(out)
 }
 
-/// Read the issuer, subject and subject key identifier of a DER certificate.
 /// Only the validity of a DER certificate: `(not_before, not_after)` in Unix
 /// seconds. Unlike [`parse_cert`] it does not read the names, so any
 /// certificate whose dates can be read reports them (a subject with a
@@ -324,6 +323,9 @@ pub fn parse_validity(der: &[u8]) -> Result<(i64, i64), String> {
     }
 }
 
+/// Read the parts of a DER certificate that `internal-certs` uses
+/// ([`CertParts`]): the issuer and subject, the subject key identifier, the
+/// public key, the DNS names, the validity and the name constraints.
 pub fn parse_cert(der: &[u8]) -> Result<CertParts, String> {
     let bad = || "not a readable X.509 certificate".to_string();
     let (cert, _) = read_tlv(der).ok_or_else(bad)?;
@@ -478,7 +480,7 @@ pub fn read_name_constraints(value: &[u8]) -> Result<NameConstraints, String> {
                     }
                     _ => return Err(bad()),
                 },
-                other => Subtree::Other(other),
+                _ => Subtree::Other,
             });
         }
     }

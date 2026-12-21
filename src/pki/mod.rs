@@ -757,16 +757,18 @@ pub fn run(config: &PkiConfig, clock: &dyn Fn() -> SystemTime, log: &mut dyn Wri
 
     let mut ca = load_ca(&paths.ca_crt, &paths.ca_key)?;
     discard_interrupted_prepare(&paths, log)?;
-    let mut next = load_next_ca(&paths, now_s, config.algorithm)?;
+    let mut next = load_next_ca(&paths, now_s, config, &ca)?;
 
     // A next CA that cannot replace the current one as configured has signed
     // nothing: it is removed. That is one with another algorithm than the
-    // configured one (an older release made it, or the setting changed), or
-    // one whose name constraints do not permit every configured name (the
-    // names changed again since it was made). A new one is made below only
-    // when one is due, by the same rule as for any CA, so a run that died
-    // after the removals and the next run end in the same state as one that
-    // did not.
+    // configured one (an older release made it, or the setting changed), one
+    // whose name constraints do not permit every configured name (the names
+    // changed again since it was made), or one that does not outlive the
+    // current CA by more than `CA_RENEW_WITHIN` (`outlives_current`: one left
+    // from before the current CA was made again). A new one is made below
+    // only when one is due, by the same rule as for any CA, so a run that
+    // died after the removals and the next run end in the same state as one
+    // that did not.
     //
     // Except when replacing it would leave clients too little time: a next CA
     // whose only fault is its names, that is in the published bundle and that
@@ -791,25 +793,33 @@ pub fn run(config: &PkiConfig, clock: &dyn Fn() -> SystemTime, log: &mut dyn Wri
             ));
         }
         let missing = config.not_permitted_by(&n.parts);
-        if missing.is_empty() {
-            return None;
+        if !missing.is_empty() {
+            let current_missing = config.not_permitted_by(&ca.parts);
+            if !(now_s + secs_i64(SWITCH_AFTER_PUBLISHED) > latest_switch(&ca)
+                && is_published(&config.ca_public_dir, &n.der)
+                && missing.iter().all(|m| current_missing.contains(m))
+                && constraints::permits(
+                    n.parts.name_constraints.as_ref(),
+                    &San::Dns(config.hostname.clone()),
+                ))
+            {
+                return Some(format!(
+                    "does not permit {} (its name constraints were set from the names configured when it was made)",
+                    missing.join(", ")
+                ));
+            }
         }
-        let current_missing = config.not_permitted_by(&ca.parts);
-        if now_s + secs_i64(SWITCH_AFTER_PUBLISHED) > latest_switch(&ca)
-            && is_published(&config.ca_public_dir, &n.der)
-            && missing.iter().all(|m| current_missing.contains(m))
-            && constraints::permits(
-                n.parts.name_constraints.as_ref(),
-                &San::Dns(config.hostname.clone()),
-            )
-        {
-            kept_without = missing;
-            return None;
+        if !outlives_current(config, &ca, n) {
+            return Some(format!(
+                "ends on {}, not more than {} days after the current CA {}, which ends on {}, so it is not worth switching to (it was made before the current CA, as when ca.crt and ca.key are removed to make a new CA, or for an algorithm or names that are no longer configured)",
+                date(n.parts.not_after),
+                CA_RENEW_WITHIN.as_secs() / 86_400,
+                ca_name(&ca.parts),
+                date(ca.parts.not_after)
+            ));
         }
-        Some(format!(
-            "does not permit {} (its name constraints were set from the names configured when it was made)",
-            missing.join(", ")
-        ))
+        kept_without = missing;
+        None
     });
     if let Some(n) = next.as_ref().filter(|_| !kept_without.is_empty()) {
         say(
@@ -1381,9 +1391,10 @@ fn discard_interrupted_prepare(paths: &Paths, log: &mut dyn Write) -> Result<()>
 /// The next CA, if there is one. One file of the pair missing, a key that is
 /// not the certificate's key, or a next CA with the configured algorithm that
 /// has expired is an error that says how to recover: it is never replaced
-/// silently. An expired next CA with another algorithm is returned, so that
-/// `run` removes it like any next CA with the wrong algorithm.
-fn load_next_ca(paths: &Paths, now_s: i64, algorithm: CertAlgorithm) -> Result<Option<Ca>> {
+/// silently. An expired next CA with another algorithm, or one that does not
+/// outlive the current CA `ca` (`outlives_current`), is returned, so that
+/// `run` removes it like any other next CA unfit to replace `ca`.
+fn load_next_ca(paths: &Paths, now_s: i64, config: &PkiConfig, ca: &Ca) -> Result<Option<Ca>> {
     let crt_present = paths
         .next_crt
         .try_exists()
@@ -1396,7 +1407,10 @@ fn load_next_ca(paths: &Paths, now_s: i64, algorithm: CertAlgorithm) -> Result<O
         (false, false) => Ok(None),
         (true, true) => {
             let next = load_ca_with(&paths.next_crt, &paths.next_key, NEXT_CA_RESTART)?;
-            if next.parts.not_after <= now_s && next.key.algorithm() == algorithm.key_algorithm() {
+            if next.parts.not_after <= now_s
+                && next.key.algorithm() == config.algorithm.key_algorithm()
+                && outlives_current(config, ca, &next)
+            {
                 bail!(
                     "the next CA {} expired on {}, so it cannot replace the current CA and nothing was changed; {}",
                     ca_name(&next.parts),
@@ -1629,6 +1643,21 @@ fn replaces_early(config: &PkiConfig, ca: &Ca, next: Option<&Ca>) -> bool {
             n.key.algorithm() == config.algorithm.key_algorithm()
                 && config.not_permitted_by(&n.parts).is_empty()
         })
+}
+
+/// Whether the next CA `next` is worth switching to for its lifetime: it ends
+/// more than `CA_RENEW_WITHIN` after the current CA `ca`, so it is not due for
+/// renewal itself when it takes over. A next CA made for `ca` always is (it is
+/// made when `ca` has a year or less left, and lasts `CA_VALIDITY`); one left
+/// from before `ca` was made (`ca.crt` and `ca.key` removed to make a new CA,
+/// with `ca-next.*` still there) is not, and would otherwise sit in the bundle
+/// until it expired before the switch window (every run then stops) or took
+/// over with little time left. A next CA that replaces `ca` early, for its
+/// algorithm or names (`replaces_early`), is switched to for those, whatever
+/// it outlives: one made soon after `ca` ends little later than `ca` does.
+fn outlives_current(config: &PkiConfig, ca: &Ca, next: &Ca) -> bool {
+    replaces_early(config, ca, Some(next))
+        || next.parts.not_after > ca.parts.not_after.saturating_add(secs_i64(CA_RENEW_WITHIN))
 }
 
 /// The first run on or after which the current CA is switched out for a next
@@ -2530,8 +2559,8 @@ pub fn ca_bundle_status(pem: &[u8], now: SystemTime) -> Option<CaBundleStatus> {
     })
 }
 
-/// [`ca_bundle_status`] of the file at `path`; `None` when `path` is empty or
-/// the file cannot be read.
+/// What `vault.ca_file` held when Ferrowarden started (see
+/// [`record_startup_ca_status`]).
 static STARTUP_CA_STATUS: std::sync::OnceLock<Option<CaBundleStatus>> = std::sync::OnceLock::new();
 
 /// Record what `vault.ca_file` held when Ferrowarden started: the bundle it
@@ -2547,6 +2576,8 @@ pub fn startup_ca_status() -> Option<CaBundleStatus> {
     STARTUP_CA_STATUS.get().cloned().flatten()
 }
 
+/// [`ca_bundle_status`] of the file at `path`; `None` when `path` is empty or
+/// the file cannot be read.
 pub fn ca_file_status(path: &str, now: SystemTime) -> Option<CaBundleStatus> {
     let path = path.trim();
     if path.is_empty() {

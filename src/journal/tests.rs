@@ -955,3 +955,26 @@ async fn a_process_killed_before_the_streams_event_lost_nothing_of_the_journal()
     );
     assert_eq!(verify_chain(&dir.path().join("audit")), Ok(()));
 }
+
+#[test]
+fn a_segment_whose_open_record_failed_is_started_again_under_its_name() {
+    // The roll after a seal fails at the new segment's `open` record, so the
+    // writer holds a handle on that empty file. The next roll starts the
+    // segment again under the same name: the file is removed and made anew,
+    // which must work on every platform, also while a handle was open on it.
+    let dir = tempfile::tempdir().unwrap();
+    let (mut writer, _) = Writer::open(dir.path()).unwrap();
+    writer.write_record(Kind::Event, None, None, None).unwrap();
+    writer.seal().unwrap();
+    writer.fail = true;
+    assert!(writer.rotate().is_err());
+    assert_eq!(
+        segment_paths(dir.path()).len(),
+        2,
+        "the new segment's file is there"
+    );
+    writer.fail = false;
+    writer.seal().unwrap();
+    assert_eq!(kinds(dir.path()), ["open", "event", "seal", "open", "seal"]);
+    assert_eq!(verify_chain(dir.path()), Ok(()));
+}
