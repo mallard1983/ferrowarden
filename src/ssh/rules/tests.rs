@@ -1410,6 +1410,8 @@ fn a_protected_path_curl_would_read_is_refused() {
         "f=</opt/stacks/a/.env",
         "f=@/opt/stacks/a/.env;type=text/plain",
         r#"f=@"/opt/stacks/a;b/.env";type=text/plain"#,
+        r#"f=@"/opt/stacks/a\";b/.env";type=text/plain"#,
+        r#"f=@"/opt/stacks/a\\b/.env""#,
         "f=@\"/opt/stacks/a/.env\"",
         "f=@\"/opt/stacks/a/.env\";filename=x",
         "f=@/tmp/x,/opt/stacks/a/.env;type=text/plain",
@@ -1430,6 +1432,8 @@ fn a_protected_path_curl_would_read_is_refused() {
         "git@example.com:a/b.git",
         "HEAD@{1}",
         "/srv/a@b/x",
+        // A backslash in quotes is not an escaped quote (jq's `\(...)`).
+        r#""\(.name) \\ x""#,
     ] {
         assert!(!hits(&p, &[arg]), "{arg}");
     }
