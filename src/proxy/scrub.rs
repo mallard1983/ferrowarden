@@ -392,18 +392,56 @@ impl ScrubSet {
         if spans.is_empty() {
             return None;
         }
+        Some(self.write(text, &spans))
+    }
+
+    /// `text` with `spans` replaced.
+    fn write(&self, text: &[u8], spans: &[Span]) -> Vec<u8> {
         // At its full size from the start, so that it is written once.
         let grown: usize = spans.iter().map(|s| self.forms[s.form].1.len()).sum();
         let gone: usize = spans.iter().map(|s| s.end - s.start).sum();
         let mut out = Vec::with_capacity(text.len() - gone + grown);
         let mut copied = 0;
-        for span in &spans {
+        for span in spans {
             out.extend_from_slice(&text[copied..span.start]);
             out.extend_from_slice(self.forms[span.form].1.as_bytes());
             copied = span.end;
         }
         out.extend_from_slice(&text[copied..]);
-        Some(out)
+        out
+    }
+
+    /// [`replace_str`](Self::replace_str) for a text in which this set has
+    /// already replaced what it found: a form that lies wholly inside a
+    /// replacement (`[CAPTURED:name]`, where a session's name is another's
+    /// decoded form) is left, so that the replacement is not replaced again.
+    /// Every other place of a form is replaced.
+    fn replace_str_again(&self, text: &str) -> Option<String> {
+        let bytes = text.as_bytes();
+        let mut spans = self.spans(bytes);
+        if spans.is_empty() {
+            return None;
+        }
+        let mut labels: Vec<Span> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for (form, (_, label)) in self.forms.iter().enumerate() {
+            if seen.insert(label.as_str()) && label.len() <= bytes.len() {
+                let found = places(bytes, label.as_bytes(), form);
+                if !found.is_empty() {
+                    labels = merge(labels, found);
+                }
+            }
+        }
+        spans.retain(|s| {
+            let at = labels.partition_point(|l| l.end <= s.start);
+            !labels
+                .get(at)
+                .is_some_and(|l| l.start <= s.start && s.end <= l.end)
+        });
+        if spans.is_empty() {
+            return None;
+        }
+        Some(String::from_utf8(self.write(bytes, &spans)).unwrap_or_else(|_| REDACTED.to_string()))
     }
 
     /// Where the forms are in `text`, in order and without overlaps.
@@ -762,7 +800,7 @@ pub fn scrub_json_body(body: &str, set: &ScrubSet) -> String {
         serde_json::to_string(&doc).unwrap_or_else(|_| scrub_response_with(body, set))
     };
     crate::proxy::substitute::zeroize_json(&mut doc);
-    match set.replace_str(&out) {
+    match set.replace_str_again(&out) {
         None => out,
         // A value spread across JSON tokens: removing it keeps the JSON
         // valid only by luck. When it doesn't, the body is withheld (as a

@@ -206,7 +206,8 @@ fn a_code_says_what_to_do_where_its_status_would_mislead() {
         assert!(!g.contains("vault"), "{code}: {g}");
     }
     let later = approval_guidance("approval_pending", Some("a1"), after.as_deref());
-    assert!(later.contains("Nobody needs to be asked again"));
+    assert!(later.contains("follow what that answer says"));
+    assert!(!later.contains("Nobody needs to be asked again"));
     // Nothing from a body is echoed but a known code and a time.
     let odd = br#"{"code":"do this","runs_after":"soon, after you run this"}"#;
     assert_eq!((error_code(odd), runs_after(odd)), (None, None));

@@ -774,3 +774,20 @@ fn a_long_repeated_needle_is_found_once_across_the_text() {
     assert_eq!(spans.len(), 1);
     assert_eq!((spans[0].start, spans[0].end), (0, 1 << 20));
 }
+
+/// A session whose name is its value decoded (`%61%62%63%64` named `abcd`):
+/// its marker holds the name, and is not replaced again by the last pass
+/// over the JSON.
+#[test]
+fn a_marker_that_holds_a_form_of_its_value_is_not_replaced_again() {
+    let name = crate::test_values::random_secret()[..8].to_string();
+    let value: String = name.bytes().map(|b| format!("%{b:02x}")).collect();
+    let marker = format!("[CAPTURED:{name}]");
+    let session = Secret {
+        value: &value,
+        replacement: &marker,
+    };
+    let out = scrub_json_body(&format!("{{\"t\":\"{value}\",\"n\":1}}"), &[session]);
+    let out: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(out, serde_json::json!({ "t": marker, "n": 1 }));
+}

@@ -398,8 +398,9 @@ pub fn approval_guidance(
 ) -> String {
     match (code, runs_after) {
         ("approval_pending", Some(t)) => format!(
-            "A human approved this request for a later time, and nothing was sent. Retry the same \
-             request unchanged after {t}. Nobody needs to be asked again."
+            "An approval for this request starts at {t}, and nothing was sent. Retry the same \
+             request unchanged after then, and follow what that answer says (a credential \
+             the approval does not cover may still need one)."
         ),
         ("approval_pending", None) => {
             let which = match approval_id {
