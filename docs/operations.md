@@ -852,7 +852,10 @@ for vol in vaultwarden-data ferrowarden-keys internal-pki; do
   fi
   # Into a volume of its own first: an archive that can't be read whole stops here,
   # with the volume as it was.
-  docker volume rm "ferrowarden_${vol}-restore" 2>/dev/null || true
+  # One left by an earlier run is removed; one that can't be stops the restore.
+  if docker volume inspect "ferrowarden_${vol}-restore" >/dev/null 2>&1; then
+    docker volume rm "ferrowarden_${vol}-restore"
+  fi
   docker volume create "ferrowarden_${vol}-restore"
   docker run --rm -v "ferrowarden_${vol}-restore:/data" -v "$from:/backup" alpine \
     tar xzpf "/backup/${vol}.tar.gz" --numeric-owner -C /data
