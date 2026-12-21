@@ -104,7 +104,8 @@ pub const KEY_SSH_PUBLIC: &str = "public_key";
 /// The key that makes secret ids unguessable: 32 bytes from the operating
 /// system's random generator, wiped when dropped, never printed.
 ///
-/// An id is a keyed hash of a name, so that someone who reads the event log
+/// An id is a keyed hash of a name (and, once the metadata is read, of when
+/// the secret was made: [`item_id`]), so that someone who reads the event log
 /// cannot confirm that `hr/payroll` exists by hashing guesses: paths are
 /// low-entropy, and an unkeyed hash of one is a dictionary oracle.
 pub struct IdKey(Zeroizing<[u8; 32]>);
@@ -188,18 +189,36 @@ impl IdKey {
     }
 }
 
-/// The opaque id of a secret: `kv_` and 16 hex digits of the HMAC-SHA-384 of
-/// its name (the path under the prefix) under the instance key. The same
-/// secret has the same id in every sync, and, with a keys file, in every run,
-/// so a `vault_sync` event can say *which* secrets were left out without
-/// saying what they are called: a path is a name, and names never go into
-/// events. An operator finds the secret behind an id with
-/// `GET /v1/admin/vault/excluded`.
+/// The opaque id of a name whose secret could not be told apart from another
+/// at that path: `kv_` and 16 hex digits of the HMAC-SHA-384 of the name (the
+/// path under the prefix) under the instance key. It is the id of what the
+/// sync leaves out before it has read a secret's metadata (a folder, an
+/// invalid name, a secret over the limits, metadata it may not read or cannot
+/// parse). With a keys file it is the same in every run, so a `vault_sync`
+/// event can say *which* names were left out without saying what they are
+/// called: a path is a name, and names never go into events. An operator
+/// finds the secret behind an id with `GET /v1/admin/vault/excluded`.
 pub fn secret_id(key: &IdKey, name: &str) -> String {
+    keyed_id(key, &[name.as_bytes()])
+}
+
+/// The id of a secret whose metadata was read: the keyed hash of its name
+/// **and** the top-level `created_time` of its metadata (the time the secret
+/// was made), with a NUL between them (a name never holds one). The id stays
+/// the same across the secret's versions; a secret whose metadata was deleted
+/// and that was written again at the same path is a new item, with a new id,
+/// so nothing given to the old one (a time grant, a session) covers it.
+pub fn item_id(key: &IdKey, name: &str, created: &str) -> String {
+    keyed_id(key, &[name.as_bytes(), b"\0", created.as_bytes()])
+}
+
+fn keyed_id(key: &IdKey, parts: &[&[u8]]) -> String {
     use hmac::{Hmac, KeyInit, Mac};
     let mut mac = <Hmac<Sha384> as KeyInit>::new_from_slice(&key.0[..])
         .expect("HMAC takes a key of any length");
-    mac.update(name.as_bytes());
+    for part in parts {
+        mac.update(part);
+    }
     let digest = mac.finalize().into_bytes();
     let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
     format!("kv_{hex}")
@@ -537,6 +556,9 @@ struct LiveMeta {
     /// The version the answer is about.
     #[serde(default)]
     version: Option<u64>,
+    /// When that version was written.
+    #[serde(default)]
+    created_time: Option<String>,
 }
 
 fn live_meta<'de, D: Deserializer<'de>>(d: D) -> Result<Option<LiveMeta>, D::Error> {
@@ -573,6 +595,7 @@ pub enum DataError {
 
 /// The data, and the `custom_metadata` the answer carried: `None` when it
 /// had no `metadata` at all, an empty map when its `custom_metadata` was null.
+#[cfg(test)]
 type Parsed<V> = (BTreeMap<String, V>, Option<BTreeMap<String, String>>);
 
 /// The data (as the map type `M`) and the `metadata` member of an answer.
@@ -587,6 +610,7 @@ where
     Ok((data, envelope.data.metadata))
 }
 
+#[cfg(test)]
 fn parse_data<V>(body: &[u8]) -> Result<Parsed<V>, DataError>
 where
     V: for<'de> Deserialize<'de>,
@@ -668,12 +692,32 @@ pub fn parse_values(body: &[u8]) -> Result<BTreeMap<String, Value>, DataError> {
     parse_data::<Value>(body).map(|(data, _)| data)
 }
 
+/// What the `metadata` member of a data answer says about the version read.
+pub struct LiveSeen {
+    /// The secret's live settings (an empty map when `custom_metadata` was
+    /// null).
+    pub custom: BTreeMap<String, String>,
+    /// The version number and when it was written, when the answer gives
+    /// both: what tells that this is the version the sync saw.
+    pub stamp: Option<(u64, String)>,
+}
+
 /// The keys and the values of a secret's data, the text in `Zeroizing`
-/// strings, with the `custom_metadata` of the version just read (the secret's
-/// live settings), when the answer carries it. For one request: the caller
-/// takes what it needs and drops the rest.
-pub fn parse_values_live(body: &[u8]) -> Result<Parsed<Value>, DataError> {
-    parse_data::<Value>(body)
+/// strings, with what the answer's `metadata` says (the secret's live
+/// settings, the version), when the answer carries it. For one request: the
+/// caller takes what it needs and drops the rest.
+pub fn parse_values_live(
+    body: &[u8],
+) -> Result<(BTreeMap<String, Value>, Option<LiveSeen>), DataError> {
+    let (data, meta) = parse_envelope::<Keyed<Value>>(body)?;
+    let seen = meta.map(|m| LiveSeen {
+        custom: m.custom_metadata.unwrap_or_default(),
+        stamp: match (m.version, m.created_time) {
+            (Some(v), Some(t)) if !t.is_empty() => Some((v, t)),
+            _ => None,
+        },
+    });
+    Ok((data.0, seen))
 }
 
 /// One value of a secret's data, kept as it came so that it can be written

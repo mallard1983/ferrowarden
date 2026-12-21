@@ -102,15 +102,31 @@ struct Cached {
     /// without this a secret edited from an SSH key to a login would be
     /// listed with no values until its data next changed.
     ssh_key: bool,
+    /// When the secret was made (the metadata's top-level `created_time`): a
+    /// secret made again at the same path is another secret, and its data is
+    /// read again even if its version and update time look the same.
+    created: String,
     mapping: Mapping,
+}
+
+/// What the sync saw of one secret it offers: its name (the path under the
+/// prefix), when it was made, and its current version with the time that
+/// version was written. A read by id checks it is still that secret.
+#[derive(Clone)]
+struct Known {
+    name: String,
+    created: String,
+    version: u64,
+    version_created: String,
 }
 
 /// Everything held while unlocked.
 struct Unlocked {
     /// What the rest of Ferrowarden sees.
     meta: CredentialMap,
-    /// Secret id to its name (the path under the prefix).
-    paths: HashMap<String, String>,
+    /// Secret id to its name (the path under the prefix) and what tells that
+    /// secret apart from one made again at the same path.
+    paths: HashMap<String, Known>,
     cache: HashMap<String, Cached>,
     last_sync: Option<DateTime<Utc>>,
     /// Exclusions of the last sync as they were reported, so that an
@@ -340,10 +356,19 @@ impl KvVault {
         self.inner.maintain().await;
     }
 
-    /// The id this backend gives a secret of this name.
+    /// The id this backend gives a name whose secret it could not tell
+    /// apart (left out before its metadata was read: a folder, an invalid
+    /// name, a secret over the limits, metadata it may not read or parse).
     #[cfg(test)]
-    pub(crate) fn id_for(&self, name: &str) -> String {
+    pub(crate) fn name_id(&self, name: &str) -> String {
         map::secret_id(&self.inner.id_key, name)
+    }
+
+    /// The id this backend gives the secret of this name that was made at
+    /// `created` (its metadata's top-level `created_time`).
+    #[cfg(test)]
+    pub(crate) fn item_id(&self, name: &str, created: &str) -> String {
+        map::item_id(&self.inner.id_key, name, created)
     }
 
     /// The token held now (tests compare it with what the mock issued).
@@ -950,12 +975,8 @@ impl Inner {
         };
         out.report = report;
         for name in names {
-            let id = map::secret_id(&self.id_key, &name);
-            if out.paths.contains_key(&id) {
-                // The same id for two names: not a thing to guess about.
-                out.report.add_named(reason::INVALID_PATH, &id, &name);
-                continue;
-            }
+            // Until the metadata is read, the name is all there is to go by.
+            let name_id = map::secret_id(&self.id_key, &name);
             let path = format!("{}{name}", self.prefix);
             let path = path.as_str();
             let metadata = match self
@@ -966,15 +987,30 @@ impl Inner {
                 // Gone since it was listed.
                 Err(Fail::Api(ApiError::NotFound)) => continue,
                 Err(Fail::Api(ApiError::Forbidden)) => {
-                    out.report.add_named(reason::UNREADABLE, &id, &name);
+                    out.report.add_named(reason::UNREADABLE, &name_id, &name);
                     continue;
                 }
                 Err(Fail::Api(ApiError::BadResponse)) => {
-                    out.report.add_named(reason::MALFORMED_METADATA, &id, &name);
+                    out.report
+                        .add_named(reason::MALFORMED_METADATA, &name_id, &name);
                     continue;
                 }
                 Err(e) => return Err(e.into()),
             };
+            // When the secret was made tells it apart from one made again at
+            // the same path. An answer without it does not say which secret
+            // this is: not a thing to guess about.
+            if metadata.created_time.trim().is_empty() {
+                out.report
+                    .add_named(reason::MALFORMED_METADATA, &name_id, &name);
+                continue;
+            }
+            let id = map::item_id(&self.id_key, &name, &metadata.created_time);
+            if out.paths.contains_key(&id) {
+                // The same id for two secrets: not a thing to guess about.
+                out.report.add_named(reason::INVALID_PATH, &id, &name);
+                continue;
+            }
             let created = match map::version_of(&metadata, self.clock.utc_now()) {
                 Err(code) => {
                     out.report.add_named(code, &id, &name);
@@ -1040,10 +1076,22 @@ impl Inner {
                     version: metadata.current_version,
                     updated: metadata.updated_time.clone(),
                     ssh_key: reserved.ssh_key,
+                    created: metadata.created_time.clone(),
                     mapping,
                 },
             );
-            out.paths.insert(id, name.clone());
+            out.paths.insert(
+                id,
+                Known {
+                    name: name.clone(),
+                    created: metadata.created_time.clone(),
+                    version: metadata.current_version,
+                    version_created: metadata
+                        .current()
+                        .map(|v| v.created_time.clone())
+                        .unwrap_or_default(),
+                },
+            );
             out.meta.entry(name).or_default().push(entry);
         }
         Ok(out)
@@ -1082,7 +1130,7 @@ impl Inner {
         label: &str,
         ssh_key: bool,
     ) -> FerroResult<(BTreeMap<String, Value>, ItemAccess)> {
-        let (name, served_ssh) = match &*self.state.read().await {
+        let (known, served_ssh) = match &*self.state.read().await {
             State::Locked => return Err(FerroError::VaultLocked),
             State::Unlocked(u) => (
                 u.paths.get(id).cloned(),
@@ -1094,8 +1142,8 @@ impl Inner {
         if served_ssh != Some(ssh_key) {
             return Err(FerroError::CredentialNotFound(label.to_string()));
         }
-        let name = name.ok_or_else(|| FerroError::CredentialNotFound(label.to_string()))?;
-        let path = format!("{}{name}", self.prefix);
+        let known = known.ok_or_else(|| FerroError::CredentialNotFound(label.to_string()))?;
+        let path = format!("{}{}", self.prefix, known.name);
         let mount = self.mount.as_str();
         let body = match self
             .authed(|t| {
@@ -1121,7 +1169,7 @@ impl Inner {
             Err(map::DataError::Malformed) => return Err(unreadable("malformed_data")),
         };
         let access = self
-            .check_unchanged(id, label, &path, live, ssh_key)
+            .check_unchanged(id, label, &path, &known, live, ssh_key)
             .await?;
         Ok((values, access))
     }
@@ -1154,12 +1202,19 @@ impl Inner {
     }
 
     /// The binding and the approval setting that were checked for this
-    /// request are the ones in the store **now**. The data answer carries the
-    /// version's `custom_metadata`; an answer that does not is followed by a
-    /// read of the metadata. A difference (a host removed from
-    /// `ferrowarden_uris`, approval switched on, a setting that no longer
-    /// parses) refuses the request before any value leaves, and starts a
-    /// refresh through the caller.
+    /// request are the ones in the store **now**, and the secret read is the
+    /// one the sync gave this id. The data answer carries the version's
+    /// `custom_metadata`, its number and when it was written; an answer that
+    /// does not, or one of another version than the sync saw, is followed by
+    /// a read of the metadata, whose `created_time` must be the one the sync
+    /// saw (a secret deleted and made again at the same path since is another
+    /// item). The metadata is read after the data, so a secret made again
+    /// before the data was read shows a new time. The version the sync saw,
+    /// with the time it was written, is that secret's: a secret made again
+    /// later writes its versions later. A difference (the secret made again,
+    /// a host removed from `ferrowarden_uris`, approval switched on, a setting
+    /// that no longer parses) refuses the request before any value leaves,
+    /// and starts a refresh through the caller.
     ///
     /// The kind is checked against what **this read asked for** (`ssh_key`:
     /// an SSH read, or an ordinary one), not against the listing, which a
@@ -1168,23 +1223,57 @@ impl Inner {
     /// is not, so private-key text cannot reach the field mapper by a race.
     ///
     /// Returns the approval setting of the live metadata.
+    /// [`check_unchanged`](Self::check_unchanged) of a data answer without
+    /// its metadata, against what the last sync saw of `id`.
+    #[cfg(test)]
+    pub(crate) async fn check_unchanged_synced(
+        &self,
+        id: &str,
+        label: &str,
+        path: &str,
+        ssh_key: bool,
+    ) -> FerroResult<ItemAccess> {
+        let known = match &*self.state.read().await {
+            State::Locked => return Err(FerroError::VaultLocked),
+            State::Unlocked(u) => u.paths.get(id).cloned(),
+        }
+        .ok_or_else(|| FerroError::CredentialNotFound(label.to_string()))?;
+        self.check_unchanged(id, label, path, &known, None, ssh_key)
+            .await
+    }
+
     async fn check_unchanged(
         &self,
         id: &str,
         label: &str,
         path: &str,
-        live: Option<BTreeMap<String, String>>,
+        known: &Known,
+        live: Option<map::LiveSeen>,
         ssh_key: bool,
     ) -> FerroResult<ItemAccess> {
+        let synced_version = |seen: &map::LiveSeen| {
+            seen.stamp
+                .as_ref()
+                .is_some_and(|(v, t)| *v == known.version && *t == known.version_created)
+        };
         let live = match live {
-            Some(live) => live,
-            None => {
+            Some(seen) if synced_version(&seen) => seen.custom,
+            _ => {
                 let mount = self.mount.as_str();
                 match self
                     .authed(|t| async move { self.api.metadata(&t, mount, path).await })
                     .await
                 {
-                    Ok(meta) => meta.custom_metadata.unwrap_or_default(),
+                    Ok(meta) if meta.created_time == known.created => {
+                        meta.custom_metadata.unwrap_or_default()
+                    }
+                    Ok(_) => {
+                        tracing::warn!(
+                            reason = "secret_made_again",
+                            "A KV secret was deleted and made again at its path since the last sync: it is another item, and the request is refused"
+                        );
+                        return Err(FerroError::CredentialChanged(label.to_string()));
+                    }
                     Err(Fail::Api(ApiError::NotFound)) => {
                         return Err(FerroError::CredentialNotFound(label.to_string()))
                     }
@@ -1252,13 +1341,15 @@ fn unreadable(code: &'static str) -> FerroError {
 }
 
 fn is_current(cached: &Cached, meta: &SecretMetadata) -> bool {
-    cached.version == meta.current_version && cached.updated == meta.updated_time
+    cached.version == meta.current_version
+        && cached.updated == meta.updated_time
+        && cached.created == meta.created_time
 }
 
 /// The result of one walk of the prefix.
 struct Walked {
     meta: CredentialMap,
-    paths: HashMap<String, String>,
+    paths: HashMap<String, Known>,
     cache: HashMap<String, Cached>,
     report: ExclusionReport,
     managed_items: usize,

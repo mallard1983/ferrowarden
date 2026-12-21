@@ -111,7 +111,7 @@ async fn a_create_writes_the_data_first_and_then_the_binding() {
     let mut new = new_login("github-bot", &pw);
     new.approval_required = true;
     let id = r.vault.create_login(new).await.unwrap();
-    assert_eq!(id, Some(r.vault.id_for("managed/github-bot")));
+    assert_eq!(id, Some(r.item_of("managed/github-bot")));
 
     let path = "agents/managed/github-bot";
     assert_eq!(
@@ -1107,6 +1107,44 @@ async fn a_secret_deleted_since_the_sync_is_gone() {
         .await
         .unwrap_err();
     assert!(matches!(err, FerroError::VaultItemGone), "{err:?}");
+}
+
+#[tokio::test]
+async fn a_secret_made_again_since_the_sync_is_not_rotated_under_the_old_id() {
+    let r = managed_rig_with(json!({"password": random_secret()})).await;
+    let id = r.id("managed/svc").await;
+    let theirs = json!({"password": random_secret()});
+    r.mock.remake(PATH, theirs.clone(), bound(API));
+    r.mock.with(|s| s.writes.clear());
+    let err = r
+        .vault
+        .rotate_start(&id, "managed/svc", random_secret().into())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, FerroError::VaultItemGone), "{err:?}");
+    assert!(writes(&r).is_empty(), "nothing was written");
+    assert_eq!(data_of(&r, PATH), theirs);
+    // After a sync the new secret has its own id, and that one rotates.
+    r.vault.sync().await.unwrap();
+    let new_id = r.id("managed/svc").await;
+    assert_ne!(new_id, id);
+    r.vault
+        .rotate_start(&new_id, "managed/svc", random_secret().into())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_create_answers_the_id_the_sync_then_lists() {
+    let r = managed_rig().await.synced().await;
+    let id = r
+        .vault
+        .create_login(new_login("github-bot", &random_secret()))
+        .await
+        .unwrap()
+        .expect("the id is known");
+    r.vault.sync().await.unwrap();
+    assert_eq!(r.id("managed/github-bot").await, id);
 }
 
 // ── Nothing leaks ─────────────────────────────────────────────────────────────

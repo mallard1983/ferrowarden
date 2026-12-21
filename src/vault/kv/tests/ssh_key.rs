@@ -270,7 +270,7 @@ async fn an_ordinary_read_is_refused_when_the_secret_became_an_ssh_key_mid_read(
     // Stable, ordinary: fine.
     r.vault
         .inner
-        .check_unchanged(&id, "k", path, None, false)
+        .check_unchanged_synced(&id, "k", path, false)
         .await
         .unwrap();
 
@@ -286,14 +286,14 @@ async fn an_ordinary_read_is_refused_when_the_secret_became_an_ssh_key_mid_read(
     assert!(matches!(
         r.vault
             .inner
-            .check_unchanged(&id, "k", path, None, false)
+            .check_unchanged_synced(&id, "k", path, false)
             .await,
         Err(FerroError::CredentialChanged(_))
     ));
     // ... and the SSH read of the same, stable now, goes through.
     r.vault
         .inner
-        .check_unchanged(&id, "k", path, None, true)
+        .check_unchanged_synced(&id, "k", path, true)
         .await
         .unwrap();
 }
@@ -318,13 +318,13 @@ async fn an_ssh_read_is_refused_when_the_secret_stopped_being_an_ssh_key_mid_rea
     assert!(matches!(
         r.vault
             .inner
-            .check_unchanged(&id, "k", "agents/k", None, true)
+            .check_unchanged_synced(&id, "k", "agents/k", true)
             .await,
         Err(FerroError::CredentialChanged(_))
     ));
     r.vault
         .inner
-        .check_unchanged(&id, "k", "agents/k", None, false)
+        .check_unchanged_synced(&id, "k", "agents/k", false)
         .await
         .unwrap();
 }
@@ -444,7 +444,7 @@ async fn an_ordinary_read_is_refused_when_the_served_view_became_ssh_only_but_li
     assert!(matches!(
         r.vault
             .inner
-            .check_unchanged(&id, "k", "agents/k", None, false)
+            .check_unchanged_synced(&id, "k", "agents/k", false)
             .await,
         Err(FerroError::CredentialChanged(_))
     ));

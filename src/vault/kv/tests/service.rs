@@ -231,7 +231,7 @@ async fn the_operator_finds_an_excluded_secret_by_its_id_and_the_list_is_bounded
     for i in items {
         assert_eq!(i["reason"], "no_binding");
         assert!(i["id"].as_str().unwrap().starts_with("kv_"));
-        assert_eq!(i["id"], id_in(&state, i["name"].as_str().unwrap()));
+        assert_eq!(i["id"], id_in(&r, &state, i["name"].as_str().unwrap()));
     }
     // The ids of the event are the ids of the list, and the event has no name.
     let sync = &actions(&state, "vault_sync")[0]["ferrowarden"]["details"];
@@ -371,4 +371,90 @@ async fn until_changed(state: &crate::state::AppState) {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("the cache was not refreshed within five seconds");
+}
+
+/// Approve `id` through the admin API, as a fresh approver (a code works once
+/// per approver).
+async fn approve(app: &axum::Router, state: &crate::state::AppState, id: &str, minutes: u32) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let name = format!("kv-approver{}", NEXT.fetch_add(1, Ordering::Relaxed));
+    let enrolment = state
+        .approvers
+        .enrol_unbounded(&name, chrono::Utc::now())
+        .unwrap();
+    let code = crate::vault::totp::code(&enrolment.secret, crate::approvers::unix_now()).unwrap();
+    let body = format!(
+        r#"{{"approver":"{name}","code":"{}","minutes":{minutes}}}"#,
+        *code
+    );
+    let (status, answer) = call(
+        app,
+        "POST",
+        &format!("/v1/admin/approvals/{id}/approve"),
+        &ADMIN,
+        Some(&body),
+    )
+    .await;
+    assert_eq!(status, 200, "{answer}");
+}
+
+#[tokio::test]
+async fn a_grant_for_a_kv_secret_does_not_cover_one_made_again_at_its_path() {
+    let (upstream, seen) = echo_upstream().await;
+    let r = rig().await;
+    let approved = || {
+        json!({"ferrowarden_uris": format!("http://{upstream}"),
+            "ferrowarden_approval": "required"})
+    };
+    let old = random_secret();
+    r.mock
+        .put("agents/svc/api", json!({"password": old}), approved());
+    let state = state_with(
+        &r,
+        json!({"allow_private_targets": true, "allow_http_credentials": true,
+            "approval": {"wait_secs": 1, "pending_ttl_secs": 30}}),
+    );
+    crate::vault::refresh::unlock_from_file(&state, "file")
+        .await
+        .unwrap();
+    let app = crate::api::router(state.clone());
+    let (status, key) = call(
+        &app,
+        "POST",
+        "/v1/admin/keys",
+        &ADMIN,
+        Some(r#"{"name":"agent","credentials":["*"],"methods":["*"]}"#),
+    )
+    .await;
+    assert_eq!(status, 201);
+    let token = key["token"].as_str().unwrap().to_string();
+    let agent = [("x-agent-key", token.as_str())];
+    let body = format!(
+        r#"{{"request":{{"method":"GET","url":"http://{upstream}/x","headers":{{"Authorization":"Bearer {{{{vault:'svc/api'}}}}"}}}}}}"#
+    );
+
+    // Asked, approved for a while, and then let through.
+    let (status, held) = call(&app, "POST", "/v1/forward", &agent, Some(&body)).await;
+    assert_eq!(status, 403, "{held}");
+    assert_eq!(held["code"], "approval_pending");
+    approve(&app, &state, held["approval_id"].as_str().unwrap(), 30).await;
+    let (status, _) = call(&app, "POST", "/v1/forward", &agent, Some(&body)).await;
+    assert_eq!(status, 200, "the grant covers the secret");
+    assert_eq!(seen.lock().unwrap().as_slice(), [format!("Bearer {old}")]);
+
+    // The secret is deleted and made again at the same path, and a sync
+    // finds it: another item, which the grant does not cover.
+    let new = random_secret();
+    r.mock
+        .remake("agents/svc/api", json!({"password": new}), approved());
+    crate::vault::refresh::refresh_credentials(&state)
+        .await
+        .unwrap();
+    let (status, again) = call(&app, "POST", "/v1/forward", &agent, Some(&body)).await;
+    assert_eq!(status, 403, "{again}");
+    assert_eq!(again["code"], "approval_pending", "a new approval is asked");
+    assert_ne!(again["approval_id"], held["approval_id"]);
+    assert_eq!(seen.lock().unwrap().len(), 1, "nothing more was sent");
+    assert!(!events_text(&state).contains(new.as_str()));
 }

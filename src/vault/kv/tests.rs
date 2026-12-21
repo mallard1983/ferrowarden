@@ -110,6 +110,13 @@ impl Rig {
         self.listing().await.map[name][0].id.clone()
     }
 
+    /// The id of the secret `name` (under the prefix `agents/`) as it is in
+    /// the mock now: its name and when it was made.
+    fn item_of(&self, name: &str) -> String {
+        self.vault
+            .item_id(name, &self.mock.made(&format!("agents/{name}")))
+    }
+
     async fn value(&self, name: &str, which: Builtin) -> FerroResult<Zeroizing<String>> {
         let id = self.id(name).await;
         self.vault.get_value(which, &id, name).await
@@ -669,7 +676,7 @@ async fn the_first_sync_lists_the_secrets_under_the_prefix_by_their_path_below_i
     // hold "db" now and then.
     let hex = db.id.strip_prefix("kv_").unwrap_or_default();
     assert!(hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()));
-    assert_eq!(db.id, r.vault.id_for("db"));
+    assert_eq!(db.id, r.item_of("db"));
     assert_eq!(
         db.revision_date.unwrap().to_rfc3339(),
         "2026-11-01T10:00:00+00:00"
@@ -850,10 +857,14 @@ async fn a_secret_that_cannot_be_offered_is_left_out_with_its_reason_and_counted
         }
     }
     for n in names {
-        assert!(
-            report.ids.contains(&r.vault.id_for(n)),
-            "the id of {n} is reported"
-        );
+        // A secret whose metadata could not be read has the id of its name;
+        // the others the id of the secret (its name and when it was made).
+        let id = if n == "nometa" {
+            r.vault.name_id(n)
+        } else {
+            r.item_of(n)
+        };
+        assert!(report.ids.contains(&id), "the id of {n} is reported");
     }
     // A secret with no binding is not offered, and its data is not read.
     for n in [
@@ -890,7 +901,7 @@ async fn an_undeleted_secret_comes_back_and_a_deleted_one_goes() {
     assert_eq!(l.map.keys().collect::<Vec<_>>(), ["b"]);
     assert_eq!(l.excluded.unwrap().counts[map::reason::DELETED], 1);
     // The id of a secret that is gone answers "not found".
-    let gone = r.vault.id_for("a");
+    let gone = r.item_of("a");
     assert!(matches!(
         r.vault.get_value(Builtin::Password, &gone, "a").await,
         Err(FerroError::CredentialNotFound(_))
@@ -932,7 +943,7 @@ async fn folders_are_followed_and_the_bounds_are_reported() {
     );
     let report = l.excluded.unwrap();
     assert_eq!(report.counts[map::reason::TOO_DEEP], 1);
-    assert_eq!(report.ids, [vault.id_for("f1/f2/f3")]);
+    assert_eq!(report.ids, [vault.name_id("f1/f2/f3")]);
 
     // Too many secrets: the first ones, in name order, are read.
     let limits = Limits {
@@ -1284,6 +1295,12 @@ async fn a_secret_deleted_since_the_sync_is_not_found() {
     r.mock
         .put("agents/c", json!({"password": random_secret()}), bound(API));
     let r = r.synced().await;
+    let ids: std::collections::BTreeMap<&str, String> = [
+        ("a", r.id("a").await),
+        ("b", r.id("b").await),
+        ("c", r.id("c").await),
+    ]
+    .into();
     let deleted_at = deleted_an_hour_ago(&r.clock);
     r.mock.with(|s| {
         s.secrets.get_mut("agents/a").unwrap().deletion_time = deleted_at.clone();
@@ -1291,7 +1308,7 @@ async fn a_secret_deleted_since_the_sync_is_not_found() {
         s.secrets.remove("agents/c");
     });
     for n in ["a", "b", "c"] {
-        let id = r.vault.id_for(n);
+        let id = ids[n].clone();
         assert!(
             matches!(
                 r.vault.get_value(Builtin::Password, &id, n).await,
@@ -1315,6 +1332,139 @@ async fn a_secret_deleted_since_the_sync_is_not_found() {
         Err(FerroError::CredentialNotFound(_))
     ));
     assert_eq!(r.mock.log().len(), before);
+}
+
+// ── A secret made again is a new item ────────────────────────────────────────
+
+#[tokio::test]
+async fn a_new_version_keeps_the_id_and_a_secret_made_again_gets_a_new_one() {
+    let r = rig().await;
+    r.mock
+        .put("agents/a", json!({"password": random_secret()}), bound(API));
+    let r = r.synced().await;
+    let first = r.id("a").await;
+
+    // A new version is the same secret.
+    r.mock
+        .bump("agents/a", json!({"password": random_secret()}));
+    r.vault.sync().await.unwrap();
+    assert_eq!(r.id("a").await, first, "a new version is the same item");
+
+    // Deleted with its metadata and written again at the same path: another
+    // secret, with another id.
+    let new = random_secret();
+    r.mock
+        .remake("agents/a", json!({"password": new}), bound(API));
+    r.vault.sync().await.unwrap();
+    let second = r.id("a").await;
+    assert_ne!(second, first, "a secret made again is a new item");
+    assert_eq!(second, r.item_of("a"));
+    assert!(matches!(
+        r.vault.get_value(Builtin::Password, &first, "a").await,
+        Err(FerroError::CredentialNotFound(_))
+    ));
+    let read = r
+        .vault
+        .get_value(Builtin::Password, &second, "a")
+        .await
+        .unwrap();
+    assert!(read.as_str() == new, "the new secret is read by its own id");
+}
+
+#[tokio::test]
+async fn a_secret_made_again_since_the_sync_is_not_read_under_the_old_id() {
+    for omit_metadata in [false, true] {
+        let r = rig().await;
+        r.mock
+            .put("agents/a", json!({"password": random_secret()}), bound(API));
+        let r = r.synced().await;
+        r.mock.with(|s| s.omit_data_metadata = omit_metadata);
+        let id = r.id("a").await;
+        // A new version since the sync is the same secret: read.
+        let bumped = random_secret();
+        r.mock.bump("agents/a", json!({"password": bumped}));
+        let read = r
+            .vault
+            .get_value(Builtin::Password, &id, "a")
+            .await
+            .unwrap();
+        assert!(read.as_str() == bumped, "a new version is read");
+
+        // Made again, with the same binding: refused under the old id.
+        r.mock
+            .remake("agents/a", json!({"password": random_secret()}), bound(API));
+        assert!(
+            matches!(
+                r.vault.get_value(Builtin::Password, &id, "a").await,
+                Err(FerroError::CredentialChanged(_))
+            ),
+            "omit_metadata={omit_metadata}"
+        );
+        assert!(matches!(
+            r.vault.get_field(&id, "password", "a").await,
+            Err(FerroError::CredentialChanged(_))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn a_secret_made_again_with_the_same_version_and_time_is_read_again() {
+    let r = rig().await;
+    r.mock
+        .put("agents/a", json!({"password": random_secret()}), bound(API));
+    let r = r.synced().await;
+    assert!(r.listing().await.map["a"][0].fields.is_empty());
+    // Made again with other keys, at the version and update time the old one
+    // had: only when it was made tells the two apart.
+    let (version, updated) = r.mock.with(|s| {
+        let x = &s.secrets["agents/a"];
+        (x.version, x.updated.clone())
+    });
+    r.mock
+        .remake("agents/a", json!({"region": random_secret()}), bound(API));
+    r.mock.with(|s| {
+        let x = s.secrets.get_mut("agents/a").unwrap();
+        x.version = version;
+        x.updated = updated;
+    });
+    r.vault.sync().await.unwrap();
+    let entry = &r.listing().await.map["a"][0];
+    assert!(
+        entry.fields.iter().any(|f| f.name == "region"),
+        "the new secret's keys, not the cached ones"
+    );
+}
+
+#[tokio::test]
+async fn metadata_without_its_creation_time_is_malformed() {
+    for created in [None, Some("")] {
+        let r = rig().await;
+        r.mock
+            .put("agents/a", json!({"password": random_secret()}), bound(API));
+        r.mock
+            .put("agents/b", json!({"password": random_secret()}), bound(API));
+        let mut body = json!({"data": {"current_version": 1,
+            "custom_metadata": bound(API), "updated_time": "2026-11-01T10:00:00Z",
+            "versions": {"1": {"created_time": "2026-11-01T10:00:00Z",
+                "deletion_time": "", "destroyed": false}}}});
+        if let Some(t) = created {
+            body["data"]["created_time"] = json!(t);
+        }
+        r.mock.with(|s| {
+            s.overrides.push(Override {
+                prefix: "secret/metadata/agents/a".into(),
+                status: 200,
+                body: body.to_string(),
+                location: None,
+            })
+        });
+        let r = r.synced().await;
+        let l = r.listing().await;
+        assert_eq!(l.map.keys().collect::<Vec<_>>(), ["b"], "{created:?}");
+        let report = l.excluded.unwrap();
+        assert_eq!(report.counts[map::reason::MALFORMED_METADATA], 1);
+        assert_eq!(report.ids, [r.vault.name_id("a")]);
+    }
 }
 
 #[tokio::test]
@@ -1672,7 +1822,7 @@ async fn locking_drops_the_token_and_revokes_nothing() {
     assert!(matches!(r.vault.sync().await, Err(FerroError::VaultLocked)));
     assert!(matches!(
         r.vault
-            .get_value(Builtin::Password, &r.vault.id_for("a"), "a")
+            .get_value(Builtin::Password, &r.item_of("a"), "a")
             .await,
         Err(FerroError::VaultLocked)
     ));
@@ -1738,10 +1888,13 @@ fn state_result(r: &Rig, extra: Json) -> FerroResult<Arc<crate::state::AppState>
         .map(Arc::new)
 }
 
-/// The id the KV backend of `state` gives a secret of this name.
-fn id_in(state: &crate::state::AppState, name: &str) -> String {
+/// The id the KV backend of `state` gives the secret of this name (under the
+/// prefix `agents/`) as it is in the mock of `r` now.
+fn id_in(r: &Rig, state: &crate::state::AppState, name: &str) -> String {
     match &*state.vault {
-        crate::vault::ActiveVault::Kv(v) => v.id_for(name),
+        crate::vault::ActiveVault::Kv(v) => {
+            v.item_id(name, &r.mock.made(&format!("agents/{name}")))
+        }
         _ => panic!("not the KV backend"),
     }
 }
@@ -1795,7 +1948,10 @@ async fn unlocking_runs_through_the_refresher_and_reports_the_method() {
     assert_eq!(d["credential_count"], 1);
     assert_eq!(d["excluded"], 1);
     assert_eq!(d["excluded_reasons"]["no_binding"], 1);
-    assert_eq!(d["excluded_ids"], json!([id_in(&state, "unbound-thing")]));
+    assert_eq!(
+        d["excluded_ids"],
+        json!([id_in(&r, &state, "unbound-thing")])
+    );
 
     // Not a name, not a path, not a value, not a token, in any event.
     let text = events_text(&state);
@@ -1992,7 +2148,7 @@ async fn no_token_value_or_credential_is_in_any_error_event_or_log_line() {
     crate::vault::refresh::unlock_from_file(&state, "file")
         .await
         .unwrap();
-    let id = id_in(&state, "payments/stripe");
+    let id = id_in(&r, &state, "payments/stripe");
     for which in [
         Builtin::Password,
         Builtin::Username,
@@ -2016,7 +2172,7 @@ async fn no_token_value_or_credential_is_in_any_error_event_or_log_line() {
             .vault
             .get_value(
                 Builtin::Password,
-                &id_in(&state, "payments/denied"),
+                &id_in(&r, &state, "payments/denied"),
                 "payments/denied",
             )
             .await

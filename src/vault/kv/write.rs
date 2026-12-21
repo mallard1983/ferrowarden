@@ -163,18 +163,42 @@ impl Inner {
     }
 
     /// The path of the secret with this id, which must be under the managed
-    /// prefix: nothing outside it is ever written.
-    async fn managed_path(&self, id: &str, label: &str) -> FerroResult<String> {
+    /// prefix (nothing outside it is ever written), and the secret as it is
+    /// now with the check-and-set of the write that goes back on it. The
+    /// secret must still be the one the sync gave this id: one deleted and
+    /// made again at the path since is another item, and is not touched
+    /// (`VaultItemGone`: the item the rotation is about no longer exists). Its metadata is read after its data, so a secret
+    /// made again before the data was read shows a new `created_time`.
+    async fn managed_snapshot(
+        &self,
+        id: &str,
+        label: &str,
+    ) -> FerroResult<(String, Snapshot, u64)> {
         self.writable().await?;
-        let name = match &*self.state.read().await {
+        let known = match &*self.state.read().await {
             State::Locked => return Err(FerroError::VaultLocked),
             State::Unlocked(u) => u.paths.get(id).cloned(),
         }
         .ok_or_else(|| FerroError::CredentialNotFound(label.to_string()))?;
-        if !self.is_managed(&name) {
+        if !self.is_managed(&known.name) {
             return Err(FerroError::CredentialNotManaged(label.to_string()));
         }
-        Ok(format!("{}{name}", self.prefix))
+        let path = format!("{}{}", self.prefix, known.name);
+        let (snap, version) = self.snapshot(&path).await?;
+        let mount = self.mount.as_str();
+        let at = path.as_str();
+        let meta = self
+            .authed(|t| async move { self.api.metadata(&t, mount, at).await })
+            .await
+            .map_err(read_fail)?;
+        if meta.created_time != known.created {
+            tracing::warn!(
+                reason = "secret_made_again",
+                "A KV secret was deleted and made again at its path since the last sync: it is another item, and nothing is written"
+            );
+            return Err(FerroError::VaultItemGone);
+        }
+        Ok((path, snap, version))
     }
 
     /// One write of data: `data` goes in as the new version if the secret is
@@ -336,7 +360,17 @@ impl Inner {
             );
             return Err(FerroError::CredentialCreateUnfinished(rel));
         }
-        Ok(Some(map::secret_id(&self.id_key, &rel)))
+        // 3. The id: it depends on when the secret was made, which only its
+        // metadata says. The secret exists whatever this read gives; without
+        // the time its id is not known (`None`), and the sync that follows
+        // finds it.
+        let made = self
+            .authed(|t| async move { self.api.metadata(&t, mount, path).await })
+            .await
+            .ok()
+            .map(|m| m.created_time)
+            .filter(|t| !t.trim().is_empty());
+        Ok(made.map(|t| map::item_id(&self.id_key, &rel, &t)))
     }
 
     // ── Rotation ──────────────────────────────────────────────────────────────
@@ -357,8 +391,7 @@ impl Inner {
         label: &str,
         next: Zeroizing<String>,
     ) -> FerroResult<String> {
-        let path = self.managed_path(id, label).await?;
-        let (mut snap, version) = self.snapshot(&path).await?;
+        let (path, mut snap, version) = self.managed_snapshot(id, label).await?;
         if snap
             .data
             .keys()
@@ -434,8 +467,7 @@ impl Inner {
         label: &str,
         rotation_id: &str,
     ) -> FerroResult<()> {
-        let path = self.managed_path(id, label).await?;
-        let (mut snap, version) = self.snapshot(&path).await?;
+        let (path, mut snap, version) = self.managed_snapshot(id, label).await?;
         let record = Self::pending(&snap.data, label)?;
         if record.id != rotation_id {
             return Err(FerroError::RotationMismatch(label.to_string()));
@@ -493,8 +525,7 @@ impl Inner {
         label: &str,
         rotation_id: &str,
     ) -> FerroResult<()> {
-        let path = self.managed_path(id, label).await?;
-        let (mut snap, version) = self.snapshot(&path).await?;
+        let (path, mut snap, version) = self.managed_snapshot(id, label).await?;
         let record = Self::pending(&snap.data, label)?;
         if record.id != rotation_id {
             return Err(FerroError::RotationMismatch(label.to_string()));
