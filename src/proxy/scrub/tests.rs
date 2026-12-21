@@ -918,3 +918,46 @@ fn a_secret_from_a_number_into_text_that_cannot_be_replaced_in_place_is_withheld
     );
     parses(&out);
 }
+
+#[test]
+fn a_number_secret_gets_its_label_once_even_when_the_label_holds_another_secret() {
+    let digits = std::iter::repeat_with(|| crate::test_values::random_digits(24))
+        .find(|d| !d.starts_with('0'))
+        .unwrap();
+    let name = crate::test_values::random_secret();
+    let label = format!("[CAPTURED:{name}]");
+    let body = format!(r#"{{"n": {digits}}}"#);
+    let out = scrub_json_body(
+        &body,
+        &[
+            Secret {
+                value: &digits,
+                replacement: &label,
+            },
+            Secret::redacted(&name),
+        ],
+    );
+    let v = parses(&out);
+    assert!(
+        v["n"] == label.as_str(),
+        "the label was not kept as configured"
+    );
+}
+
+#[test]
+fn many_numbers_that_each_hold_a_secret_are_quoted_in_one_pass() {
+    let digits = std::iter::repeat_with(|| crate::test_values::random_digits(24))
+        .find(|d| !d.starts_with('0'))
+        .unwrap();
+    let body = format!("[{}]", vec![digits.as_str(); 60_000].join(","));
+    let started = std::time::Instant::now();
+    let out = scrub_json_body(&body, &[Secret::redacted(&digits)]);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(20),
+        "scrubbing took too long"
+    );
+    assert!(
+        !out.contains(&digits[..12]),
+        "digits of the secret are left (not printed)"
+    );
+}
