@@ -451,9 +451,15 @@ pub(super) fn patterns_movable_by(
             ways.push(link);
         }
     }
+    // Each directory once: many patterns share a leading directory (`/tmp`),
+    // and a sticky one is listed entry by entry.
+    ways.sort();
+    ways.dedup();
     let leading: Vec<PathBuf> = patterns
         .iter()
         .flat_map(|p| leading_dirs(p, root))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
         .collect();
     movable_by(&ways, &leading, uid)
 }
