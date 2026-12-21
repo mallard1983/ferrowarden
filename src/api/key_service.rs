@@ -489,12 +489,15 @@ async fn revoke_key_inner(
             .map_err(|e| FerroError::Internal(format!("Failed to write key file: {e}")))?;
     }
 
-    // Revoke in memory — takes effect for the very next request.
-    state.agent_keys.write().await.retain(|_, k| k.id != id);
-    // The key's captured sessions go with it, and so do its open approvals
-    // and grants.
+    // Revoke in memory — takes effect for the very next request. The key's
+    // captured sessions go with it, and so do its open approvals and grants,
+    // with the ring held: a request that has the key also has the
+    // generations from before the clearing ([`AppState::snapshot`]).
+    let mut keys = state.agent_keys.write().await;
+    keys.retain(|_, k| k.id != id);
     crate::sessions::clear_key(state, id, crate::sessions::DeleteCause::KeyRevoke);
     approvals::clear_key(state, id, ClearCause::KeyRevoke);
+    drop(keys);
 
     tracing::info!(agent_id = %id, "Agent key revoked");
 
@@ -657,13 +660,14 @@ async fn patch_key_inner(
         key.policy = after.clone();
         summary.get_or_insert_with(|| KeySummary::new(key));
     }
-    drop(keys);
     // A policy change ends the key's captured sessions: what was captured
-    // under the old policy is not carried into the new one.
+    // under the old policy is not carried into the new one. So do the key's
+    // open approvals and grants: what a human allowed under the old policy is
+    // asked again under the new one. With the ring held, so that a request
+    // has the new policy only with the generations after the clearing.
     crate::sessions::clear_key(state, id, crate::sessions::DeleteCause::KeyPolicyChange);
-    // So do the key's open approvals and grants: what a human allowed under
-    // the old policy is asked again under the new one.
     approvals::clear_key(state, id, ClearCause::KeyPolicyChange);
+    drop(keys);
 
     tracing::info!(agent_id = %id, "Agent key policy changed");
 
