@@ -865,7 +865,29 @@ pub fn scrub_json_body(body: &str, set: &ScrubSet) -> String {
     // can lose digits (a big integer or a long decimal held as an `f64`).
     // Every number token whose text holds a secret becomes a JSON string
     // first, and the rest works on that text.
-    let quoted = quote_secret_numbers(body, set).map(Zeroizing::new);
+    // A secret that runs from a number into the text around it is not
+    // split: the body is replaced in place when that stays JSON, and
+    // withheld when it does not (the parsed numbers may have lost the digits
+    // that would let it be found again).
+    let quoted = match quote_secret_numbers(body, set) {
+        Quoted::Crossing => {
+            crate::proxy::substitute::zeroize_json(&mut doc);
+            return match set.replace_str(body) {
+                Some(replaced)
+                    if !json_needs_scrub(&replaced, set, true)
+                        && !json_needs_scrub(body, &ScrubSet::new(&[]), false) =>
+                {
+                    replaced
+                }
+                other => {
+                    drop(other.map(Zeroizing::new));
+                    serde_json::Value::String(JSON_WITHHELD.to_string()).to_string()
+                }
+            };
+        }
+        Quoted::Changed(text) => Some(Zeroizing::new(text)),
+        Quoted::Unchanged => None,
+    };
     let body = match &quoted {
         Some(text) => {
             crate::proxy::substitute::zeroize_json(&mut doc);
@@ -920,10 +942,23 @@ pub fn scrub_json_body(body: &str, set: &ScrubSet) -> String {
     }
 }
 
+/// What [`quote_secret_numbers`] made of a JSON text.
+enum Quoted {
+    /// No number token holds a secret.
+    Unchanged,
+    /// The text with each number token that holds a secret quoted.
+    Changed(String),
+    /// A secret (or a place to replace) starts or ends inside a number token
+    /// and runs past it: quoting the number would split it.
+    Crossing,
+}
+
 /// `text` (valid JSON) with every number token whose own text holds a secret
 /// replaced by a JSON string of its scrubbed text (`"[REDACTED]"` or a
-/// session label). `None` when no number needs it.
-fn quote_secret_numbers(text: &str, set: &ScrubSet) -> Option<String> {
+/// session label).
+fn quote_secret_numbers(text: &str, set: &ScrubSet) -> Quoted {
+    // Too many places to list: the text is judged as a whole elsewhere.
+    let spans = set.spans(text.as_bytes()).unwrap_or_default();
     let b = text.as_bytes();
     let mut out: Option<String> = None;
     // Bytes of `text` before `copied` are already in `out`.
@@ -946,6 +981,12 @@ fn quote_secret_numbers(text: &str, set: &ScrubSet) -> Option<String> {
                     i += 1;
                 }
                 let token = &text[start..i];
+                if spans
+                    .iter()
+                    .any(|s| s.start < i && s.end > start && (s.start < start || s.end > i))
+                {
+                    return Quoted::Crossing;
+                }
                 if text_needs_scrub(token, set) {
                     let o = out.get_or_insert_with(|| String::with_capacity(text.len()));
                     o.push_str(&text[copied..start]);
@@ -957,10 +998,13 @@ fn quote_secret_numbers(text: &str, set: &ScrubSet) -> Option<String> {
             _ => i += 1,
         }
     }
-    out.map(|mut o| {
-        o.push_str(&text[copied..]);
-        o
-    })
+    match out {
+        Some(mut o) => {
+            o.push_str(&text[copied..]);
+            Quoted::Changed(o)
+        }
+        None => Quoted::Unchanged,
+    }
 }
 
 /// The body returned, as a JSON string, in place of a JSON body that held a

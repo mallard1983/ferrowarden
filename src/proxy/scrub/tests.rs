@@ -884,3 +884,37 @@ fn a_text_with_too_many_places_is_replaced_whole() {
         "the shapes were not replaced whole"
     );
 }
+
+#[test]
+fn a_secret_that_runs_from_a_number_into_the_text_around_it_is_removed_whole() {
+    let digits = std::iter::repeat_with(|| crate::test_values::random_digits(8))
+        .find(|d| !d.starts_with('0'))
+        .unwrap();
+    let left = crate::test_values::random_secret();
+    let right = crate::test_values::random_secret();
+    let long = format!(r#"{left}",{digits},"{right}"#);
+    let body = format!(r#"["{left}",{digits},"{right}"]"#);
+    let out = scrub_json_body(&body, &[Secret::redacted(&digits), Secret::redacted(&long)]);
+    assert!(
+        !out.contains(&left) && !out.contains(&right) && !out.contains(&digits),
+        "a part of the longer secret is left (not printed: it may hold a secret)"
+    );
+    parses(&out);
+}
+
+#[test]
+fn a_secret_from_a_number_into_text_that_cannot_be_replaced_in_place_is_withheld() {
+    let digits = std::iter::repeat_with(|| crate::test_values::random_digits(8))
+        .find(|d| !d.starts_with('0'))
+        .unwrap();
+    let right = crate::test_values::random_secret();
+    // Replacing it in place leaves a broken string: the body is withheld.
+    let crossing = format!(r#"{digits},"{}"#, &right[..6]);
+    let body = format!(r#"[{digits},"{right}"]"#);
+    let out = scrub_json_body(&body, &[Secret::redacted(&crossing)]);
+    assert!(
+        !out.contains(&digits) && !out.contains(&right[..6]),
+        "a part of the secret is left (not printed: it may hold a secret)"
+    );
+    parses(&out);
+}
