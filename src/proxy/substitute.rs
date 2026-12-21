@@ -52,7 +52,7 @@ pub fn credential_allows(uris: &[String], target: &Url) -> Result<(), String> {
                 .to_string(),
         );
     }
-    let target_host = normalize_host(target.host_str().unwrap_or_default());
+    let target_host = crate::net::host_key(target.host_str().unwrap_or_default());
     let target_port = target.port_or_known_default();
 
     for raw in uris {
@@ -65,7 +65,7 @@ pub fn credential_allows(uris: &[String], target: &Url) -> Result<(), String> {
         };
         let Ok(uri) = parsed else { continue };
         let Some(host) = uri.host_str() else { continue };
-        if normalize_host(host) != target_host {
+        if crate::net::host_key(host) != target_host {
             continue;
         }
         // Without a scheme the URI was parsed as `https://...`.
@@ -91,13 +91,6 @@ fn writes_port(raw: &str) -> bool {
         Some(end) => host_port[end + 1..].starts_with(':'),
         None => host_port.contains(':'),
     }
-}
-
-fn normalize_host(h: &str) -> String {
-    h.trim_start_matches('[')
-        .trim_end_matches(']')
-        .trim_end_matches('.')
-        .to_ascii_lowercase()
 }
 
 /// How a credential's target is checked against its vault item.

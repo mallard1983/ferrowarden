@@ -202,8 +202,8 @@ pub struct Reasons {
     pub vault_field: bool,
     /// The agent key's `approval` patterns match the item name.
     pub key_policy: bool,
-    /// The item is a payment card: every single use needs approval, and
-    /// nothing can switch that off.
+    /// Every single use needs approval: the item is a payment card (nothing
+    /// can switch that off), or, in the policy preview, its approval cap is 0.
     pub every_use: bool,
 }
 

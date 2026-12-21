@@ -532,8 +532,8 @@ list_fields!(
 list_fields!(patch_create, required_create, stored_create, "create");
 list_fields!(patch_rotate, required_rotate, stored_rotate, "rotate");
 
-/// For an optional nested object (`request`): absent is `None`, `null` is an
-/// error rather than another way of saying "absent".
+/// For an optional field, used with `#[serde(default)]`: absent is `None`,
+/// `null` is an error rather than another way of saying "absent".
 pub fn some_not_null<'de, T: serde::Deserialize<'de>, D: Deserializer<'de>>(
     d: D,
 ) -> Result<Option<T>, D::Error> {

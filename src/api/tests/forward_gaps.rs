@@ -293,3 +293,84 @@ async fn a_login_that_was_out_during_a_policy_change_stores_no_session() {
     assert_eq!(body["captures"][0]["status"], "captured");
     assert_eq!(state.sessions.values_for_key(&id).len(), 1);
 }
+
+// ── A session removed between its capture and the scrub set ──────────────────
+
+/// A login whose answer carries the ticket in its body and in a header, and
+/// whose stored session `hook` changes right after the capture, before the
+/// answer is scrubbed.
+async fn login_changed_after_capture(
+    hook: impl FnOnce(&crate::sessions::SessionStore, &str) + Send + 'static,
+) -> (serde_json::Value, String, Arc<AppState>) {
+    let ticket = crate::test_values::random_secret();
+    let sent = ticket.clone();
+    let up = upstream(move |_, _| {
+        http(
+            200,
+            &[("X-Ticket", sent.as_str())],
+            &format!(r#"{{"ticket":"{sent}"}}"#),
+        )
+    })
+    .await;
+    let (app, state) = local_app(|_| {}).await;
+    let (id, token) = make_agent(&app, "agent-a").await;
+    state
+        .sessions
+        .after_next_insert(move |store| hook(store, &id));
+    let login = json!({
+        "request": {"method": "POST", "url": format!("{}/login", up.base())},
+        "capture": [{"from": "json:/ticket", "as": "t"}]
+    });
+    let (status, body) = fwd(&app, &token, login).await;
+    assert_eq!(status, StatusCode::OK);
+    (body, ticket, state)
+}
+
+fn assert_ticket_captured(body: &serde_json::Value, ticket: &str) {
+    assert_eq!(body["captures"][0]["status"], "captured");
+    assert!(!body.to_string().contains(ticket), "the ticket is hidden");
+    assert!(body["body"] == r#"{"ticket":"[CAPTURED:t]"}"#);
+    assert!(body["headers"]["x-ticket"] == "[CAPTURED:t]");
+}
+
+#[tokio::test]
+async fn a_session_deleted_right_after_its_capture_is_still_hidden() {
+    let (body, ticket, state) = login_changed_after_capture(|store, id| {
+        assert!(store.remove(id, "t", chrono::Utc::now()));
+    })
+    .await;
+    assert_ticket_captured(&body, &ticket);
+    assert_eq!(state.sessions.active(chrono::Utc::now()), 0);
+}
+
+#[tokio::test]
+async fn a_session_cleared_right_after_its_capture_is_still_hidden() {
+    let (body, ticket, _state) = login_changed_after_capture(|store, _| {
+        store.clear_all(chrono::Utc::now());
+    })
+    .await;
+    assert_ticket_captured(&body, &ticket);
+}
+
+#[tokio::test]
+async fn a_session_replaced_right_after_its_capture_is_still_hidden() {
+    let (body, ticket, _state) = login_changed_after_capture(|store, id| {
+        // Another login of the same key stores a new value under the name.
+        let origin = crate::sessions::Origin::of(&"http://127.0.0.1:1/".parse().unwrap()).unwrap();
+        let owner = crate::sessions::Owner {
+            key_id: id,
+            key_name: "agent-a",
+            origin: &origin,
+            generation: store.generation(),
+            key_generation: store.key_generation(id),
+            sources: &[],
+            bound: &[],
+        };
+        let now = chrono::Utc::now();
+        let other = zeroize::Zeroizing::new(crate::test_values::random_secret());
+        let later = now + chrono::Duration::minutes(5);
+        assert!(store.insert(&owner, "t", other, later, now, 8).is_ok());
+    })
+    .await;
+    assert_ticket_captured(&body, &ticket);
+}

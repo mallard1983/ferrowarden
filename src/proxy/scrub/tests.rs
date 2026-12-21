@@ -343,6 +343,43 @@ fn a_secret_that_comes_back_as_a_json_number_is_removed() {
     assert_eq!(v["n"], 7);
 }
 
+/// A number serde_json cannot hold exactly: its parsed form has lost digits,
+/// and only the text as the target wrote it shows the secret.
+fn assert_inexact_number_is_redacted(secret: &str, kept: &str) {
+    let body = format!(r#"{{"id": {secret}, "a": [1, {secret}], "s": "{{\"x\": 1}}", "n": 7}}"#);
+    let out = scrub_json_body(&body, &[Secret::redacted(secret)]);
+    let v = parses(&out);
+    assert!(
+        v["id"] == REDACTED && v["a"][1] == REDACTED,
+        "not redacted (the value is not printed)"
+    );
+    assert!(
+        !out.contains(kept),
+        "the scrubbed output keeps digits of the secret (not printed)"
+    );
+    assert_eq!(v["a"][0], 1);
+    assert_eq!(v["s"], r#"{"x": 1}"#);
+    assert_eq!(v["n"], 7);
+}
+
+#[test]
+fn a_secret_echoed_as_a_big_integer_number_is_redacted() {
+    // 24 digits: more than a u64 holds, so serde_json reads an f64.
+    let secret = std::iter::repeat_with(|| crate::test_values::random_digits(24))
+        .find(|d| !d.starts_with('0'))
+        .unwrap();
+    assert_inexact_number_is_redacted(&secret, &secret[1..12]);
+}
+
+#[test]
+fn a_secret_echoed_as_a_long_decimal_number_is_redacted() {
+    let digits = std::iter::repeat_with(|| crate::test_values::random_digits(20))
+        .find(|d| !d.starts_with('0'))
+        .unwrap();
+    let secret = format!("{}.{}", &digits[..1], &digits[1..]);
+    assert_inexact_number_is_redacted(&secret, &digits[1..12]);
+}
+
 #[test]
 fn a_secret_in_an_earlier_duplicate_member_is_removed() {
     let secret = crate::test_values::random_secret();
@@ -846,4 +883,124 @@ fn a_text_with_too_many_places_is_replaced_whole() {
         scrub_response(&shapes, &[&secret]) == "[REDACTED]",
         "the shapes were not replaced whole"
     );
+}
+
+#[test]
+fn a_secret_that_runs_from_a_number_into_the_text_around_it_is_removed_whole() {
+    let digits = std::iter::repeat_with(|| crate::test_values::random_digits(8))
+        .find(|d| !d.starts_with('0'))
+        .unwrap();
+    let left = crate::test_values::random_secret();
+    let right = crate::test_values::random_secret();
+    let long = format!(r#"{left}",{digits},"{right}"#);
+    let body = format!(r#"["{left}",{digits},"{right}"]"#);
+    let out = scrub_json_body(&body, &[Secret::redacted(&digits), Secret::redacted(&long)]);
+    assert!(
+        !out.contains(&left) && !out.contains(&right) && !out.contains(&digits),
+        "a part of the longer secret is left (not printed: it may hold a secret)"
+    );
+    parses(&out);
+}
+
+#[test]
+fn a_secret_from_a_number_into_text_that_cannot_be_replaced_in_place_is_withheld() {
+    let digits = std::iter::repeat_with(|| crate::test_values::random_digits(8))
+        .find(|d| !d.starts_with('0'))
+        .unwrap();
+    let right = crate::test_values::random_secret();
+    // Replacing it in place leaves a broken string: the body is withheld.
+    let crossing = format!(r#"{digits},"{}"#, &right[..6]);
+    let body = format!(r#"[{digits},"{right}"]"#);
+    let out = scrub_json_body(&body, &[Secret::redacted(&crossing)]);
+    assert!(
+        !out.contains(&digits) && !out.contains(&right[..6]),
+        "a part of the secret is left (not printed: it may hold a secret)"
+    );
+    parses(&out);
+}
+
+#[test]
+fn a_number_secret_gets_its_label_once_even_when_the_label_holds_another_secret() {
+    let digits = std::iter::repeat_with(|| crate::test_values::random_digits(24))
+        .find(|d| !d.starts_with('0'))
+        .unwrap();
+    let name = crate::test_values::random_secret();
+    let label = format!("[CAPTURED:{name}]");
+    let body = format!(r#"{{"n": {digits}}}"#);
+    let out = scrub_json_body(
+        &body,
+        &[
+            Secret {
+                value: &digits,
+                replacement: &label,
+            },
+            Secret::redacted(&name),
+        ],
+    );
+    let v = parses(&out);
+    assert!(
+        v["n"] == label.as_str(),
+        "the label was not kept as configured"
+    );
+}
+
+#[test]
+fn many_numbers_that_each_hold_a_secret_are_quoted_in_one_pass() {
+    let digits = std::iter::repeat_with(|| crate::test_values::random_digits(24))
+        .find(|d| !d.starts_with('0'))
+        .unwrap();
+    let body = format!("[{}]", vec![digits.as_str(); 60_000].join(","));
+    let started = std::time::Instant::now();
+    let out = scrub_json_body(&body, &[Secret::redacted(&digits)]);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(20),
+        "scrubbing took too long"
+    );
+    assert!(
+        !out.contains(&digits[..12]),
+        "digits of the secret are left (not printed)"
+    );
+}
+
+#[test]
+fn a_number_session_value_inside_its_own_label_is_labelled_once() {
+    let digits = std::iter::repeat_with(|| crate::test_values::random_digits(24))
+        .find(|d| !d.starts_with('0'))
+        .unwrap();
+    let label = format!("[CAPTURED:s{digits}]");
+    for body in [
+        format!(r#"{{"n": {digits}}}"#),
+        format!(r#"{{"n": "{digits}"}}"#),
+    ] {
+        let out = scrub_json_body(
+            &body,
+            &[Secret {
+                value: &digits,
+                replacement: &label,
+            }],
+        );
+        let v = parses(&out);
+        assert!(v["n"] == label.as_str(), "the label was not put in once");
+    }
+}
+
+#[test]
+fn the_quoted_copy_is_made_at_its_final_size() {
+    let digits = std::iter::repeat_with(|| crate::test_values::random_digits(24))
+        .find(|d| !d.starts_with('0'))
+        .unwrap();
+    let body = format!(r#"{{"a": {digits}, "b": [{digits}, 7, {digits}], "c": "x"}}"#);
+    let secrets = [Secret::redacted(&digits)];
+    let set = ScrubSet::new(&secrets);
+    match super::quote_secret_numbers(&body, &set) {
+        super::Quoted::Changed(out) => {
+            assert_eq!(out.len(), body.len() + 6);
+            assert_eq!(
+                out.capacity(),
+                out.len(),
+                "the copy grew, or was made too big"
+            );
+        }
+        _ => panic!("the numbers were not quoted"),
+    }
 }

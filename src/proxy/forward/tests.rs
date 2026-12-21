@@ -936,6 +936,31 @@ fn a_content_encoding_header_that_is_not_text_counts_as_encoded() {
 }
 
 #[test]
+fn an_unpadded_or_url_safe_basic_value_that_carries_the_agent_key_is_refused() {
+    use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+    let agent = crate::test_values::random_secret();
+    let secrets = [agent.as_str()];
+    // 40 bytes: padded, it would end in `==`. "???" encodes as `Pz8/`, `Pz8_`
+    // URL-safe; 37 bytes need padding too.
+    let unpadded = STANDARD_NO_PAD.encode(format!("someone:{agent}"));
+    let url_user = format!("???:{agent}~");
+    let cases = [
+        unpadded,
+        URL_SAFE.encode(&url_user),
+        URL_SAFE_NO_PAD.encode(&url_user),
+    ];
+    for token in &cases {
+        let value = format!("Basic {token}");
+        assert!(
+            with_headers(&[("Authorization", value.as_str())])
+                .check_no_ferrowarden_credentials(&secrets)
+                .is_err(),
+            "a Basic form was let through"
+        );
+    }
+}
+
+#[test]
 fn a_basic_value_that_is_not_base64_is_checked_as_it_is_and_not_decoded() {
     let agent = crate::test_values::random_secret();
     let secrets = [agent.as_str()];

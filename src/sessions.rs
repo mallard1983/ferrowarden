@@ -32,7 +32,7 @@ use base64::Engine;
 use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use reqwest::header::{HeaderName, SET_COOKIE};
 use reqwest::Url;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -60,16 +60,6 @@ pub const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
 // ── The request: `capture` ────────────────────────────────────────────────────
 
-/// Deserialize a field that may be left out but not be `null`: used with
-/// `#[serde(default)]`, so an absent field is `None` and `null` is an error.
-pub fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    T::deserialize(deserializer).map(Some)
-}
-
 /// One entry of the `capture` member of `POST /v1/forward`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -81,7 +71,7 @@ pub struct CaptureSpec {
     pub name: String,
     /// Lifetime in seconds, 1 to `sessions.max_ttl_secs`. Default
     /// `sessions.default_ttl_secs`.
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default, deserialize_with = "crate::policy::some_not_null")]
     pub ttl_secs: Option<u64>,
 }
 
@@ -479,6 +469,10 @@ pub struct CaptureOutcome {
     /// of the requested name): none is stored, and the caller removes each
     /// from the response like `unstored`.
     pub candidates: Vec<Zeroizing<String>>,
+    /// The name and value of the session just stored. The caller hides it as
+    /// `[CAPTURED:name]` from this answer even when the store no longer holds
+    /// it (deleted, replaced or cleared before the scrub set is built).
+    pub stored: Option<(String, Zeroizing<String>)>,
 }
 
 impl CaptureOutcome {
@@ -491,6 +485,7 @@ impl CaptureOutcome {
             },
             unstored: None,
             candidates,
+            stored: None,
         }
     }
 }
@@ -559,6 +554,7 @@ pub fn capture(
         },
         unstored: Some(found.value.clone()),
         candidates: Vec::new(),
+        stored: None,
     };
     if found.value.len() > MAX_VALUE_BYTES {
         return unstored(CaptureStatus::TooLong);
@@ -578,15 +574,20 @@ pub fn capture(
         return unstored(CaptureStatus::Expired);
     }
     match store.insert(owner, name, found.value.clone(), expires, now, max_per_key) {
-        Ok(()) => CaptureOutcome {
-            result: CaptureResult {
-                name: name.to_string(),
-                status: CaptureStatus::Captured,
-                expires_at: Some(rfc3339(expires)),
-            },
-            unstored: None,
-            candidates: Vec::new(),
-        },
+        Ok(()) => {
+            #[cfg(test)]
+            store.run_after_insert();
+            CaptureOutcome {
+                result: CaptureResult {
+                    name: name.to_string(),
+                    status: CaptureStatus::Captured,
+                    expires_at: Some(rfc3339(expires)),
+                },
+                unstored: None,
+                candidates: Vec::new(),
+                stored: Some((name.to_string(), found.value.clone())),
+            }
+        }
         Err(NotStored::LimitReached) => unstored(CaptureStatus::LimitReached),
         Err(NotStored::VaultLocked) => unstored(CaptureStatus::VaultLocked),
         Err(NotStored::KeyChanged) => unstored(CaptureStatus::KeyChanged),
@@ -607,12 +608,7 @@ pub struct Origin {
 impl Origin {
     /// The origin of `url`; `None` when it has no host or port.
     pub fn of(url: &Url) -> Option<Origin> {
-        let host = url
-            .host_str()?
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .trim_end_matches('.')
-            .to_ascii_lowercase();
+        let host = crate::net::host_key(url.host_str()?);
         Some(Origin {
             scheme: url.scheme().to_ascii_lowercase(),
             host,
@@ -743,7 +739,14 @@ pub struct SessionStore {
     /// so every session that expired gets its `session_expire` (#136).
     /// Changed only while `map` is locked.
     expired_replaced: Mutex<Vec<Removed>>,
+    /// Tests only: run once right after the next capture is stored, to change
+    /// the store between the capture and the building of the scrub set.
+    #[cfg(test)]
+    after_insert: Mutex<Option<AfterInsert>>,
 }
+
+#[cfg(test)]
+type AfterInsert = Box<dyn FnOnce(&SessionStore) + Send>;
 
 /// Never prints a value (or a name): counts only.
 impl std::fmt::Debug for SessionStore {
@@ -759,6 +762,24 @@ impl SessionStore {
         // A poisoned lock only means another thread panicked mid-update; the
         // map is still structurally valid.
         self.map.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Tests only: run `hook` once, right after the next capture is stored.
+    #[cfg(test)]
+    pub fn after_next_insert(&self, hook: impl FnOnce(&SessionStore) + Send + 'static) {
+        *self.after_insert.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    fn run_after_insert(&self) {
+        let hook = self
+            .after_insert
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(hook) = hook {
+            hook(self);
+        }
     }
 
     /// The current generation: read it when a request starts, and hand it to
