@@ -885,7 +885,7 @@ pub fn scrub_json_body(body: &str, set: &ScrubSet) -> String {
                 }
             };
         }
-        Quoted::Changed(text) => Some(Zeroizing::new(text)),
+        Quoted::Changed(text) => Some(text),
         Quoted::Unchanged => None,
     };
     let body = match &quoted {
@@ -947,7 +947,7 @@ enum Quoted {
     /// No number token holds a secret.
     Unchanged,
     /// The text with each number token that holds a secret quoted.
-    Changed(String),
+    Changed(Zeroizing<String>),
     /// A secret (or a place to replace) starts or ends inside a number token
     /// and runs past it: quoting the number would split it.
     Crossing,
@@ -960,9 +960,9 @@ fn quote_secret_numbers(text: &str, set: &ScrubSet) -> Quoted {
     // Too many places to list: the text is judged as a whole elsewhere.
     let spans = set.spans(text.as_bytes()).unwrap_or_default();
     let b = text.as_bytes();
-    let mut out: Option<String> = None;
-    // Bytes of `text` before `copied` are already in `out`.
-    let mut copied = 0;
+    // First the number tokens to quote (only their places, no text), so the
+    // copy below is made at its final size and never moves.
+    let mut quote: Vec<(usize, usize)> = Vec::new();
     // The next span not yet looked at, and the furthest end of those that were.
     let (mut next, mut reach) = (0, 0);
     let mut i = 0;
@@ -982,7 +982,6 @@ fn quote_secret_numbers(text: &str, set: &ScrubSet) -> Quoted {
                 {
                     i += 1;
                 }
-                let token = &text[start..i];
                 // The spans are in order of their start: each is looked at
                 // once. One that starts before the token and reaches into it,
                 // or starts in it and runs past it, crosses it.
@@ -1000,28 +999,30 @@ fn quote_secret_numbers(text: &str, set: &ScrubSet) -> Quoted {
                     reach = reach.max(spans[next].end);
                     next += 1;
                 }
-                if text_needs_scrub(token, set) {
-                    let o = out.get_or_insert_with(|| String::with_capacity(text.len()));
-                    o.push_str(&text[copied..start]);
-                    // The number's own text, quoted: the rest of the scrub
-                    // replaces in it once, as in any string (a number holds
-                    // no character JSON would escape).
-                    o.push('"');
-                    o.push_str(token);
-                    o.push('"');
-                    copied = i;
+                if text_needs_scrub(&text[start..i], set) {
+                    quote.push((start, i));
                 }
             }
             _ => i += 1,
         }
     }
-    match out {
-        Some(mut o) => {
-            o.push_str(&text[copied..]);
-            Quoted::Changed(o)
-        }
-        None => Quoted::Unchanged,
+    if quote.is_empty() {
+        return Quoted::Unchanged;
     }
+    let mut out = Zeroizing::new(String::with_capacity(text.len() + 2 * quote.len()));
+    let mut copied = 0;
+    for (start, end) in quote {
+        out.push_str(&text[copied..start]);
+        // The number's own text, quoted: the rest of the scrub replaces in it
+        // once, as in any string (a number holds no character JSON would
+        // escape).
+        out.push('"');
+        out.push_str(&text[start..end]);
+        out.push('"');
+        copied = end;
+    }
+    out.push_str(&text[copied..]);
+    Quoted::Changed(out)
 }
 
 /// The body returned, as a JSON string, in place of a JSON body that held a

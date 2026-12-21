@@ -983,3 +983,24 @@ fn a_number_session_value_inside_its_own_label_is_labelled_once() {
         assert!(v["n"] == label.as_str(), "the label was not put in once");
     }
 }
+
+#[test]
+fn the_quoted_copy_is_made_at_its_final_size() {
+    let digits = std::iter::repeat_with(|| crate::test_values::random_digits(24))
+        .find(|d| !d.starts_with('0'))
+        .unwrap();
+    let body = format!(r#"{{"a": {digits}, "b": [{digits}, 7, {digits}], "c": "x"}}"#);
+    let secrets = [Secret::redacted(&digits)];
+    let set = ScrubSet::new(&secrets);
+    match super::quote_secret_numbers(&body, &set) {
+        super::Quoted::Changed(out) => {
+            assert_eq!(out.len(), body.len() + 6);
+            assert_eq!(
+                out.capacity(),
+                out.len(),
+                "the copy grew, or was made too big"
+            );
+        }
+        _ => panic!("the numbers were not quoted"),
+    }
+}
