@@ -847,6 +847,12 @@ for vol in vaultwarden-data ferrowarden-keys internal-pki; do
     continue
   fi
   docker volume create "ferrowarden_${vol}"
+  # Into a volume that is still there, the backup's journal would overwrite segments
+  # of the current one, of which the newest may not be archived yet: move it apart.
+  if [ "$vol" = ferrowarden-keys ]; then
+    docker run --rm -v "ferrowarden_${vol}:/data" -v /backup-keys:/out alpine \
+      sh -c 'if [ -d /data/audit ]; then mv /data/audit "/out/audit-current-$(date +%Y%m%d%H%M%S)"; fi'
+  fi
   docker run --rm -v "ferrowarden_${vol}:/data" -v "$from:/backup" alpine \
     tar xzpf "/backup/${vol}.tar.gz" --numeric-owner -C /data
 done
@@ -893,8 +899,8 @@ Start the stack under the same Compose project name as the backup. A different n
 - **Approvers and local accounts removed since the backup are back**, with the authenticator secrets they had. Remove them again. An approver enrolled since then is gone.
 - **SSH targets** deleted or narrowed since then are back as they were, and the paths `write-file` has written since then are forgotten, so a command that reads one is no longer refused. Add them to the targets' `protected_paths`.
 - **`install_key.pk8`** replaced since the backup is the old one again: hosts that trust only the new key refuse its tickets. If you replaced it because somebody had a copy, don't use it again: delete it and let the next start make another (if you set `ssh.install_key_file`, Ferrowarden makes none: put a new key there yourself before you start), and put the new public key on the hosts.
-- **The audit journal** was moved to `/backup-keys` by the commands above, so the start made a new one ([why](audit-archive.md#after-a-restore)). Keep the moved directory: segments that weren't archived yet at the time of the backup are only there.
+- **The audit journal** was moved to `/backup-keys` by the commands above, so the start made a new one ([why](audit-archive.md#after-a-restore)): `audit-restored-…` is the backup's, and `audit-current-…` the one the volume held, if it was still there. Keep both: segments that weren't archived yet are only there.
 
-If the backup itself may have been read by somebody else, treat everything in it as leaked: new agent keys, approvers enrolled again, local accounts made again, a new install key, and a new [internal CA](#internal-ca-renewal).
+If the backup itself may have been read by somebody else, treat everything in it as leaked: new agent keys, approvers enrolled again, local accounts made again, a new install key, and a new [internal CA](#internal-ca-renewal). If the secret files' backup may have been read too, also [a new admin key](#rotating-the-admin-key), and new vault credentials: on Vaultwarden, change the Ferrowarden account's master password and rotate its API key, and on the KV backend a new secret ID ([deploy-kv.md](deploy-kv.md#operations)); then put the new values in `secrets/`.
 
 Ferrowarden keeps no copy of the vault between runs: it signs in with the API key from the secret files and syncs on every start. Apart from the files listed above, there is nothing else to restore. With a web vault certificate of your own, put it back in `VAULTWARDEN_WEB_CERT_DIR` (on Linux, `vaultwarden.pem` owned by root with mode 0600, as [tls.md](tls.md#the-web-vaults-certificate) says) before starting the stack, then check that the web vault serves it for the name you browse with: `openssl s_client -connect 127.0.0.1:8443 -servername vault.example.com -verify_hostname vault.example.com -CAfile <its CA> -no-CApath -no-CAstore -verify_return_error </dev/null`.

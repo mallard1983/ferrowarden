@@ -160,13 +160,15 @@ async fn one_address_cannot_take_every_connection() {
         until(&mut stream, "here").await;
         held.push(stream);
     }
+    // From here the one left open would be closed for being idle after IDLE,
+    // which would free a place too: the place has to come free well before.
+    let quiet = Instant::now();
     // The third is closed without an answer.
     let mut third = TcpStream::connect(server.addr).await.unwrap();
     let _ = third.write_all(ask).await;
     assert_eq!(until_closed(&mut third).await, "");
     // A place is free again once one of the others is closed.
     drop(held.pop());
-    let started = Instant::now();
     loop {
         let mut again = TcpStream::connect(server.addr).await.unwrap();
         let _ = again
@@ -175,7 +177,10 @@ async fn one_address_cannot_take_every_connection() {
         if until_closed(&mut again).await.contains("here") {
             break;
         }
-        assert!(started.elapsed() < PATIENCE, "no place came free");
+        assert!(
+            quiet.elapsed() < IDLE / 2,
+            "no place came free while the other was open"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
@@ -318,7 +323,16 @@ async fn http2_is_served() {
 
 #[tokio::test]
 async fn a_stop_lets_a_request_finish_and_does_not_wait_for_an_idle_client() {
-    let server = start(limits(10, 10, &[]), None).await;
+    // The idle client would be closed for being idle only after the grace,
+    // so a stop that waited for it would take longer than that.
+    let server = start(
+        Limits {
+            idle_timeout: SHUTDOWN_GRACE + Duration::from_secs(5),
+            ..limits(10, 10, &[])
+        },
+        None,
+    )
+    .await;
     let mut held = TcpStream::connect(server.addr).await.unwrap();
     held.write_all(b"GET /held HTTP/1.1\r\nHost: x\r\n\r\n")
         .await
