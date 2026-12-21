@@ -471,6 +471,47 @@ async fn a_request_that_uses_only_a_session_is_still_gated() {
 }
 
 #[tokio::test]
+async fn a_session_only_request_approved_while_it_waits_passes_unless_its_source_changed() {
+    for replace in [false, true] {
+        let s = setup(|c| c.approval.wait_secs = 20).await;
+        s.approved(s.login("write_login"), 15).await;
+        let grant = s.grants().remove(0);
+        let (st, _) = admin(
+            &s.app,
+            "DELETE",
+            &format!("/v1/admin/grants/{}", grant.id),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let hits = s.up.hits();
+        let (app, token, payload) = (s.app.clone(), s.token.clone(), s.use_session());
+        assert!(!payload.to_string().contains("vault:"));
+        let held = tokio::spawn(async move { fwd(&app, &token, payload).await });
+        for _ in 0..500 {
+            if !s.pending().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let view = s.pending().remove(0);
+        if replace {
+            s.edit_item("write_login", |e| e.id = "another_item".to_string())
+                .await;
+        }
+        let _ = s.approve(&view.id, Some(r#"{"minutes":10}"#)).await;
+        let (st, body) = held.await.unwrap();
+        if replace {
+            assert_ne!(st, StatusCode::OK, "{body}");
+            assert_eq!(s.up.hits(), hits, "nothing was sent");
+        } else {
+            assert_eq!(st, StatusCode::OK, "{body}");
+            assert_eq!(s.up.hits(), hits + 1);
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_session_made_from_a_session_inherits_the_same_approval() {
     let s = setup(|_| {}).await;
     s.approved(s.login("write_login"), 5).await;

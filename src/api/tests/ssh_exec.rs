@@ -2875,6 +2875,124 @@ async fn a_target_key_and_a_placeholder_with_the_same_label_are_both_listed_and_
     );
 }
 
+/// A target `clash` whose key item is named `registry_rw:username` (a key
+/// that needs approval, id `k9`), with `rules`. `{{vault:registry_rw:username}}`
+/// is the item `registry_rw` (id `r2`, needs approval): another item with the
+/// same label.
+async fn clash_target(s: &Setup, rules: serde_json::Value) {
+    let mut key = CredentialEntry::ssh_key("k9");
+    key.approval_required = true;
+    s.state
+        .credentials
+        .write()
+        .await
+        .insert("registry_rw:username".into(), vec![key]);
+    let pin = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    let (status, made) = admin(
+        &s.app,
+        "POST",
+        "/v1/admin/ssh/targets",
+        Some(
+            &json!({
+                "name": "clash",
+                "host": "clash.lab",
+                "user": "agent",
+                "key": "registry_rw:username",
+                "host_keys": [pin.public_key().to_openssh().unwrap()],
+                "rules": rules,
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+}
+
+async fn replace_item(s: &Setup, name: &str, id: &str) {
+    s.state.credentials.write().await.get_mut(name).unwrap()[0].id = id.to_string();
+}
+
+#[tokio::test]
+async fn a_grant_for_a_target_key_and_a_placeholder_of_its_label_keeps_both_items() {
+    let s = setup_short().await;
+    clash_target(
+        &s,
+        json!([{ "allow": "tf in", "kind": "read", "reads": ["/srv"], "stdin": true }]),
+    )
+    .await;
+    let cmd = json!({
+        "target": "clash",
+        "argv": ["tf", "in"],
+        "stdin": "{{vault:registry_rw:username}}",
+    });
+    let (j, view) = held(&s, &s.token, cmd.clone()).await;
+    assert!(!view.is_one_shot(), "a read rule: a grant");
+    let id = j["approval_id"].as_str().unwrap().to_string();
+    let (status, j) = s.decide_with(&id, r#"{"minutes":5}"#).await;
+    assert_eq!(status, StatusCode::OK, "{j}");
+    // Both items, each with its own id.
+    let mut pairs: Vec<(String, String)> = j["grant"]["credentials"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(j["grant"]["item_ids"].as_array().unwrap())
+        .map(|(n, i)| {
+            (
+                n.as_str().unwrap().to_string(),
+                i.as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    pairs.sort();
+    assert_eq!(
+        pairs,
+        [
+            ("registry_rw".to_string(), "r2".to_string()),
+            ("registry_rw:username".to_string(), "k9".to_string()),
+        ]
+    );
+    let (status, j) = exec(&s, cmd.clone()).await;
+    assert_ne!(j["code"], "approval_pending", "{status} {j}");
+
+    // Either item replaced under its name: the grant does not cover it.
+    for (name, new_id) in [
+        ("registry_rw", "r2-new"),
+        ("registry_rw:username", "k9-new"),
+    ] {
+        replace_item(&s, name, new_id).await;
+        let (j, _) = held(&s, &s.token, cmd.clone()).await;
+        let id = j["approval_id"].as_str().unwrap().to_string();
+        let (status, j) = s.decide_with(&id, r#"{"minutes":5}"#).await;
+        assert_eq!(status, StatusCode::OK, "{j}");
+        let (status, j) = exec(&s, cmd.clone()).await;
+        assert_ne!(j["code"], "approval_pending", "{name}: {status} {j}");
+    }
+}
+
+#[tokio::test]
+async fn a_one_shot_for_a_target_key_and_a_placeholder_of_its_label_is_lost_when_either_is_replaced(
+) {
+    let cmd = json!({
+        "target": "clash",
+        "argv": ["docker", "ps"],
+        "stdin": "{{vault:registry_rw:username}}",
+    });
+    for name in ["registry_rw", "registry_rw:username"] {
+        let s = setup_short().await;
+        clash_target(&s, json!([{ "allow": "docker **", "stdin": true }])).await;
+        let (j, view) = held(&s, &s.token, cmd.clone()).await;
+        assert!(view.is_one_shot());
+        let id = j["approval_id"].as_str().unwrap().to_string();
+        let (status, j) = decide_as_approver(&s.state, &s.app, &id, "approve", None).await;
+        assert_eq!(status, StatusCode::OK, "{j}");
+        // One of the two items is replaced before the approved request is
+        // sent again: it is another request, asked about again.
+        replace_item(&s, name, "replaced").await;
+        let (again, _) = held(&s, &s.token, cmd.clone()).await;
+        assert_ne!(again["approval_id"], id.as_str(), "{name}");
+    }
+}
+
 #[tokio::test]
 async fn a_zero_cap_on_the_target_key_is_shown_as_the_target_key_not_as_the_placeholder_of_that_label(
 ) {

@@ -1211,7 +1211,10 @@ impl Inner {
     /// item). The metadata is read after the data, so a secret made again
     /// before the data was read shows a new time. The version the sync saw,
     /// with the time it was written, is that secret's: a secret made again
-    /// later writes its versions later. A difference (the secret made again,
+    /// later writes its versions later. The settings judged are always those
+    /// of the data answer when it carries them (they came with the values);
+    /// the metadata's only when the answer has none and the metadata is still
+    /// at the version the sync saw. A difference (the secret made again,
     /// a host removed from `ferrowarden_uris`, approval switched on, a setting
     /// that no longer parses) refuses the request before any value leaves,
     /// and starts a refresh through the caller.
@@ -1223,6 +1226,38 @@ impl Inner {
     /// is not, so private-key text cannot reach the field mapper by a race.
     ///
     /// Returns the approval setting of the live metadata.
+    /// The secret's metadata, read now, when it is still the secret the sync
+    /// gave this id (the same `created_time`). One deleted and made again at
+    /// the path since is another item: `CredentialChanged`, which refreshes
+    /// the cache.
+    async fn same_secret(
+        &self,
+        path: &str,
+        label: &str,
+        known: &Known,
+    ) -> FerroResult<SecretMetadata> {
+        let mount = self.mount.as_str();
+        match self
+            .authed(|t| async move { self.api.metadata(&t, mount, path).await })
+            .await
+        {
+            Ok(meta) if meta.created_time == known.created => Ok(meta),
+            Ok(_) => {
+                tracing::warn!(
+                    reason = "secret_made_again",
+                    "A KV secret was deleted and made again at its path since the last sync: it is another item, and the request is refused"
+                );
+                Err(FerroError::CredentialChanged(label.to_string()))
+            }
+            Err(Fail::Api(ApiError::NotFound)) => {
+                Err(FerroError::CredentialNotFound(label.to_string()))
+            }
+            Err(Fail::Api(ApiError::Forbidden)) => Err(unreadable("permission_denied")),
+            Err(Fail::Api(ApiError::BadResponse)) => Err(unreadable("bad_response")),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// [`check_unchanged`](Self::check_unchanged) of a data answer without
     /// its metadata, against what the last sync saw of `id`.
     #[cfg(test)]
@@ -1257,34 +1292,33 @@ impl Inner {
                 .is_some_and(|(v, t)| *v == known.version && *t == known.version_created)
         };
         let live = match live {
+            // The version the sync saw: that secret, judged by the settings
+            // that came with its values.
             Some(seen) if synced_version(&seen) => seen.custom,
-            _ => {
-                let mount = self.mount.as_str();
-                match self
-                    .authed(|t| async move { self.api.metadata(&t, mount, path).await })
-                    .await
-                {
-                    Ok(meta) if meta.created_time == known.created => {
-                        meta.custom_metadata.unwrap_or_default()
-                    }
-                    Ok(_) => {
-                        tracing::warn!(
-                            reason = "secret_made_again",
-                            "A KV secret was deleted and made again at its path since the last sync: it is another item, and the request is refused"
-                        );
-                        return Err(FerroError::CredentialChanged(label.to_string()));
-                    }
-                    Err(Fail::Api(ApiError::NotFound)) => {
-                        return Err(FerroError::CredentialNotFound(label.to_string()))
-                    }
-                    Err(Fail::Api(ApiError::Forbidden)) => {
-                        return Err(unreadable("permission_denied"))
-                    }
-                    Err(Fail::Api(ApiError::BadResponse)) => {
-                        return Err(unreadable("bad_response"))
-                    }
-                    Err(e) => return Err(e.into()),
+            // Another version: the metadata, read after the data, only says
+            // whether it is still that secret. What is judged stays the data
+            // answer's own settings, which came with the values: the metadata
+            // may be of a later version already.
+            Some(seen) => {
+                self.same_secret(path, label, known).await?;
+                seen.custom
+            }
+            // No metadata in the answer: which version the values are is not
+            // known. The metadata's settings are judged only when its current
+            // version is the one the sync saw: the values were read after the
+            // sync and before the metadata, from one secret, so they are of
+            // that version. Otherwise the request is refused and the cache
+            // refreshed, and the next request is judged against the new sync.
+            None => {
+                let meta = self.same_secret(path, label, known).await?;
+                if meta.current_version != known.version {
+                    tracing::warn!(
+                        reason = "version_not_known",
+                        "A KV data answer did not say its version and the secret has a new one since the last sync; the request is refused"
+                    );
+                    return Err(FerroError::CredentialChanged(label.to_string()));
                 }
+                meta.custom_metadata.unwrap_or_default()
             }
         };
         let served = match &*self.state.read().await {

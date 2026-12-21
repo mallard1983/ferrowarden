@@ -1380,9 +1380,19 @@ async fn a_secret_made_again_since_the_sync_is_not_read_under_the_old_id() {
         let r = r.synced().await;
         r.mock.with(|s| s.omit_data_metadata = omit_metadata);
         let id = r.id("a").await;
-        // A new version since the sync is the same secret: read.
+        // A new version since the sync is the same secret: read. Without
+        // the metadata in the data answer, which version was read is not
+        // known: refused until the next sync, then read.
         let bumped = random_secret();
         r.mock.bump("agents/a", json!({"password": bumped}));
+        if omit_metadata {
+            assert!(matches!(
+                r.vault.get_value(Builtin::Password, &id, "a").await,
+                Err(FerroError::CredentialChanged(_))
+            ));
+            r.vault.sync().await.unwrap();
+            assert_eq!(r.id("a").await, id, "the same secret");
+        }
         let read = r
             .vault
             .get_value(Builtin::Password, &id, "a")
@@ -1405,6 +1415,59 @@ async fn a_secret_made_again_since_the_sync_is_not_read_under_the_old_id() {
             Err(FerroError::CredentialChanged(_))
         ));
     }
+}
+
+#[tokio::test]
+async fn a_secret_made_again_at_the_synced_version_with_the_same_settings_is_refused() {
+    for omit_metadata in [false, true] {
+        let r = rig().await;
+        r.mock
+            .put("agents/a", json!({"password": random_secret()}), bound(API));
+        let r = r.synced().await;
+        r.mock.with(|s| s.omit_data_metadata = omit_metadata);
+        let id = r.id("a").await;
+        // Deleted and made again: version 1 again, the same settings, only
+        // written later (and made later).
+        r.mock
+            .remake("agents/a", json!({"password": random_secret()}), bound(API));
+        assert_eq!(r.mock.with(|s| s.secrets["agents/a"].version), 1);
+        assert!(
+            matches!(
+                r.vault.get_value(Builtin::Password, &id, "a").await,
+                Err(FerroError::CredentialChanged(_))
+            ),
+            "omit_metadata={omit_metadata}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_settings_judged_are_those_that_came_with_the_values() {
+    let r = rig().await;
+    r.mock
+        .put("agents/a", json!({"password": random_secret()}), bound(API));
+    let r = r.synced().await;
+    let id = r.id("a").await;
+    // A new version is marked as an SSH key, with key text where the
+    // password was ...
+    r.mock
+        .bump("agents/a", json!({"password": random_secret()}));
+    r.mock.with(|s| {
+        s.secrets.get_mut("agents/a").unwrap().custom =
+            Some(json!({"ferrowarden_uris": API, "ferrowarden_kind": "ssh_key"}));
+        // ... and right after the data is read, the next version is
+        // ordinary again: the metadata read that follows sees that one.
+        s.after_read_custom.push(("agents/a".into(), bound(API)));
+    });
+    assert!(matches!(
+        r.vault.get_value(Builtin::Password, &id, "a").await,
+        Err(FerroError::CredentialChanged(_))
+    ));
+    assert_eq!(
+        r.mock.with(|s| s.secrets["agents/a"].version),
+        3,
+        "the later version was written"
+    );
 }
 
 #[tokio::test]

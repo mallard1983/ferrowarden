@@ -157,6 +157,10 @@ pub(crate) struct MockState {
     /// mount), the mock writes a new version with this data: someone else's
     /// edit between a read and a write. One entry is used once.
     pub after_read: Vec<(String, Value)>,
+    /// After the next read of this secret's current data, the mock writes a
+    /// new version with the same data and these settings (`custom_metadata`):
+    /// someone else's change between the data read and a metadata read.
+    pub after_read_custom: Vec<(String, Value)>,
 }
 
 /// The method id of the mock's TOTP login MFA.
@@ -252,6 +256,7 @@ impl MockState {
             fail_metadata_write: None,
             fail_data_write: None,
             after_read: Vec::new(),
+            after_read_custom: Vec::new(),
         }
     }
 
@@ -800,6 +805,16 @@ async fn handle(State(state): State<Arc<Mutex<MockState>>>, req: Request<Body>) 
                             secret.retire();
                             secret.data = data;
                             secret.version += 1;
+                        }
+                    }
+                    if let Some(i) = s.after_read_custom.iter().position(|(n, _)| *n == name) {
+                        let (_, custom) = s.after_read_custom.remove(i);
+                        if let Some(secret) = s.secrets.get_mut(&name) {
+                            secret.retire();
+                            secret.version += 1;
+                            secret.created = unique_time("2026-11-05T10:00:00");
+                            secret.updated = secret.created.clone();
+                            secret.custom = Some(custom);
                         }
                     }
                 }
