@@ -885,19 +885,18 @@ for vol in vaultwarden-data ferrowarden-keys internal-pki; do
     docker run --rm -e j="$journal" -v "ferrowarden_${vol}:/data" -v /backup-keys:/out alpine \
       sh -c 'if [ -d "/data/$j" ]; then mv "/data/$j" "/out/audit-current-$(date +%Y%m%d%H%M%S)"; fi'
   fi
-  # What the volume held before the restore is kept in a volume of its own: a copy
-  # that fails leaves it to put back. One that is there already is from a restore
-  # that stopped part way, and holds what the volume held before that one: it is
-  # kept as it is, so this can be run again. Remove the -previous volumes once the
-  # stack runs as it should (docker volume rm), and before the next restore.
-  if docker volume inspect "ferrowarden_${vol}-previous" >/dev/null 2>&1; then
-    echo "Keeping ferrowarden_${vol}-previous from the restore before"
-  else
-    docker volume create "ferrowarden_${vol}-previous"
-    docker run --rm -v "ferrowarden_${vol}:/data:ro" -v "ferrowarden_${vol}-previous:/keep" alpine \
-      cp -a /data/. /keep/ || {
-      docker volume rm "ferrowarden_${vol}-previous"; exit 1; }
-  fi
+  # What the volume held before the restore is kept in a volume of its own, in its
+  # `data` directory, before anything in the volume is removed: a copy that fails
+  # leaves it to put back (cp -a /keep/data/. into the emptied volume). `complete`
+  # beside it is written once the copy is whole. One with `complete` is from a
+  # restore that stopped later on and holds what the volume held before that one: it
+  # is kept as it is, so this can be run again. One without is a copy cut off, and
+  # the volume was not touched yet: it is made again. Remove the -previous volumes
+  # once the stack runs as it should (docker volume rm), and before the next restore.
+  docker volume create "ferrowarden_${vol}-previous"
+  docker run --rm -v "ferrowarden_${vol}:/data:ro" -v "ferrowarden_${vol}-previous:/keep" alpine \
+    sh -c 'if [ -e /keep/complete ]; then echo "Keeping the copy of the restore before"; exit 0; fi
+      rm -rf /keep/data && mkdir /keep/data && cp -a /data/. /keep/data/ && sync && touch /keep/complete'
   docker run --rm -v "ferrowarden_${vol}:/data" -v "ferrowarden_${vol}-restore:/from:ro" alpine \
     sh -c 'find /data -mindepth 1 -delete && cp -a /from/. /data/'
   docker volume rm "ferrowarden_${vol}-restore"
