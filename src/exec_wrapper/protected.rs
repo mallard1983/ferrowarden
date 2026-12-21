@@ -453,8 +453,8 @@ fn entry_changeable(dir: &Path, name: &Path, uid: u32) -> Result<bool, Incomplet
 /// looked up in counts, those reached through a link in the middle of a
 /// chain included: the run user could rename or remove that name, or put
 /// one there ([`entry_changeable`]). With `inside`, `path` is a directory
-/// and renaming any entry of it counts too (sticky: none that is not the
-/// run user's own, as before). A name that is not there, or out of the run
+/// and renaming any entry of it counts too (sticky: one the run user owns,
+/// [`owns_an_entry`]). A name that is not there, or out of the run
 /// user's reach, ends the walk: there is nothing beyond it to move.
 fn changeable_on_the_way(path: &Path, uid: u32, inside: bool) -> Result<bool, Incomplete> {
     use std::collections::VecDeque;
@@ -520,7 +520,37 @@ fn changeable_on_the_way(path: &Path, uid: u32, inside: bool) -> Result<bool, In
         }
         dir = entry;
     }
-    Ok(inside && rename_rights(&dir, uid)? == Some(true))
+    if !inside {
+        return Ok(false);
+    }
+    match rename_rights(&dir, uid)? {
+        None => Ok(false),
+        Some(true) => Ok(true),
+        Some(false) => owns_an_entry(&dir, uid),
+    }
+}
+
+/// Whether `uid` owns an entry of the sticky directory `dir`, by the entry
+/// itself (`lstat`): such an entry is its own to rename, and it may be a
+/// protected name moved away already. At most [`MAX_ENTRIES`] are looked
+/// at; a directory with more, or one that cannot be listed to its end, is
+/// [`Incomplete`].
+fn owns_an_entry(dir: &Path, uid: u32) -> Result<bool, Incomplete> {
+    let rd = std::fs::read_dir(dir).map_err(|_| Incomplete)?;
+    for (n, entry) in rd.enumerate() {
+        if n >= MAX_ENTRIES {
+            return Err(Incomplete);
+        }
+        let entry = entry.map_err(|_| Incomplete)?;
+        match std::fs::symlink_metadata(entry.path()) {
+            Ok(md) if md.uid() == uid => return Ok(true),
+            Ok(_) => {}
+            // Gone since it was listed.
+            Err(e) if errno(&e) == libc::ENOENT => {}
+            Err(_) => return Err(Incomplete),
+        }
+    }
+    Ok(false)
 }
 
 /// Whether `uid` could move a protected path out of its name: it could

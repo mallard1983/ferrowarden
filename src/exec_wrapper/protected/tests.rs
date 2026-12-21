@@ -1207,3 +1207,35 @@ fn a_link_in_the_middle_of_a_chain_counts() {
     assert_eq!(shut, Ok(false));
     assert_eq!(shut_leading, Ok(false));
 }
+
+#[test]
+fn a_sticky_leading_directory_with_an_entry_of_the_run_users_own_counts() {
+    if is_root() {
+        return;
+    }
+    let me = sys::getuid();
+    let tmp = fs::metadata("/tmp").unwrap();
+    if tmp.uid() != 0 || tmp.mode() & 0o1777 != 0o1777 {
+        eprintln!("/tmp is not root's and sticky here; not tried");
+        return;
+    }
+    // A name this user moved its protected directory to, in root's sticky
+    // `/tmp`, which a pattern names before its first wildcard.
+    let moved = tempfile::Builder::new()
+        .prefix("ferrowarden-test-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let owned = movable_by(&[], &[PathBuf::from("/tmp")], me);
+    // A sticky directory with entries, none of them the user's.
+    let other = me.wrapping_add(1);
+    let t = tempfile::tempdir().unwrap();
+    let s = t.path().join("s");
+    put(t.path(), "s/f");
+    mode(&s, 0o1777);
+    mode(t.path(), 0o555);
+    let none = movable_by(&[], std::slice::from_ref(&s), other);
+    mode(t.path(), 0o755);
+    drop(moved);
+    assert_eq!(owned, Ok(true));
+    assert_eq!(none, Ok(false));
+}
