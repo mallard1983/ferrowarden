@@ -267,6 +267,12 @@ struct Span {
     form: usize,
 }
 
+/// The most places to replace that one text may hold. Each is kept while the
+/// text is scrubbed, so a text of many short values, one after another, would
+/// take many times its own size: past this, the whole text is replaced. No
+/// answer that is worth reading holds a credential this many times.
+const MOST_PLACES: usize = 1 << 16;
+
 /// Every place of `needle` in `text`, overlapping ones too (`aaaa` twice in
 /// `aaaaa`), so that no part of a second one is left. One that overlaps the
 /// last makes it longer: a text of one repeated character holds as many places
@@ -276,13 +282,15 @@ struct Span {
 /// Knuth-Morris-Pratt automaton goes on while a part of the needle is matched
 /// (a search started again one byte on would check a long needle again at
 /// every place). Where nothing is matched, the fast search takes over again.
-fn places(text: &[u8], needle: &[u8], form: usize) -> Vec<Span> {
+///
+/// `None` when there are more than [`MOST_PLACES`].
+fn places(text: &[u8], needle: &[u8], form: usize) -> Option<Vec<Span>> {
     let m = needle.len();
     let mut found: Vec<Span> = Vec::new();
     if m == 0 {
-        return found;
+        return Some(found);
     }
-    let mut note = |start: usize, end: usize| match found.last_mut() {
+    let note = |found: &mut Vec<Span>, start: usize, end: usize| match found.last_mut() {
         Some(last) if start < last.end => last.end = end,
         _ => found.push(Span { start, end, form }),
     };
@@ -290,9 +298,12 @@ fn places(text: &[u8], needle: &[u8], form: usize) -> Vec<Span> {
     let mut border: Option<Vec<usize>> = None;
     let mut from = 0;
     while let Some(at) = finder.find(&text[from..]) {
+        if found.len() > MOST_PLACES {
+            return None;
+        }
         let start = from + at;
         let mut i = start + m;
-        note(start, i);
+        note(&mut found, start, i);
         let border = border.get_or_insert_with(|| borders(needle));
         let mut q = border[m - 1];
         while q > 0 && i < text.len() {
@@ -304,13 +315,13 @@ fn places(text: &[u8], needle: &[u8], form: usize) -> Vec<Span> {
             }
             i += 1;
             if q == m {
-                note(i - m, i);
+                note(&mut found, i - m, i);
                 q = border[m - 1];
             }
         }
         from = i;
     }
-    found
+    (found.len() <= MOST_PLACES).then_some(found)
 }
 
 /// For each prefix of `needle`, the length of its longest proper prefix that
@@ -388,7 +399,9 @@ impl ScrubSet {
     /// growing each time. Forms that overlap are removed together, so no part
     /// of one is left beside the other.
     fn replace(&self, text: &[u8]) -> Option<Vec<u8>> {
-        let spans = self.spans(text);
+        let Some(spans) = self.spans(text) else {
+            return Some(REDACTED.as_bytes().to_vec());
+        };
         if spans.is_empty() {
             return None;
         }
@@ -418,7 +431,9 @@ impl ScrubSet {
     /// Every other place of a form is replaced.
     fn replace_str_again(&self, text: &str) -> Option<String> {
         let bytes = text.as_bytes();
-        let mut spans = self.spans(bytes);
+        let Some(mut spans) = self.spans(bytes) else {
+            return Some(REDACTED.to_string());
+        };
         if spans.is_empty() {
             return None;
         }
@@ -426,9 +441,14 @@ impl ScrubSet {
         let mut seen = std::collections::HashSet::new();
         for (form, (_, label)) in self.forms.iter().enumerate() {
             if seen.insert(label.as_str()) && label.len() <= bytes.len() {
-                let found = places(bytes, label.as_bytes(), form);
+                let Some(found) = places(bytes, label.as_bytes(), form) else {
+                    return Some(REDACTED.to_string());
+                };
                 if !found.is_empty() {
                     labels = merge(labels, found);
+                    if labels.len() > MOST_PLACES {
+                        return Some(REDACTED.to_string());
+                    }
                 }
             }
         }
@@ -445,18 +465,24 @@ impl ScrubSet {
     }
 
     /// Where the forms are in `text`, in order and without overlaps.
-    fn spans(&self, text: &[u8]) -> Vec<Span> {
+    ///
+    /// `None` when there are more than [`MOST_PLACES`]: the caller replaces
+    /// the whole text.
+    fn spans(&self, text: &[u8]) -> Option<Vec<Span>> {
         let mut spans: Vec<Span> = Vec::new();
         for (form, (needle, _)) in self.forms.iter().enumerate() {
             if needle.len() > text.len() {
                 continue;
             }
-            let found = places(text, needle.as_bytes(), form);
+            let found = places(text, needle.as_bytes(), form)?;
             if !found.is_empty() {
                 spans = merge(spans, found);
+                if spans.len() > MOST_PLACES {
+                    return None;
+                }
             }
         }
-        spans
+        Some(spans)
     }
 
     /// [`replace`](Self::replace) for text.
@@ -494,13 +520,13 @@ pub fn scrub_response_with(body: &str, set: &ScrubSet) -> String {
 /// credential shape ([`SCRUB_PATTERNS`]) is replaced together with what the
 /// shape holds. Replacing the form alone could take the shape apart (a value
 /// whose decoded form is `Bearer`, or `Bearer abcd` beside `abcdLONGTOKEN`),
-/// and the patterns would no longer find the rest. A shape no form touches is
-/// left to the patterns.
+/// and the patterns would no longer find the rest. So are shapes that overlap
+/// each other (`Bearer PVEAPIToken=...`: one pattern's replacement would take
+/// the other's apart). A shape that touches neither is left to the patterns.
 fn replace_with_shapes(body: &str, set: &ScrubSet) -> String {
-    let exact = set.spans(body.as_bytes());
-    if exact.is_empty() {
-        return body.to_string();
-    }
+    let Some(exact) = set.spans(body.as_bytes()) else {
+        return REDACTED.to_string();
+    };
     // Each stretch to replace, and with what: `None` for what a shape holds.
     let mut parts: Vec<(usize, usize, Option<usize>)> = exact
         .iter()
@@ -520,6 +546,9 @@ fn replace_with_shapes(body: &str, set: &ScrubSet) -> String {
             let to = from + body[from..whole.end()].trim_end_matches('"').len();
             of_this.insert(whole.start(), shapes.len());
             shapes.push((whole.start(), whole.end(), from, to));
+            if shapes.len() > MOST_PLACES {
+                return REDACTED.to_string();
+            }
         }
         waiting.push(of_this);
     }
@@ -527,6 +556,41 @@ fn replace_with_shapes(body: &str, set: &ScrubSet) -> String {
     // replaces can overlap another shape in turn (`Bearer` + a value + an
     // `API_TOKEN=`): until no other one does.
     let mut reach: Vec<(usize, usize)> = exact.iter().map(|s| (s.start, s.end)).collect();
+    // Shapes that overlap one another start it too: what each holds is where
+    // the others are looked for. By their start, each against the one that
+    // reaches furthest so far.
+    let mut order: Vec<usize> = (0..shapes.len()).collect();
+    order.sort_by_key(|&i| shapes[i].0);
+    let mut furthest: Option<usize> = None;
+    let mut crossing: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+    for i in order {
+        if let Some(f) = furthest {
+            if shapes[i].0 < shapes[f].1 {
+                crossing.insert(f);
+                crossing.insert(i);
+            }
+        }
+        if furthest.is_none_or(|f| shapes[i].1 > shapes[f].1) {
+            furthest = Some(i);
+        }
+    }
+    for of_this in &mut waiting {
+        of_this.retain(|_, i| !crossing.contains(i));
+    }
+    for &i in &crossing {
+        let (_, _, from, to) = shapes[i];
+        let within = exact.partition_point(|s| s.end <= from);
+        if !exact
+            .get(within)
+            .is_some_and(|s| s.start <= from && to <= s.end)
+        {
+            parts.push((from, to, None));
+            reach.push((from, to));
+        }
+    }
+    if parts.is_empty() {
+        return body.to_string();
+    }
     while let Some((start, end)) = reach.pop() {
         for of_this in &mut waiting {
             // The one that starts at or before `start` may reach into it;

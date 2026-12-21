@@ -728,7 +728,7 @@ fn many_values_and_shapes_in_one_body_are_each_replaced() {
 /// character: they are joined as they are found, into one.
 #[test]
 fn places_that_overlap_are_joined_as_they_are_found() {
-    let spans = places(&b"a".repeat(100_000), b"aaaa", 0);
+    let spans = places(&b"a".repeat(100_000), b"aaaa", 0).expect("one span");
     assert_eq!(spans.len(), 1);
     assert_eq!((spans[0].start, spans[0].end), (0, 100_000));
 }
@@ -758,6 +758,7 @@ fn places_are_every_start_of_the_needle() {
                 }
             }
             let got: Vec<(usize, usize)> = places(text, needle, 0)
+                .expect("a few")
                 .iter()
                 .map(|s| (s.start, s.end))
                 .collect();
@@ -770,7 +771,7 @@ fn places_are_every_start_of_the_needle() {
 /// span, found without checking the needle again at every place.
 #[test]
 fn a_long_repeated_needle_is_found_once_across_the_text() {
-    let spans = places(&b"a".repeat(1 << 20), &b"a".repeat(1 << 19), 0);
+    let spans = places(&b"a".repeat(1 << 20), &b"a".repeat(1 << 19), 0).expect("one span");
     assert_eq!(spans.len(), 1);
     assert_eq!((spans[0].start, spans[0].end), (0, 1 << 20));
 }
@@ -799,8 +800,50 @@ fn a_marker_that_holds_a_form_of_its_value_is_not_replaced_again() {
 fn a_shape_reached_through_another_shape_is_removed_too() {
     let secret = crate::test_values::random_secret();
     let token = crate::test_values::random_secret().to_uppercase();
-    let body = format!("Bearer {secret}PVEAPIToken={token} and more");
-    let out = scrub_response(&body, &[&secret]);
-    assert!(!out.contains(&token), "{out}");
-    assert!(!out.contains(&secret), "{out}");
+    let out = scrub_response(
+        &format!("Bearer {secret}PVEAPIToken={token} and more"),
+        &[&secret],
+    );
+    assert!(
+        out == "Bearer [REDACTED] and more",
+        "the token or a part of it came back"
+    );
+}
+
+/// Shapes that overlap one another with no value of the request in them:
+/// one pattern's replacement does not take the other apart.
+#[test]
+fn shapes_that_overlap_one_another_are_removed_together() {
+    let token = crate::test_values::random_secret().to_uppercase();
+    let out = scrub_response(&format!("Bearer PVEAPIToken={token} and more"), &[]);
+    assert!(
+        out == "Bearer [REDACTED] and more",
+        "the token or a part of it came back"
+    );
+    // One alone keeps what it keeps.
+    let out = scrub_response(&format!("x PVEAPIToken={token} y"), &[]);
+    assert!(out == "x PVEAPIToken=[REDACTED] y", "the token came back");
+}
+
+/// A text with more places to replace than are kept is replaced whole, so
+/// scrubbing it does not take many times its size; one with as many as are
+/// kept is replaced place by place.
+#[test]
+fn a_text_with_too_many_places_is_replaced_whole() {
+    let secret = crate::test_values::random_secret();
+    let many = |n: usize| vec![secret.as_str(); n].join(",");
+    let out = scrub_response(&many(super::MOST_PLACES + 1), &[&secret]);
+    assert!(out == "[REDACTED]", "it was not replaced whole");
+    let out = scrub_response(&many(super::MOST_PLACES), &[&secret]);
+    assert!(
+        out == vec!["[REDACTED]"; super::MOST_PLACES].join(","),
+        "it was not replaced place by place"
+    );
+    // The same for shapes, which no value of the request holds.
+    let token = crate::test_values::random_secret();
+    let shapes = vec![format!("Bearer {token}"); super::MOST_PLACES + 1].join(" ");
+    assert!(
+        scrub_response(&shapes, &[&secret]) == "[REDACTED]",
+        "the shapes were not replaced whole"
+    );
 }
