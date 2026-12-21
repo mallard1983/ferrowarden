@@ -298,7 +298,7 @@ Where: `src/bin/ferrowarden-read.rs`, `src/read/`, `src/ssh/read_ticket.rs` (the
 
 ### The shared protected lock
 
-`/run/ferrowarden-exec/protected.lock`: `ferrowarden-install` holds it exclusively for a write, `ferrowarden-compose` and `ferrowarden-read` hold it shared for a call. So no file is written while one of them works, and neither works while a file is being written. A call that cannot get a lock in 30 seconds is `lock_busy`. An `up` holds the shared lock while it pulls, so a `write-file` in that time can be refused `lock_busy`; `pull` first avoids that.
+`/run/ferrowarden-exec/protected.lock`: `ferrowarden-install` holds it exclusively for a write, `ferrowarden-compose` and `ferrowarden-read` hold it shared for a call. So no file is written while one of them works, and neither works while a file is being written. A write that waits holds the turnstile `protected.lock.wait`, which every shared holder passes through first, so calls that overlap one another can't keep a write out. A call that cannot get a lock in 30 seconds is `lock_busy`. An `up` holds the shared lock while it pulls, so a `write-file` in that time can be refused `lock_busy`; `pull` first avoids that.
 
 ---
 

@@ -59,6 +59,7 @@ pub(crate) mod accounts;
 pub(crate) mod clockfloor;
 mod daemons;
 pub(crate) mod fsx;
+pub(crate) mod helper;
 pub(crate) mod hostconf;
 pub(crate) mod lock;
 // The other helpers ask it more than the installer does.
@@ -66,6 +67,7 @@ pub(crate) mod lock;
 pub(crate) mod mountinfo;
 mod mounts;
 pub(crate) mod spent;
+pub(crate) mod start;
 mod stores;
 pub(crate) mod written;
 

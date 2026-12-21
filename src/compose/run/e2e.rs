@@ -16,6 +16,7 @@ use aws_lc_rs::signature::{PqdsaKeyPair, ML_DSA_87_SIGNING};
 
 use super::*;
 use crate::compose::{docker, hostfs, policy, reason};
+use crate::install::lock;
 use crate::install::reason as install_reason;
 
 const IMAGE: &str =

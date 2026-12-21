@@ -6,7 +6,10 @@
 //!
 //! This file depends on `std`, `thiserror` and `aws-lc-rs` only, and on
 //! nothing else in this crate, so `ferrowarden-install` can `#[path]`-include
-//! the very same module and the two ends can never drift apart.
+//! the very same module and the two ends can never drift apart. The compose
+//! and read tickets (`compose_ticket.rs`, `read_ticket.rs`) are framed and
+//! signed the same way and take their shared parts from here: the field
+//! reader, the frame, the signature and the time window.
 //!
 //! # Wire format (version 1)
 //!
@@ -17,8 +20,8 @@
 //! ```
 //!
 //! The body is *fields*, each `tag: u8, len: u32, value: len bytes`, in any
-//! order, each tag once (the group at most once). A tag not in the table, or
-//! repeated, refuses the ticket: version 1 has no optional tags.
+//! order, each tag once. A tag not in the table, or repeated, refuses the
+//! ticket. Every tag is required but `group`, which is optional.
 //!
 //! | tag  | name        | value |
 //! |------|-------------|-------|
@@ -60,6 +63,8 @@ pub const PUBLIC_KEY_LEN: usize = 2592;
 pub const MAX_TICKET: usize = 16 * 1024;
 /// The most bytes of a ticket's body.
 pub const MAX_BODY: usize = 8 * 1024;
+/// The most bytes of a protected list, as a compose or a read ticket binds it.
+pub const MAX_LIST: u64 = 4 * 1024 * 1024;
 /// The most bytes of a file's content.
 pub const MAX_CONTENT: u64 = 1024 * 1024;
 /// The longest a ticket may be good for, in seconds.
@@ -93,9 +98,9 @@ const TAG_EXPIRES: u8 = 0x08;
 const TAG_APPROVAL_ID: u8 = 0x09;
 const TAG_PORT: u8 = 0x0a;
 
-/// Why a ticket was not accepted. Each maps to the reason code
-/// `ferrowarden-install` prints ([`TicketError::reason`]); none carries any
-/// of the ticket's content.
+/// Why a ticket of any kind was not accepted. Each maps to the reason code
+/// the helper prints ([`TicketError::reason`]); none carries any of the
+/// ticket's content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum TicketError {
     /// Too long or too short, wrong magic or version, a field that is
@@ -114,7 +119,7 @@ pub enum TicketError {
 }
 
 impl TicketError {
-    /// The reason code `ferrowarden-install` prints.
+    /// The reason code the helper prints.
     pub fn reason(self) -> &'static str {
         match self {
             Self::Malformed => "bad_ticket",
@@ -155,15 +160,16 @@ pub fn valid_path(path: &str) -> bool {
 }
 
 /// A name that goes into a lookup by exact match: no control characters,
-/// and not `:` (the separator of `/etc/group`).
-fn plain_name(s: &str, max: usize, allow_colon: bool) -> bool {
+/// and not `:` (the separator of `/etc/group`) unless `allow_colon`.
+pub(crate) fn plain_name(s: &str, max: usize, allow_colon: bool) -> bool {
     !s.is_empty()
         && s.len() <= max
         && s.chars()
             .all(|c| !c.is_control() && (allow_colon || c != ':'))
 }
 
-fn put(out: &mut Vec<u8>, tag: u8, value: &[u8]) {
+/// Appends one field: `tag u8 | len u32 | value`.
+pub(crate) fn put(out: &mut Vec<u8>, tag: u8, value: &[u8]) {
     out.push(tag);
     out.extend_from_slice(&(value.len() as u32).to_be_bytes());
     out.extend_from_slice(value);
@@ -204,48 +210,10 @@ impl Ticket {
         public_key_raw: &[u8],
         now_unix: u64,
     ) -> Result<Ticket, TicketError> {
-        if bytes.len() > MAX_TICKET {
-            return Err(TicketError::Malformed);
-        }
-        let mut cur = Cursor { data: bytes };
-        if cur.take(4)? != MAGIC {
-            return Err(TicketError::Malformed);
-        }
-        if cur.u16()? != VERSION {
-            return Err(TicketError::Malformed);
-        }
-        let body_len = cur.u32()? as usize;
-        if body_len > MAX_BODY {
-            return Err(TicketError::Malformed);
-        }
-        let body = cur.take(body_len)?;
-        let signed_len = bytes.len() - cur.data.len();
-        if cur.u32()? as usize != SIGNATURE_LEN {
-            return Err(TicketError::Malformed);
-        }
-        let signature = cur.take(SIGNATURE_LEN)?;
-        if !cur.data.is_empty() {
-            return Err(TicketError::Malformed);
-        }
-        let ticket = parse_body(body)?;
-
-        let mut message = Vec::with_capacity(SIGN_CONTEXT.len() + signed_len);
-        message.extend_from_slice(SIGN_CONTEXT);
-        message.extend_from_slice(&bytes[..signed_len]);
-        if public_key_raw.len() != PUBLIC_KEY_LEN
-            || UnparsedPublicKey::new(&ML_DSA_87, public_key_raw)
-                .verify(&message, signature)
-                .is_err()
-        {
-            return Err(TicketError::BadSignature);
-        }
-
-        if now_unix.saturating_add(CLOCK_SKEW) < ticket.not_before {
-            return Err(TicketError::NotYetValid);
-        }
-        if now_unix >= ticket.expires {
-            return Err(TicketError::Expired);
-        }
+        let framed = Framed::of(bytes, MAGIC)?;
+        let ticket = parse_body(framed.body)?;
+        framed.check_signature(SIGN_CONTEXT, public_key_raw)?;
+        check_window(now_unix, ticket.not_before, ticket.expires)?;
         Ok(ticket)
     }
 }
@@ -253,13 +221,24 @@ impl Ticket {
 /// Wraps a body: header, body, then the signature over [`SIGN_CONTEXT`] and
 /// all of it. Tests use it to sign bodies the encoder would not make.
 pub fn sign_body(body: &[u8], key: &PqdsaKeyPair) -> Vec<u8> {
+    sign_framed(MAGIC, SIGN_CONTEXT, body, key)
+}
+
+/// Frames a ticket of the kind `magic`: header, body, then the signature over
+/// `context` and all of it.
+pub(crate) fn sign_framed(
+    magic: &[u8; 4],
+    context: &[u8],
+    body: &[u8],
+    key: &PqdsaKeyPair,
+) -> Vec<u8> {
     let mut out = Vec::with_capacity(10 + body.len() + 4 + SIGNATURE_LEN);
-    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(magic);
     out.extend_from_slice(&VERSION.to_be_bytes());
     out.extend_from_slice(&(body.len() as u32).to_be_bytes());
     out.extend_from_slice(body);
-    let mut message = Vec::with_capacity(SIGN_CONTEXT.len() + out.len());
-    message.extend_from_slice(SIGN_CONTEXT);
+    let mut message = Vec::with_capacity(context.len() + out.len());
+    message.extend_from_slice(context);
     message.extend_from_slice(&out);
     let mut signature = vec![0u8; SIGNATURE_LEN];
     // A failure to sign with a loaded key is a bug in the library, not a
@@ -273,17 +252,102 @@ pub fn sign_body(body: &[u8], key: &PqdsaKeyPair) -> Vec<u8> {
     out
 }
 
+/// A ticket's frame, taken apart and not yet checked: its body, what the
+/// signature covers, and the signature.
+pub(crate) struct Framed<'a> {
+    pub body: &'a [u8],
+    signed: &'a [u8],
+    signature: &'a [u8],
+}
+
+impl<'a> Framed<'a> {
+    /// The sizes and the frame of a ticket of the kind `magic`: at most
+    /// [`MAX_TICKET`] bytes, version 1, a body of at most [`MAX_BODY`] bytes,
+    /// a signature of [`SIGNATURE_LEN`] bytes and nothing after it.
+    pub(crate) fn of(bytes: &'a [u8], magic: &[u8; 4]) -> Result<Self, TicketError> {
+        if bytes.len() > MAX_TICKET {
+            return Err(TicketError::Malformed);
+        }
+        let mut cur = Cursor::new(bytes);
+        if cur.take(4)? != magic {
+            return Err(TicketError::Malformed);
+        }
+        if cur.u16()? != VERSION {
+            return Err(TicketError::Malformed);
+        }
+        let body_len = cur.u32()? as usize;
+        if body_len > MAX_BODY {
+            return Err(TicketError::Malformed);
+        }
+        let body = cur.take(body_len)?;
+        let signed = &bytes[..bytes.len() - cur.data.len()];
+        if cur.u32()? as usize != SIGNATURE_LEN {
+            return Err(TicketError::Malformed);
+        }
+        let signature = cur.take(SIGNATURE_LEN)?;
+        if !cur.data.is_empty() {
+            return Err(TicketError::Malformed);
+        }
+        Ok(Self {
+            body,
+            signed,
+            signature,
+        })
+    }
+
+    /// The signature, against `public_key_raw` (the raw ML-DSA-87 public
+    /// key), over `context` and the signed part.
+    pub(crate) fn check_signature(
+        &self,
+        context: &[u8],
+        public_key_raw: &[u8],
+    ) -> Result<(), TicketError> {
+        let mut message = Vec::with_capacity(context.len() + self.signed.len());
+        message.extend_from_slice(context);
+        message.extend_from_slice(self.signed);
+        if public_key_raw.len() != PUBLIC_KEY_LEN
+            || UnparsedPublicKey::new(&ML_DSA_87, public_key_raw)
+                .verify(&message, self.signature)
+                .is_err()
+        {
+            return Err(TicketError::BadSignature);
+        }
+        Ok(())
+    }
+}
+
+/// The time window: `not_before` may be up to [`CLOCK_SKEW`] seconds ahead
+/// of the clock; `expires` is exact.
+pub(crate) fn check_window(
+    now_unix: u64,
+    not_before: u64,
+    expires: u64,
+) -> Result<(), TicketError> {
+    if now_unix.saturating_add(CLOCK_SKEW) < not_before {
+        return Err(TicketError::NotYetValid);
+    }
+    if now_unix >= expires {
+        return Err(TicketError::Expired);
+    }
+    Ok(())
+}
+
 /// The raw public key of `key`, as the host stores it.
 pub fn public_key_raw(key: &PqdsaKeyPair) -> Vec<u8> {
     key.public_key().as_ref().to_vec()
 }
 
-struct Cursor<'a> {
-    data: &'a [u8],
+/// Reads a ticket's bytes from the front.
+pub(crate) struct Cursor<'a> {
+    pub data: &'a [u8],
 }
 
 impl<'a> Cursor<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8], TicketError> {
+    pub(crate) fn new(data: &'a [u8]) -> Self {
+        Self { data }
+    }
+
+    pub(crate) fn take(&mut self, n: usize) -> Result<&'a [u8], TicketError> {
         if self.data.len() < n {
             return Err(TicketError::Malformed);
         }
@@ -292,22 +356,24 @@ impl<'a> Cursor<'a> {
         Ok(head)
     }
 
-    fn u16(&mut self) -> Result<u16, TicketError> {
+    pub(crate) fn u16(&mut self) -> Result<u16, TicketError> {
         let b = self.take(2)?;
         Ok(u16::from_be_bytes([b[0], b[1]]))
     }
 
-    fn u32(&mut self) -> Result<u32, TicketError> {
+    pub(crate) fn u32(&mut self) -> Result<u32, TicketError> {
         let b = self.take(4)?;
         Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
     }
 }
 
-fn text(value: &[u8]) -> Result<&str, TicketError> {
+/// A field's value as UTF-8.
+pub(crate) fn text(value: &[u8]) -> Result<&str, TicketError> {
     std::str::from_utf8(value).map_err(|_| TicketError::Malformed)
 }
 
-fn u64_of(value: &[u8]) -> Result<u64, TicketError> {
+/// A field's value as a `u64`: eight bytes.
+pub(crate) fn u64_of(value: &[u8]) -> Result<u64, TicketError> {
     let b: [u8; 8] = value.try_into().map_err(|_| TicketError::Malformed)?;
     Ok(u64::from_be_bytes(b))
 }
@@ -334,7 +400,7 @@ fn parse_body(body: &[u8]) -> Result<Ticket, TicketError> {
     let mut approval_id = None;
     let mut port = None;
 
-    let mut cur = Cursor { data: body };
+    let mut cur = Cursor::new(body);
     while !cur.data.is_empty() {
         let tag = cur.take(1)?[0];
         let len = cur.u32()? as usize;

@@ -159,7 +159,9 @@ fn parse(bytes: &[u8], name: &OsStr) -> Result<Written, ()> {
 
 /// The record of `path`, or `None` when there is none. A record that is
 /// garbled, or whose `path` is not the one asked for, is `Err`: the reader
-/// must not treat it as "absent" and so as "not written".
+/// must not treat it as "absent" and so as "not written". The helpers read
+/// every record at once ([`all`]); the tests look one up.
+#[cfg(test)]
 pub(crate) fn lookup(dir: &OwnedFd, path: &str) -> Result<Option<Written>, ()> {
     if !valid_path(path) {
         return Err(());
@@ -175,11 +177,19 @@ pub(crate) fn lookup(dir: &OwnedFd, path: &str) -> Result<Option<Written>, ()> {
     Ok(Some(record))
 }
 
-/// Every record, at most [`MAX_RECORDS`]. Strict in the same way as
-/// [`lookup`]: anything in the directory that is not a record (except a
-/// leftover temporary file of a writer that did not finish) is `Err`.
+/// Every record, at most [`MAX_RECORDS`]. Strict: a record that is garbled,
+/// or anything in the directory that is not a record (except a leftover
+/// temporary file of a writer that did not finish), is `Err`. So is a
+/// directory with more names than one listing takes ([`spent::list_whole`]):
+/// leftover files could push real records past the cut, and a record left
+/// out would be a file taken as not written.
 pub(crate) fn all(dir: &OwnedFd) -> Result<Vec<Written>, ()> {
-    let names = spent::list(dir).map_err(|_| ())?;
+    all_within(dir, spent::LIST_MAX)
+}
+
+/// [`all`], with a listing of at most `max` names.
+fn all_within(dir: &OwnedFd, max: usize) -> Result<Vec<Written>, ()> {
+    let names = spent::list_whole(dir, max).map_err(|_| ())?;
     let mut out = Vec::new();
     for name in &names {
         if is_temp_name(name) {
@@ -429,6 +439,26 @@ mod tests {
             let t = dir();
             put(&t, OsStr::new(stranger), "{}");
             assert!(all(&t.fd).is_err(), "{stranger}");
+        }
+    }
+
+    /// Leftover files of writers that did not finish fill a listing up to its
+    /// cut. The records behind them are not dropped: the list is an error.
+    #[test]
+    fn a_listing_that_is_cut_short_is_an_error() {
+        let t = dir();
+        for n in 0..3 {
+            record(&t.fd, &format!("/srv/x{n}"), "t", 22, &random_hash()).unwrap();
+        }
+        for n in 0..5 {
+            let leftover = format!("{TEMP_PREFIX}{n:016x}");
+            put(&t, OsStr::new(&leftover), "half a rec");
+        }
+        // A listing moves the descriptor it is made from: each has its own.
+        let fd = || Fs::reopen_dir(&t.fd).unwrap();
+        assert_eq!(all_within(&fd(), 8).unwrap().len(), 3);
+        for max in [0, 1, 4, 7] {
+            assert!(all_within(&fd(), max).is_err(), "{max}");
         }
     }
 

@@ -19,10 +19,11 @@
 //! project registered for another; the helper checks its list against the
 //! ticket but does not take it, and does not spend the ticket.
 //!
-//! This file depends on `std`, `thiserror` and `aws-lc-rs` only, and on
-//! nothing else in this crate (not even the install ticket), so the server
-//! and `ferrowarden-compose` can each `#[path]`-include the very same module
-//! and the two ends can never drift apart.
+//! This file depends on `std`, `thiserror`, `aws-lc-rs` and the install
+//! ticket (`ticket.rs`, whose frame, signature, time window, field reader and
+//! limits it shares), and on nothing else in this crate, so the server and
+//! `ferrowarden-compose` can each `#[path]`-include the very same two modules and
+//! the two ends can never drift apart.
 //!
 //! # Wire format (version 1)
 //!
@@ -61,35 +62,29 @@
 // Each binary that includes this file uses a different part of it.
 #![allow(dead_code)]
 
-use aws_lc_rs::signature::{KeyPair, PqdsaKeyPair, UnparsedPublicKey, ML_DSA_87};
+use aws_lc_rs::signature::PqdsaKeyPair;
+
+use super::ticket::{
+    check_window, plain_name, port_of, put, sign_framed, text, u64_of, Cursor, Framed,
+};
+// The frame, its limits and the errors are the install ticket's. Each
+// binary that includes this file asks for some of them.
+#[cfg(test)]
+use super::ticket::public_key_raw;
+#[allow(unused_imports)]
+pub use super::ticket::{
+    TicketError, CLOCK_SKEW, MAX_BODY, MAX_HOST, MAX_LIFETIME, MAX_LIST, MAX_TICKET,
+    PUBLIC_KEY_LEN, SIGNATURE_LEN, VERSION,
+};
 
 /// The first four bytes of a ticket.
 pub const MAGIC: &[u8; 4] = b"FWCT";
-/// The only version there is.
-pub const VERSION: u16 = 1;
 /// Put in front of what is signed, so a signature made for another purpose
 /// with the same key (an install ticket's, say) never verifies as a compose
 /// ticket.
 pub const SIGN_CONTEXT: &[u8] = b"ferrowarden-compose ticket v1\0";
-/// The length of an ML-DSA-87 signature.
-pub const SIGNATURE_LEN: usize = 4627;
-/// The length of an ML-DSA-87 public key.
-pub const PUBLIC_KEY_LEN: usize = 2592;
-/// The most bytes of a whole ticket. Anything longer is refused unread.
-pub const MAX_TICKET: usize = 16 * 1024;
-/// The most bytes of a ticket's body.
-pub const MAX_BODY: usize = 8 * 1024;
-/// The most bytes of a protected list.
-pub const MAX_LIST: u64 = 4 * 1024 * 1024;
-/// The longest a ticket may be good for, in seconds.
-pub const MAX_LIFETIME: u64 = 900;
-/// How far a host's clock may be behind the server's, in seconds. It applies
-/// to `not_before` only: a ticket never lives longer than it says.
-pub const CLOCK_SKEW: u64 = 120;
 /// The longest target name, in bytes.
 pub const MAX_TARGET: usize = 128;
-/// The longest host, in bytes: the one limit of every host check.
-pub use super::ticket::MAX_HOST;
 /// The longest project name, in bytes.
 pub const MAX_PROJECT: usize = 63;
 /// The longest approval id, in bytes.
@@ -107,38 +102,6 @@ const TAG_EXPIRES: u8 = 0x09;
 const TAG_APPROVAL_ID: u8 = 0x0a;
 const TAG_HOST: u8 = 0x0b;
 const TAG_PORT: u8 = 0x0c;
-
-/// Why a ticket was not accepted. Each maps to the reason code
-/// `ferrowarden-compose` prints ([`TicketError::reason`]); none carries any
-/// of the ticket's content.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum TicketError {
-    /// Too long or too short, wrong magic or version, a field that is
-    /// missing, repeated, unknown or out of bounds, or bytes left over.
-    #[error("the ticket is malformed")]
-    Malformed,
-    /// The signature is not the public key's.
-    #[error("the ticket's signature is not valid")]
-    BadSignature,
-    /// The ticket's time is up.
-    #[error("the ticket has expired")]
-    Expired,
-    /// The ticket is not valid yet.
-    #[error("the ticket is not valid yet")]
-    NotYetValid,
-}
-
-impl TicketError {
-    /// The reason code `ferrowarden-compose` prints.
-    pub fn reason(self) -> &'static str {
-        match self {
-            Self::Malformed => "bad_ticket",
-            Self::BadSignature => "bad_signature",
-            Self::Expired => "ticket_expired",
-            Self::NotYetValid => "ticket_not_yet_valid",
-        }
-    }
-}
 
 /// What a ticket lets the helper do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -230,17 +193,6 @@ pub fn valid_project(name: &str) -> bool {
         && b.last() != Some(&b'-')
 }
 
-/// A name that goes into a lookup by exact match: no control characters.
-fn plain_name(s: &str, max: usize) -> bool {
-    !s.is_empty() && s.len() <= max && s.chars().all(|c| !c.is_control())
-}
-
-fn put(out: &mut Vec<u8>, tag: u8, value: &[u8]) {
-    out.push(tag);
-    out.extend_from_slice(&(value.len() as u32).to_be_bytes());
-    out.extend_from_slice(value);
-}
-
 impl ComposeTicket {
     /// The body's fields, in tag order.
     fn encode_body(&self) -> Vec<u8> {
@@ -280,48 +232,10 @@ impl ComposeTicket {
         public_key_raw: &[u8],
         now_unix: u64,
     ) -> Result<ComposeTicket, TicketError> {
-        if bytes.len() > MAX_TICKET {
-            return Err(TicketError::Malformed);
-        }
-        let mut cur = Cursor { data: bytes };
-        if cur.take(4)? != MAGIC {
-            return Err(TicketError::Malformed);
-        }
-        if cur.u16()? != VERSION {
-            return Err(TicketError::Malformed);
-        }
-        let body_len = cur.u32()? as usize;
-        if body_len > MAX_BODY {
-            return Err(TicketError::Malformed);
-        }
-        let body = cur.take(body_len)?;
-        let signed_len = bytes.len() - cur.data.len();
-        if cur.u32()? as usize != SIGNATURE_LEN {
-            return Err(TicketError::Malformed);
-        }
-        let signature = cur.take(SIGNATURE_LEN)?;
-        if !cur.data.is_empty() {
-            return Err(TicketError::Malformed);
-        }
-        let ticket = parse_body(body)?;
-
-        let mut message = Vec::with_capacity(SIGN_CONTEXT.len() + signed_len);
-        message.extend_from_slice(SIGN_CONTEXT);
-        message.extend_from_slice(&bytes[..signed_len]);
-        if public_key_raw.len() != PUBLIC_KEY_LEN
-            || UnparsedPublicKey::new(&ML_DSA_87, public_key_raw)
-                .verify(&message, signature)
-                .is_err()
-        {
-            return Err(TicketError::BadSignature);
-        }
-
-        if now_unix.saturating_add(CLOCK_SKEW) < ticket.not_before {
-            return Err(TicketError::NotYetValid);
-        }
-        if now_unix >= ticket.expires {
-            return Err(TicketError::Expired);
-        }
+        let framed = Framed::of(bytes, MAGIC)?;
+        let ticket = parse_body(framed.body)?;
+        framed.check_signature(SIGN_CONTEXT, public_key_raw)?;
+        check_window(now_unix, ticket.not_before, ticket.expires)?;
         Ok(ticket)
     }
 }
@@ -329,72 +243,7 @@ impl ComposeTicket {
 /// Wraps a body: header, body, then the signature over [`SIGN_CONTEXT`] and
 /// all of it. Tests use it to sign bodies the encoder would not make.
 pub fn sign_body(body: &[u8], key: &PqdsaKeyPair) -> Vec<u8> {
-    let mut out = Vec::with_capacity(10 + body.len() + 4 + SIGNATURE_LEN);
-    out.extend_from_slice(MAGIC);
-    out.extend_from_slice(&VERSION.to_be_bytes());
-    out.extend_from_slice(&(body.len() as u32).to_be_bytes());
-    out.extend_from_slice(body);
-    let mut message = Vec::with_capacity(SIGN_CONTEXT.len() + out.len());
-    message.extend_from_slice(SIGN_CONTEXT);
-    message.extend_from_slice(&out);
-    let mut signature = vec![0u8; SIGNATURE_LEN];
-    // A failure to sign with a loaded key is a bug in the library, not a
-    // state this code can recover from.
-    let n = key
-        .sign(&message, &mut signature)
-        .expect("ML-DSA-87 signing failed");
-    signature.truncate(n);
-    out.extend_from_slice(&(signature.len() as u32).to_be_bytes());
-    out.extend_from_slice(&signature);
-    out
-}
-
-/// The raw public key of `key`, as the host stores it.
-pub fn public_key_raw(key: &PqdsaKeyPair) -> Vec<u8> {
-    key.public_key().as_ref().to_vec()
-}
-
-struct Cursor<'a> {
-    data: &'a [u8],
-}
-
-impl<'a> Cursor<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8], TicketError> {
-        if self.data.len() < n {
-            return Err(TicketError::Malformed);
-        }
-        let (head, rest) = self.data.split_at(n);
-        self.data = rest;
-        Ok(head)
-    }
-
-    fn u16(&mut self) -> Result<u16, TicketError> {
-        let b = self.take(2)?;
-        Ok(u16::from_be_bytes([b[0], b[1]]))
-    }
-
-    fn u32(&mut self) -> Result<u32, TicketError> {
-        let b = self.take(4)?;
-        Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
-    }
-}
-
-fn text(value: &[u8]) -> Result<&str, TicketError> {
-    std::str::from_utf8(value).map_err(|_| TicketError::Malformed)
-}
-
-fn u64_of(value: &[u8]) -> Result<u64, TicketError> {
-    let b: [u8; 8] = value.try_into().map_err(|_| TicketError::Malformed)?;
-    Ok(u64::from_be_bytes(b))
-}
-
-/// A port: two bytes, not 0.
-fn port_of(value: &[u8]) -> Result<u16, TicketError> {
-    let b: [u8; 2] = value.try_into().map_err(|_| TicketError::Malformed)?;
-    match u16::from_be_bytes(b) {
-        0 => Err(TicketError::Malformed),
-        port => Ok(port),
-    }
+    sign_framed(MAGIC, SIGN_CONTEXT, body, key)
 }
 
 /// Parses the body's fields and checks every bound.
@@ -412,7 +261,7 @@ fn parse_body(body: &[u8]) -> Result<ComposeTicket, TicketError> {
     let mut host = None;
     let mut port = None;
 
-    let mut cur = Cursor { data: body };
+    let mut cur = Cursor::new(body);
     while !cur.data.is_empty() {
         let tag = cur.take(1)?[0];
         let len = cur.u32()? as usize;
@@ -448,8 +297,8 @@ fn parse_body(body: &[u8]) -> Result<ComposeTicket, TicketError> {
     let list_size = list_size.ok_or_else(bad)?;
     let not_before = not_before.ok_or_else(bad)?;
     let expires = expires.ok_or_else(bad)?;
-    if !plain_name(target, MAX_TARGET)
-        || !plain_name(host, MAX_HOST)
+    if !plain_name(target, MAX_TARGET, true)
+        || !plain_name(host, MAX_HOST, true)
         || list_size == 0
         || list_size > MAX_LIST
         || expires <= not_before
@@ -465,7 +314,7 @@ fn parse_body(body: &[u8]) -> Result<ComposeTicket, TicketError> {
         (Action::Recheck, _, _) => return Err(bad()),
         (Action::Status, Some(p), None) if valid_project(p) => {}
         (Action::Status, _, _) => return Err(bad()),
-        (_, Some(p), Some(a)) if valid_project(p) && plain_name(a, MAX_APPROVAL_ID) => {}
+        (_, Some(p), Some(a)) if valid_project(p) && plain_name(a, MAX_APPROVAL_ID, true) => {}
         _ => return Err(bad()),
     }
     Ok(ComposeTicket {

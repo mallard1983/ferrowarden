@@ -11,7 +11,6 @@ use crate::install::fsx::{cstring, errno};
 // These numbers are the same on every architecture Ferrowarden is built for.
 const SYS_OPEN_TREE: libc::c_long = 428;
 const SYS_MOVE_MOUNT: libc::c_long = 429;
-const SYS_CLOSE_RANGE: libc::c_long = 436;
 const SYS_OPENAT2: libc::c_long = 437;
 const SYS_MOUNT_SETATTR: libc::c_long = 442;
 
@@ -128,29 +127,9 @@ pub(crate) fn bind(file: &OwnedFd, dir: &OwnedFd, name: &OsStr, attrs: u64) -> R
     Ok(())
 }
 
-fn close_range(first: RawFd, flags: libc::c_long) -> Result<(), i32> {
-    // SAFETY: a plain call with integers. What it closes is the caller's
-    // promise (see the two functions below).
-    check(unsafe {
-        libc::syscall(
-            SYS_CLOSE_RANGE,
-            first as libc::c_long,
-            libc::c_uint::MAX as libc::c_long,
-            flags,
-        )
-    })
-    .map(drop)
-}
-
 /// Marks every descriptor from `first` on to be closed by `execve`.
 pub(crate) fn close_on_exec_from(first: RawFd) -> Result<(), i32> {
-    close_range(first, CLOSE_RANGE_CLOEXEC)
-}
-
-/// Closes every descriptor from `first` on. Only for the start of the
-/// program, before it has opened anything.
-pub(crate) fn close_from(first: RawFd) -> Result<(), i32> {
-    close_range(first, 0)
+    crate::install::start::close_range(first, CLOSE_RANGE_CLOEXEC)
 }
 
 pub(crate) fn set_not_dumpable() -> Result<(), i32> {

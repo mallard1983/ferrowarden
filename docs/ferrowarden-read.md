@@ -182,7 +182,7 @@ In order:
 
 1. No argument, root, called by a run user, and the host's files as they should be.
 2. The ticket and the list arrive within 30 seconds. The ticket's signature, its window, its list, its host and port, the read's definition, its target and its choices are checked.
-3. The locks, within 30 seconds. `/run/ferrowarden-exec/protected.lock` is shared until the command has ended, so `write-file` puts no file on the host meanwhile. A `write-file` waits up to 30 seconds and is then refused as busy.
+3. The locks, within 30 seconds. `/run/ferrowarden-exec/protected.lock` is shared until the command has ended, so `write-file` puts no file on the host meanwhile. A `write-file` waits up to 30 seconds and is then refused as busy. While it waits, no new read starts (it waits at the turnstile `protected.lock.wait`), so reads that overlap can't keep a write out for good.
 4. The ticket is spent, and its list of protected paths is kept for that target. The list has the paths of every target with the same `host` in Ferrowarden. The helper goes by it, by the lists that other targets' calls have left on this host, and by what `write-file` has recorded.
 5. The container runtimes and `reads.conf`, within 10 seconds.
 6. For `firewall`, the copy of the rules, within 10 seconds each to read and to make it.

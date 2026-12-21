@@ -145,7 +145,7 @@ impl Lab {
         let key = PqdsaKeyPair::generate(&ML_DSA_87_SIGNING).unwrap();
         put(
             "/etc/ferrowarden-exec/install.pub",
-            &crate::read_ticket::public_key_raw(&key),
+            &crate::ticket::public_key_raw(&key),
             0o644,
         );
         put(

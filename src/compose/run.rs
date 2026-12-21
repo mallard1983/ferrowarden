@@ -40,8 +40,9 @@ use super::policy::{self, Verdict};
 use super::{reason, Refusal};
 use crate::compose_ticket::{self, Action, ComposeTicket};
 use crate::install::accounts::{self, Accounts, RunIds};
+use crate::install::helper::{lock_and_spend, read_part, Places, Stop};
 use crate::install::hostconf::{self, HostConf};
-use crate::install::{clockfloor, fsx, lock, read_exact, spent, written};
+use crate::install::{fsx, written};
 
 /// The longest one call lives, in seconds. An `up` may have images to pull.
 pub(crate) const CALL_MAX_SECS: u64 = 1800;
@@ -211,18 +212,7 @@ struct Input {
 
 fn read_input(fd: RawFd) -> Result<Input, Refusal> {
     let deadline = Instant::now() + INPUT_TIME;
-    let part = |max: usize| -> Result<Vec<u8>, Refusal> {
-        let bad = Refusal(reason::BAD_INPUT);
-        let mut len = [0u8; 4];
-        read_exact(fd, &mut len, deadline).map_err(|()| bad)?;
-        let len = u32::from_be_bytes(len) as usize;
-        if len == 0 || len > max {
-            return Err(bad);
-        }
-        let mut out = vec![0u8; len];
-        read_exact(fd, &mut out, deadline).map_err(|()| bad)?;
-        Ok(out)
-    };
+    let part = |max| read_part(fd, max, deadline).map_err(|()| Refusal(reason::BAD_INPUT));
     Ok(Input {
         ticket: part(compose_ticket::MAX_TICKET)?,
         list: part(compose_ticket::MAX_LIST as usize)?,
@@ -296,10 +286,7 @@ struct Helper<'a> {
 }
 
 fn now_unix() -> Result<u64, Refusal> {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .or_else(not_prepared)
+    crate::install::helper::now_unix().or_else(not_prepared)
 }
 
 /// What came of a call. A refused one may have removed containers before it
@@ -396,26 +383,32 @@ fn call(
         return helper.status(project);
     }
 
-    // The helper's own lock first, and only then the shared one: a call that
-    // waits for its turn does not keep `write-file` out meanwhile.
-    let until = Instant::now() + LOCK_TIME;
-    let own = cfg.state_dir.join("lock");
-    let _own = helper.lock(&cfg.state_dir, &own, true, until)?;
-    let shared = helper.lock(&cfg.lock_dir, &cfg.protected_lock, false, until)?;
-
-    let sync = fsx::Fs::reopen_dir(&helper.state).or_else(not_prepared)?;
-    let now = clockfloor::advance(&helper.state, &sync, cfg.trusted_uid, now_unix()?)
-        .or_else(not_prepared)?;
-    if now >= ticket.expires {
-        return refuse(reason::TICKET_EXPIRED);
-    }
-    let spent_dir = helper.state_subdir("spent")?;
-    spent::prune(&spent_dir, now);
-    match spent::spend(&spent_dir, &ticket.ticket_id, ticket.expires) {
-        Ok(()) => {}
-        Err(spent::SpendError::Spent) => return refuse(reason::TICKET_SPENT),
-        Err(spent::SpendError::Failed) => return refuse(reason::STATE_FAILED),
-    }
+    // The helper's own lock, held to the end, so one call runs at a time;
+    // then the shared one; the clock floor; and the ticket is spent.
+    let at = Places {
+        state_dir: &cfg.state_dir,
+        state: &helper.state,
+        lock_dir: &cfg.lock_dir,
+        protected_lock: &cfg.protected_lock,
+        owner: cfg.trusted_uid,
+    };
+    let held = lock_and_spend(
+        &helper.fs,
+        &at,
+        Instant::now() + LOCK_TIME,
+        &ticket.ticket_id,
+        ticket.expires,
+    )
+    .map_err(|stop| {
+        Refusal(match stop {
+            Stop::Lock(code) => code,
+            Stop::NotPrepared => reason::HOST_NOT_PREPARED,
+            Stop::Expired => reason::TICKET_EXPIRED,
+            Stop::Spent => reason::TICKET_SPENT,
+            Stop::StateFailed => reason::STATE_FAILED,
+        })
+    })?;
+    let (_own, shared) = (held.own, held.shared);
     helper.start_log()?;
 
     let lists = helper.state_subdir("lists")?;
@@ -507,19 +500,6 @@ impl<'a> Helper<'a> {
         })
     }
 
-    fn lock(
-        &self,
-        dir: &Path,
-        file: &Path,
-        exclusive: bool,
-        until: Instant,
-    ) -> Result<OwnedFd, Refusal> {
-        let left = until.saturating_duration_since(Instant::now());
-        lock::take(&self.fs, dir, file, self.cfg.trusted_uid, exclusive, left)
-            .map_err(|r| Refusal(r.0))
-    }
-
-    /// A directory of the state directory, made for good when it is missing.
     fn state_subdir(&self, name: &str) -> Result<OwnedFd, Refusal> {
         self.fs
             .open_private_dir(&self.cfg.state_dir.join(name), true)
