@@ -33,6 +33,9 @@ pub struct AgentKey {
     /// [`AppState::live_key`], under the lock the key ring is read with; the
     /// entries of the key ring itself carry the default.
     pub gens: crate::approvals::Gens,
+    /// The same for its captured sessions
+    /// ([`crate::sessions::SessionStore::key_generation`]).
+    pub session_generation: u64,
 }
 
 /// Lock state of the vault.
@@ -336,6 +339,7 @@ impl AppState {
                     created_at: k.created_at,
                     policy,
                     gens: crate::approvals::Gens::default(),
+                    session_generation: 0,
                 },
             );
         }
@@ -435,6 +439,7 @@ impl AppState {
     fn snapshot(&self, key: &AgentKey) -> AgentKey {
         AgentKey {
             gens: self.approvals.generations(&key.id),
+            session_generation: self.sessions.key_generation(&key.id),
             ..key.clone()
         }
     }

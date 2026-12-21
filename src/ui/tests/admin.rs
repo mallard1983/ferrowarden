@@ -105,6 +105,7 @@ async fn the_keys_list_is_sorted() {
         "middlehash".into(),
         AgentKey {
             gens: Default::default(),
+            session_generation: 0,
             id: "middle-0000-1111".into(),
             name: "middle".into(),
             created_at: chrono::Utc::now(),
@@ -919,6 +920,7 @@ async fn the_audit_page_filters_and_is_strict() {
         crate::events::SecurityEvent::new(crate::events::Action::Forward)
             .key(&AgentKey {
                 gens: Default::default(),
+                session_generation: 0,
                 id: id.clone(),
                 name: "audited".into(),
                 created_at: chrono::Utc::now(),

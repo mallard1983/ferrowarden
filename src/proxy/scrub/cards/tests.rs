@@ -24,7 +24,7 @@ fn forms_of(stored: &str) -> Vec<String> {
 fn exact(body: &str, stored: &str) -> String {
     let forms = card_number_forms(stored);
     let secrets: Vec<Secret<'_>> = forms.iter().map(|f| Secret::redacted(f.as_str())).collect();
-    scrub_response_with(body, &secrets)
+    scrub_response_with(body, &crate::proxy::scrub::ScrubSet::new(&secrets))
 }
 
 // ── Luhn and the shape of a card number ──────────────────────────────────────

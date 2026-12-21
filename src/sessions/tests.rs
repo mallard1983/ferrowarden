@@ -69,6 +69,7 @@ fn run(source: &str, ttl: Option<u64>, up: &UpstreamResponse) -> (CaptureOutcome
         key_name: "agent",
         origin: &o,
         generation: 0,
+        key_generation: 0,
         sources: &[],
         bound: &[],
     };
@@ -620,6 +621,7 @@ fn an_expired_session_replaced_by_a_new_capture_is_still_reported_by_the_sweep()
         key_name: "agent",
         origin: &o,
         generation: 0,
+        key_generation: 0,
         sources: &[],
         bound: &[],
     };
@@ -654,6 +656,7 @@ fn the_key_limit_counts_live_sessions_and_replacing_is_not_new() {
         key_name: "agent",
         origin: &o,
         generation: 0,
+        key_generation: 0,
         sources: &[],
         bound: &[],
     };
@@ -767,6 +770,7 @@ fn put(store: &SessionStore, key: &str, name: &str, value: &str, url: &str, ttl:
         key_name: &format!("name-of-{key}"),
         origin: &o,
         generation: 0,
+        key_generation: 0,
         sources: &[],
         bound: &[],
     };
@@ -1218,6 +1222,7 @@ fn a_capture_from_before_a_vault_lock_is_not_stored_into_the_next_unlock() {
         key_name: "agent",
         origin: &o,
         generation: started,
+        key_generation: 0,
         sources: &[],
         bound: &[],
     };
@@ -1244,10 +1249,53 @@ fn a_capture_from_before_a_vault_lock_is_not_stored_into_the_next_unlock() {
     // A request that starts after the unlock stores as usual.
     let owner = Owner {
         generation: store.generation(),
+        key_generation: 0,
         sources: &[],
         ..owner
     };
     let out = capture(&store, &owner, &c, &r, now(), 3);
+    assert_eq!(status(&out), CaptureStatus::Captured);
+}
+
+#[test]
+fn a_capture_from_before_a_policy_change_is_not_stored_after_it() {
+    let store = SessionStore::default();
+    let o = origin("https://login.example.com/api/auth");
+    let owner = |key_id: &'static str, key_generation| Owner {
+        key_id,
+        key_name: "agent",
+        origin: &o,
+        generation: store.generation(),
+        key_generation,
+        sources: &[],
+        bound: &[],
+    };
+    let (before, other) = (store.key_generation("k1"), store.key_generation("k2"));
+    // The policy changes while the login request is out.
+    store.clear_key("k1", now());
+
+    let value = crate::test_values::random_secret();
+    let r = up(
+        serde_json::json!({ "t": value }).to_string().as_bytes(),
+        &[],
+    );
+    let c = parse_captures(Some(&[spec("json:/t", "tok", None)]), &cfg())
+        .unwrap()
+        .remove(0);
+    let out = capture(&store, &owner("k1", before), &c, &r, now(), 3);
+    assert_eq!(status(&out), CaptureStatus::KeyChanged);
+    assert!(
+        out.unstored.as_deref().map(String::as_str) == Some(value.as_str()),
+        "the value is still scrubbed from the response"
+    );
+    assert!(store.values_for_key("k1").is_empty(), "nothing was stored");
+
+    // Another key's request is not touched by it, and a request that
+    // authenticates after the change stores as usual.
+    let out = capture(&store, &owner("k2", other), &c, &r, now(), 3);
+    assert_eq!(status(&out), CaptureStatus::Captured);
+    let after = store.key_generation("k1");
+    let out = capture(&store, &owner("k1", after), &c, &r, now(), 3);
     assert_eq!(status(&out), CaptureStatus::Captured);
 }
 
@@ -1389,6 +1437,7 @@ mod inheriting {
             key_name: "agent",
             origin: &o,
             generation: 0,
+            key_generation: 0,
             sources: &sources,
             bound: &[],
         };
@@ -1453,6 +1502,7 @@ mod inheriting {
             key_name: "agent",
             origin: o,
             generation: 0,
+            key_generation: 0,
             sources,
             bound: &[],
         };

@@ -1,5 +1,19 @@
 use super::*;
 
+// The functions under test, given the secrets themselves.
+fn scrub_response_with(body: &str, secrets: &[Secret<'_>]) -> String {
+    super::scrub_response_with(body, &ScrubSet::new(secrets))
+}
+fn scrub_json_body(body: &str, secrets: &[Secret<'_>]) -> String {
+    super::scrub_json_body(body, &ScrubSet::new(secrets))
+}
+fn scrub_bytes_with(body: &[u8], secrets: &[Secret<'_>]) -> Vec<u8> {
+    super::scrub_bytes_with(body, &ScrubSet::new(secrets))
+}
+fn name_holds_secret(name: &str, secrets: &[Secret<'_>]) -> bool {
+    super::name_holds_secret(name, &ScrubSet::new(secrets))
+}
+
 #[test]
 fn test_scrub_bearer() {
     let body = r#"{"token": "Bearer eyJhbGciOiJIUzI1NiJ9.test.sig"}"#;
@@ -489,10 +503,347 @@ fn a_secret_across_tokens_next_to_a_credential_member_is_replaced_in_a_body_that
 fn the_json_walker_names_what_it_expects() {
     // The text serde builds an error from.
     let walker = NeedsScrub {
-        needles: &[],
+        set: &ScrubSet::new(&[]),
         no_duplicates: false,
         under_credential: false,
     };
     let expected: &dyn serde::de::Expected = &walker;
     assert_eq!(expected.to_string(), "JSON");
+}
+
+// ── The cost and the size of a scrubbed answer ───────────────────────────────
+
+/// An object with many names that scrub to the same text, as the target or
+/// the agent may choose. Trying every number again for every member took time
+/// that grew with the square of their number: minutes for this one.
+#[test]
+fn many_names_that_scrub_alike_take_time_in_step_with_their_number() {
+    let secret = crate::test_values::random_secret();
+    let members: Vec<String> = (0..20_000)
+        // One value, escaped in a way the text match does not know and with
+        // the number where the scrubber removes it.
+        .map(|n| format!("\"Bearer {n:08}\":{n}"))
+        .chain([format!("\"x\":\"{}\"", uescape(&secret))])
+        .collect();
+    let body = format!("{{{}}}", members.join(","));
+    let started = std::time::Instant::now();
+    let out = scrub_json_body(&body, &[Secret::redacted(&secret)]);
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    let out: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&out).unwrap();
+    assert_eq!(out.len(), 20_001, "every member is kept");
+    assert!(out.contains_key("Bearer [REDACTED] (20000)"));
+
+    let cards: Vec<String> = (0..20_000)
+        .map(|n| format!("\"{}cvv={n}\":1", "4111111111111111 "))
+        .collect();
+    let started = std::time::Instant::now();
+    let out = cards::scrub_body(&format!("{{{}}}", cards.join(",")));
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    let out: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&out).unwrap();
+    assert_eq!(out.len(), 20_000);
+}
+
+/// A name that is taken by a member of the answer itself is not used twice.
+#[test]
+fn a_numbered_name_never_replaces_a_member_that_has_it() {
+    let mut map = serde_json::Map::new();
+    for name in ["a", "a (2)", "a (4)"] {
+        map.insert(name.to_string(), serde_json::Value::Null);
+    }
+    let mut names = FreeNames::default();
+    for expected in ["a (3)", "a (5)", "a (6)"] {
+        let name = names.take(&map, "a".to_string());
+        assert_eq!(name, expected);
+        map.insert(name, serde_json::Value::Null);
+    }
+}
+
+/// The agent chooses the names of its sessions, and a target it controls the
+/// values: values that are parts of the names were replaced again in every
+/// replacement, and the answer grew by a factor with each of them.
+#[test]
+fn what_replaced_a_value_is_not_replaced_again() {
+    let label = format!("[CAPTURED:{}]", "A".repeat(64));
+    let values: Vec<String> = (4..12).map(|n| "A".repeat(n)).collect();
+    let secrets: Vec<Secret<'_>> = values.iter().map(|v| captured(v, &label)).collect();
+    for body in ["AAAA", "AAAA and AAAAAAA"] {
+        let parts = body.split(" and ").count();
+        let expected = vec![label.as_str(); parts].join(" and ");
+        assert_eq!(scrub_response_with(body, &secrets), expected);
+        assert_eq!(
+            scrub_bytes_with(body.as_bytes(), &secrets),
+            expected.as_bytes()
+        );
+    }
+}
+
+/// Two values that overlap in the answer go together: whichever was replaced
+/// first left a part of the other.
+#[test]
+fn values_that_overlap_are_removed_whole() {
+    let secrets = [
+        captured("abcdefgh", "[CAPTURED:x]"),
+        Secret::redacted("ghij12"),
+        Secret::redacted("12klmn"),
+    ];
+    assert_eq!(
+        scrub_response_with("<abcdefghij12klmn> ghij12", &secrets),
+        "<[CAPTURED:x]> [REDACTED]"
+    );
+}
+
+// ── The forms a value is sent in ─────────────────────────────────────────────
+
+/// What the URL parser makes of a value is what the target sees, and not what
+/// escaping every reserved character makes of it.
+#[test]
+fn a_value_comes_out_in_the_form_the_url_parser_gave_it() {
+    let secret = "p\"a s{s}<w>'o`r&d|^%é=+1";
+    let url = reqwest::Url::parse(&format!("http://h/a/{secret}/b?k={secret}&z=1")).unwrap();
+    let path = url.path_segments().unwrap().nth(1).unwrap().to_string();
+    let query = url.query().unwrap().to_string();
+    let query = query[2..query.len() - 4].to_string();
+    assert_ne!(path, query);
+    let form: String = form_urlencoded::byte_serialize(secret.as_bytes()).collect();
+    for sent in [path, query, form] {
+        for echoed in [sent.clone(), lower_percent_hex(&sent)] {
+            let out = scrub_response(&format!("GET <{echoed}> HTTP/1.1"), &[secret]);
+            assert_eq!(out, format!("GET <{REDACTED}> HTTP/1.1"), "{echoed}");
+        }
+    }
+    // A value that holds an escape, as the target reads it.
+    let out = scrub_response("you sent ab/cd ef!", &["ab%2Fcd%20ef"]);
+    assert_eq!(out, format!("you sent {REDACTED}!"));
+}
+
+/// A part of a URL that a value would end, or that is nothing but dots, gives
+/// no short or empty form that would remove ordinary text.
+#[test]
+fn no_form_is_empty_or_shorter_than_the_limit() {
+    for value in [
+        "/../..",
+        "....",
+        "    ",
+        "%20%20%20%20",
+        "\t\n\t\n",
+        "?#?#",
+        "%41%41%41%41",
+    ] {
+        for form in variants(value) {
+            assert!(form.chars().count() >= MIN_SCRUB_LEN);
+        }
+    }
+}
+
+/// A value whose URL-decoded form is a word that a credential shape needs
+/// (`Bearer`) takes that shape apart when it is replaced: what the shape held
+/// is still removed.
+#[test]
+fn a_shape_that_replacing_a_value_takes_apart_is_still_removed() {
+    let token = crate::test_values::random_secret();
+    let out = scrub_response(
+        &format!("Authorization: Bearer {token}"),
+        &["%42%65%61%72%65%72"],
+    );
+    assert!(!out.contains(&token), "the token is left: {out}");
+    // A shape that no value touched is replaced as before.
+    let out = scrub_response(&format!("Authorization: Bearer {token}"), &["unrelated"]);
+    assert_eq!(out, "Authorization: Bearer [REDACTED]");
+}
+
+/// A value whose decoded form is `password` renames a member when it is
+/// replaced: the member's value is removed by the name it came with.
+#[test]
+fn a_member_that_a_replacement_renames_is_judged_by_its_own_name() {
+    let value = crate::test_values::random_secret();
+    let out = scrub_json_body(
+        &format!(r#"{{"password":"{value}"}}"#),
+        &[Secret::redacted("%70%61%73%73%77%6F%72%64")],
+    );
+    assert!(!out.contains(&value), "the value is left: {out}");
+}
+
+/// Two values where one is the other URL-encoded (a cookie that holds a
+/// ticket): the ticket is named as itself whatever their order.
+#[test]
+fn a_value_is_named_as_itself_before_another_value_whose_decoded_form_it_is() {
+    let ticket = format!(
+        "PVE:user@pam:{}",
+        crate::test_values::random_secret().to_uppercase()
+    );
+    let cookie: String = urlencoding::encode(&ticket).into_owned();
+    let body = format!(r#"{{"ticket":"{ticket}"}}"#);
+    for order in [[&cookie, &ticket], [&ticket, &cookie]] {
+        let secrets: Vec<Secret<'_>> = order
+            .iter()
+            .map(|v| Secret {
+                value: v,
+                replacement: if **v == ticket {
+                    "[CAPTURED:ticket]"
+                } else {
+                    "[CAPTURED:cookie]"
+                },
+            })
+            .collect();
+        let out = scrub_json_body(&body, &secrets);
+        assert_eq!(out, r#"{"ticket":"[CAPTURED:ticket]"}"#);
+    }
+}
+
+/// A value whose decoded form is the front of a credential shape (`Bearer
+/// abcd` of `Bearer abcdLONGTOKEN`): the whole of what the shape holds goes.
+#[test]
+fn a_value_that_covers_the_front_of_a_shape_takes_all_of_it() {
+    let token = crate::test_values::random_secret();
+    let secret = format!("Bearer%20{}", &token[..8]);
+    let out = scrub_response(&format!("Authorization: Bearer {token}"), &[&secret]);
+    assert!(!out.contains(&token[8..]), "the rest is left: {out}");
+    // A token that is a value itself keeps the word before it.
+    let out = scrub_response(&format!("Authorization: Bearer {token}"), &[&token]);
+    assert_eq!(out, "Authorization: Bearer [REDACTED]");
+}
+
+/// A form found again where it overlaps itself: nothing of the second is
+/// left.
+#[test]
+fn a_value_that_overlaps_itself_is_removed_whole() {
+    let half = &crate::test_values::random_secret()[..6];
+    let secret = format!("{half}{half}");
+    let out = scrub_response(&format!("<{half}{half}{half}>"), &[&secret]);
+    assert_eq!(out, "<[REDACTED]>");
+}
+
+/// Many values and many shapes in one body: each shape is judged by the one
+/// span that can hold it, with the same result as looking at all of them.
+#[test]
+fn many_values_and_shapes_in_one_body_are_each_replaced() {
+    let secret = crate::test_values::random_secret();
+    let token = crate::test_values::random_secret();
+    let body = format!("{secret} Bearer {token}\n").repeat(2000);
+    let out = scrub_response(&body, &[&secret]);
+    assert_eq!(out, "[REDACTED] Bearer [REDACTED]\n".repeat(2000));
+}
+
+/// A text of one repeated character holds a place of a short value at every
+/// character: they are joined as they are found, into one.
+#[test]
+fn places_that_overlap_are_joined_as_they_are_found() {
+    let spans = places(&b"a".repeat(100_000), b"aaaa", 0).expect("one span");
+    assert_eq!(spans.len(), 1);
+    assert_eq!((spans[0].start, spans[0].end), (0, 100_000));
+}
+
+/// Places found by the linear search are the places there are: each start of
+/// a short needle in made-up texts, checked against a plain search.
+#[test]
+fn places_are_every_start_of_the_needle() {
+    let texts: [&[u8]; 5] = [
+        b"abababab",
+        b"aabaabaaab",
+        b"xyzabcabcabx",
+        b"aaaa",
+        b"abcab",
+    ];
+    let needles: [&[u8]; 5] = [b"abab", b"aab", b"abcab", b"a", b"aaa"];
+    for text in texts {
+        for needle in needles {
+            let mut want: Vec<(usize, usize)> = Vec::new();
+            for s in (0..=text.len().saturating_sub(needle.len()))
+                .filter(|&s| text[s..].starts_with(needle))
+            {
+                let e = s + needle.len();
+                match want.last_mut() {
+                    Some(last) if s < last.1 => last.1 = e,
+                    _ => want.push((s, e)),
+                }
+            }
+            let got: Vec<(usize, usize)> = places(text, needle, 0)
+                .expect("a few")
+                .iter()
+                .map(|s| (s.start, s.end))
+                .collect();
+            assert_eq!(got, want, "{:?} in {:?}", needle, text);
+        }
+    }
+}
+
+/// A long needle of one repeated character in a longer text of it: one
+/// span, found without checking the needle again at every place.
+#[test]
+fn a_long_repeated_needle_is_found_once_across_the_text() {
+    let spans = places(&b"a".repeat(1 << 20), &b"a".repeat(1 << 19), 0).expect("one span");
+    assert_eq!(spans.len(), 1);
+    assert_eq!((spans[0].start, spans[0].end), (0, 1 << 20));
+}
+
+/// A session whose name is its value decoded (`%61%62%63%64` named `abcd`):
+/// its marker holds the name, and is not replaced again by the last pass
+/// over the JSON.
+#[test]
+fn a_marker_that_holds_a_form_of_its_value_is_not_replaced_again() {
+    let name = crate::test_values::random_secret()[..8].to_string();
+    let value: String = name.bytes().map(|b| format!("%{b:02x}")).collect();
+    let marker = format!("[CAPTURED:{name}]");
+    let session = Secret {
+        value: &value,
+        replacement: &marker,
+    };
+    let out = scrub_json_body(&format!("{{\"t\":\"{value}\",\"n\":1}}"), &[session]);
+    let out: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(out, serde_json::json!({ "t": marker, "n": 1 }));
+}
+
+/// A shape that what another one replaces overlaps is replaced too: the
+/// `Bearer` value a value of the request starts reaches into an
+/// `API_TOKEN=` that holds the target's own token.
+#[test]
+fn a_shape_reached_through_another_shape_is_removed_too() {
+    let secret = crate::test_values::random_secret();
+    let token = crate::test_values::random_secret().to_uppercase();
+    let out = scrub_response(
+        &format!("Bearer {secret}PVEAPIToken={token} and more"),
+        &[&secret],
+    );
+    assert!(
+        out == "Bearer [REDACTED] and more",
+        "the token or a part of it came back"
+    );
+}
+
+/// Shapes that overlap one another with no value of the request in them:
+/// one pattern's replacement does not take the other apart.
+#[test]
+fn shapes_that_overlap_one_another_are_removed_together() {
+    let token = crate::test_values::random_secret().to_uppercase();
+    let out = scrub_response(&format!("Bearer PVEAPIToken={token} and more"), &[]);
+    assert!(
+        out == "Bearer [REDACTED] and more",
+        "the token or a part of it came back"
+    );
+    // One alone keeps what it keeps.
+    let out = scrub_response(&format!("x PVEAPIToken={token} y"), &[]);
+    assert!(out == "x PVEAPIToken=[REDACTED] y", "the token came back");
+}
+
+/// A text with more places to replace than are kept is replaced whole, so
+/// scrubbing it does not take many times its size; one with as many as are
+/// kept is replaced place by place.
+#[test]
+fn a_text_with_too_many_places_is_replaced_whole() {
+    let secret = crate::test_values::random_secret();
+    let many = |n: usize| vec![secret.as_str(); n].join(",");
+    let out = scrub_response(&many(super::MOST_PLACES + 1), &[&secret]);
+    assert!(out == "[REDACTED]", "it was not replaced whole");
+    let out = scrub_response(&many(super::MOST_PLACES), &[&secret]);
+    assert!(
+        out == vec!["[REDACTED]"; super::MOST_PLACES].join(","),
+        "it was not replaced place by place"
+    );
+    // The same for shapes, which no value of the request holds.
+    let token = crate::test_values::random_secret();
+    let shapes = vec![format!("Bearer {token}"); super::MOST_PLACES + 1].join(" ");
+    assert!(
+        scrub_response(&shapes, &[&secret]) == "[REDACTED]",
+        "the shapes were not replaced whole"
+    );
 }

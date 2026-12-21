@@ -475,15 +475,9 @@ fn scrub_value(value: &mut Value) -> bool {
                         }
                     }
                 }
+                let mut names = super::FreeNames::default();
                 for (scrubbed, v) in moved {
-                    let free = if map.contains_key(&scrubbed) {
-                        (2..)
-                            .map(|n| format!("{scrubbed} ({n})"))
-                            .find(|c| !map.contains_key(c))
-                            .unwrap_or(scrubbed)
-                    } else {
-                        scrubbed
-                    };
+                    let free = names.take(map, scrubbed);
                     map.insert(free, v);
                 }
                 changed = true;

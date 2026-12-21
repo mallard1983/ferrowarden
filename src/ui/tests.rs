@@ -810,6 +810,7 @@ async fn password_sign_in_succeeds_and_shows_the_status_page() {
                 hash.to_string(),
                 AgentKey {
                     gens: Default::default(),
+                    session_generation: 0,
                     id: id.to_string(),
                     name: id.to_string(),
                     created_at: chrono::Utc::now(),

@@ -249,11 +249,15 @@ pub enum CaptureStatus {
     /// The vault was locked while the request was out: the sessions of that
     /// unlocked period are gone, and this one is not stored into the next.
     VaultLocked,
+    /// The key's policy was changed, or the key revoked, while the request
+    /// was out: what was captured under the old policy is not carried into
+    /// the new one.
+    KeyChanged,
 }
 
 impl CaptureStatus {
     /// Every status, for the metrics series and the tests.
-    pub const ALL: [CaptureStatus; 10] = [
+    pub const ALL: [CaptureStatus; 11] = [
         CaptureStatus::Captured,
         CaptureStatus::NotFound,
         CaptureStatus::NotAString,
@@ -264,6 +268,7 @@ impl CaptureStatus {
         CaptureStatus::LimitReached,
         CaptureStatus::CardNumber,
         CaptureStatus::VaultLocked,
+        CaptureStatus::KeyChanged,
     ];
 
     /// The wire name, the same text serde writes.
@@ -279,6 +284,7 @@ impl CaptureStatus {
             CaptureStatus::LimitReached => "limit_reached",
             CaptureStatus::CardNumber => "card_number",
             CaptureStatus::VaultLocked => "vault_locked",
+            CaptureStatus::KeyChanged => "key_changed",
         }
     }
 }
@@ -504,6 +510,10 @@ pub struct Owner<'a> {
     /// [`SessionStore::generation`] when the request started: a capture is
     /// stored only while the vault has not been locked since.
     pub generation: u64,
+    /// The key's own generation ([`SessionStore::key_generation`]) in the
+    /// snapshot of the key the request runs with: a capture is stored only
+    /// while the key's sessions have not been cleared since.
+    pub key_generation: u64,
     /// The items of the request that needed approval, which the session
     /// inherits ([`sources`]). Empty when the request needed none.
     pub sources: &'a [ApprovalSource],
@@ -579,6 +589,7 @@ pub fn capture(
         },
         Err(NotStored::LimitReached) => unstored(CaptureStatus::LimitReached),
         Err(NotStored::VaultLocked) => unstored(CaptureStatus::VaultLocked),
+        Err(NotStored::KeyChanged) => unstored(CaptureStatus::KeyChanged),
     }
 }
 
@@ -648,6 +659,19 @@ pub enum NotStored {
     /// Every session was cleared (the vault was locked) since the request
     /// started.
     VaultLocked,
+    /// The key's sessions were cleared (it was revoked, or its policy
+    /// changed) since the request authenticated.
+    KeyChanged,
+}
+
+/// What a removal means for the captures still in flight.
+enum Generation<'a> {
+    /// They may still be stored.
+    Same,
+    /// Those of this key may not.
+    Key(&'a str),
+    /// None may.
+    All,
 }
 
 struct Entry {
@@ -706,6 +730,11 @@ pub struct SessionStore {
     /// and compared only while `map` is locked, so a capture from one
     /// unlocked period can never be stored into the next.
     generation: std::sync::atomic::AtomicU64,
+    /// How many times each key's sessions were cleared (its policy changed or
+    /// it was revoked); a key never cleared is not here (generation 0).
+    /// Changed and compared only while `map` is locked, so a capture made
+    /// under the old policy can never be stored after the clearing.
+    key_generations: Mutex<HashMap<String, u64>>,
     /// The last capture revision handed out. Changed only while `map` is
     /// locked.
     revision: std::sync::atomic::AtomicU64,
@@ -739,12 +768,28 @@ impl SessionStore {
         self.generation.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    fn key_gens(&self) -> MutexGuard<'_, HashMap<String, u64>> {
+        self.key_generations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// How many times the key's sessions were cleared. Read it while the key
+    /// ring is held, with the policy the request will run under: a policy
+    /// change takes the ring's write lock before it clears the sessions, so an
+    /// old policy always comes with an old generation.
+    pub fn key_generation(&self, key_id: &str) -> u64 {
+        let _map = self.lock();
+        self.key_gens().get(key_id).copied().unwrap_or(0)
+    }
+
     /// Store `value` under `name` for the key, replacing a session of the same
     /// name (new value, origin and expiry). A new name is refused with
     /// [`NotStored::LimitReached`] when the key already holds `max_per_key`
     /// live sessions; replacing one does not count as new. Nothing is stored
     /// ([`NotStored::VaultLocked`]) when every session was cleared since the
-    /// owner's request started.
+    /// owner's request started, or ([`NotStored::KeyChanged`]) when the key's
+    /// were.
     pub fn insert(
         &self,
         owner: &Owner<'_>,
@@ -757,6 +802,10 @@ impl SessionStore {
         let mut map = self.lock();
         if self.generation.load(std::sync::atomic::Ordering::SeqCst) != owner.generation {
             return Err(NotStored::VaultLocked);
+        }
+        let key_generation = self.key_gens().get(owner.key_id).copied().unwrap_or(0);
+        if key_generation != owner.key_generation {
+            return Err(NotStored::KeyChanged);
         }
         let slot = (owner.key_id.to_string(), name.to_string());
         if !map.contains_key(&slot) {
@@ -952,20 +1001,21 @@ impl SessionStore {
         }
     }
 
-    /// Remove every session of the key.
+    /// Remove every session of the key, and start a new generation of it: a
+    /// capture still in flight from before is not stored.
     pub fn clear_key(&self, key_id: &str, now: DateTime<Utc>) -> Vec<Removed> {
-        self.drain(|(key, _), _| key == key_id, false, now)
+        self.drain(|(key, _), _| key == key_id, Generation::Key(key_id), now)
     }
 
     /// Remove every session of every key, and start a new generation: a
     /// capture still in flight from before is not stored.
     pub fn clear_all(&self, now: DateTime<Utc>) -> Vec<Removed> {
-        self.drain(|_, _| true, true, now)
+        self.drain(|_, _| true, Generation::All, now)
     }
 
     /// Remove the sessions that have expired.
     pub fn sweep(&self, now: DateTime<Utc>) -> Vec<Removed> {
-        let mut removed = self.drain(|_, e| e.expires <= now, false, now);
+        let mut removed = self.drain(|_, e| e.expires <= now, Generation::Same, now);
         let _map = self.lock();
         removed.append(
             &mut self
@@ -979,13 +1029,19 @@ impl SessionStore {
     fn drain(
         &self,
         mut pick: impl FnMut(&(String, String), &Entry) -> bool,
-        new_generation: bool,
+        generation: Generation<'_>,
         now: DateTime<Utc>,
     ) -> Vec<Removed> {
         let mut map = self.lock();
-        if new_generation {
-            self.generation
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        match generation {
+            Generation::Same => {}
+            Generation::Key(key_id) => {
+                *self.key_gens().entry(key_id.to_string()).or_insert(0) += 1;
+            }
+            Generation::All => {
+                self.generation
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
         }
         let slots: Vec<(String, String)> = map
             .iter()

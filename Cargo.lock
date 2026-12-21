@@ -1020,6 +1020,7 @@ dependencies = [
  "http-body-util",
  "jsonschema",
  "libc",
+ "memchr",
  "ml-kem",
  "pbkdf2",
  "prometheus-client",
