@@ -79,7 +79,7 @@ Run commands and deploy files on hosts without the agent holding SSH keys or see
 
 | Issue | Summary |
 |---|---|
-| [#106](https://github.com/mallard1983/ferrowarden/issues/106) | **`sudo` rules** — named root reads, of files and some kernel state, in a view that holds only the allowed paths, the program and the system's libraries, each call with a signed single-use ticket ([ferrowarden-read](docs/ferrowarden-read.md)). Built; an independent review comes before the release |
+| [#106](https://github.com/mallard1983/ferrowarden/issues/106) | **`sudo` rules** — named root reads, of files and some kernel state, in a view that holds only the allowed paths, the program and the system's libraries, each call with a signed single-use ticket ([ferrowarden-read](docs/ferrowarden-read.md)). Built and reviewed; the review's findings are fixed ([#192](https://github.com/mallard1983/ferrowarden/pull/192)–[#196](https://github.com/mallard1983/ferrowarden/pull/196)) |
 
 ## How the pieces fit
 
