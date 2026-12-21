@@ -3938,6 +3938,9 @@ fn a_protected_path_the_run_user_can_open_refuses_the_run() {
     assert_eq!(message, MSG_PROTECTED_OPEN);
     // A file of another user that this one can't read lets the run go ahead;
     // so does a pattern that matches nothing.
+    if !roots_is_foreign() {
+        return;
+    }
     let nothing = h._tmp.path().join("nothing/**/.env");
     let (reply, ran) = run_checked(&h, TargetKind::Write, &[Path::new(ROOTS), &nothing]);
     ended_ok(&reply);
@@ -3946,6 +3949,19 @@ fn a_protected_path_the_run_user_can_open_refuses_the_run() {
 
 /// A file of root's that no other user can read, on every Linux.
 const ROOTS: &str = "/etc/shadow";
+
+/// Whether [`ROOTS`] is root's and this user can't open it, as the tests
+/// that use it need (a member of Debian's `shadow` group can read it).
+fn roots_is_foreign() -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let foreign = std::fs::metadata(ROOTS).is_ok_and(|m| m.uid() == 0)
+        && std::fs::File::open(ROOTS)
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
+    if !foreign {
+        eprintln!("{ROOTS} is not root's or this user can open it: that part is skipped");
+    }
+    foreign
+}
 
 #[test]
 fn a_protected_path_the_run_user_owns_refuses_the_run_whatever_its_mode() {
@@ -4061,6 +4077,9 @@ fn on_a_target_with_protected_paths_the_own_runtime_is_held_to_the_subordinate_i
     // own (rootless). A protected file that one of its subordinate IDs owns
     // is reachable by its rootless containers, though the run user alone
     // can't open it.
+    if !roots_is_foreign() {
+        return;
+    }
     let mut h = host();
     let sock = fake_docker(h._tmp.path(), NO_CONTAINERS, NO_VOLUMES);
     h.cfg.runtime_sockets = Some(vec![sock]);

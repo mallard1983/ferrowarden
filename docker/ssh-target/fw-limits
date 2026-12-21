@@ -25,7 +25,10 @@ wrapper=$PPID
 sshd=$(sed 's/^.*) //' "/proc/$wrapper/stat" | cut -d' ' -f2)
 change wrapper "$wrapper"
 change sshd "$sshd"
-if prlimit --core=0:0 true && nice -n 1 true; then
+# `nice` runs its command even when it can't change the priority: what the
+# command sees is what counts.
+base=$(nice)
+if prlimit --core=0:0 true && [ "$(nice -n 1 nice 2>/dev/null)" = "$((base + 1))" ]; then
     echo "own=changed"
 else
     echo "own=refused"
