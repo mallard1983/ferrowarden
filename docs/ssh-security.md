@@ -343,7 +343,7 @@ Each item is a limit of the code or of what it asks of the operator, and is in t
 - **What root allows is shown.** A secret in an allowed log, or in a kernel message, is in the output unless a `ferrowarden_redact` rule on the target's key item matches it, or `write-file` put that value on the host.
 - **The helper knows a vault by its name, and while it is there.** Not seen are a vault outside a container that is stopped and has no `service` line, a vault's container that was removed, a vault program that was renamed, a copy of its data elsewhere, and a wrong directory in a `service` line ([what the helper can't know](ferrowarden-read.md#on-the-host-of-ferrowarden-or-the-vault)).
 - **A containerd declared as Docker's own is taken at root's word.** A container started there without Docker isn't seen.
-- **Not tried yet:** aarch64, hosts with SELinux or AppArmor in force, Podman and nested container hosts ([the list](ferrowarden-read.md#what-was-not-tried)). No independent review has been made of it so far.
+- **Not tried yet:** aarch64, hosts with SELinux or AppArmor in force, Podman and nested container hosts ([the list](ferrowarden-read.md#what-was-not-tried)). An independent review of the project (main at `8215a92`) covered it; what it found is fixed ([#192](https://github.com/mallard1983/ferrowarden/pull/192)–[#196](https://github.com/mallard1983/ferrowarden/pull/196)).
 
 **Of the host**
 
