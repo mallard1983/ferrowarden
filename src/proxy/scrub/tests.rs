@@ -791,3 +791,16 @@ fn a_marker_that_holds_a_form_of_its_value_is_not_replaced_again() {
     let out: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(out, serde_json::json!({ "t": marker, "n": 1 }));
 }
+
+/// A shape that what another one replaces overlaps is replaced too: the
+/// `Bearer` value a value of the request starts reaches into an
+/// `API_TOKEN=` that holds the target's own token.
+#[test]
+fn a_shape_reached_through_another_shape_is_removed_too() {
+    let secret = crate::test_values::random_secret();
+    let token = crate::test_values::random_secret().to_uppercase();
+    let body = format!("Bearer {secret}PVEAPIToken={token} and more");
+    let out = scrub_response(&body, &[&secret]);
+    assert!(!out.contains(&token), "{out}");
+    assert!(!out.contains(&secret), "{out}");
+}

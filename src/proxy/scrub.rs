@@ -506,18 +506,40 @@ fn replace_with_shapes(body: &str, set: &ScrubSet) -> String {
         .iter()
         .map(|s| (s.start, s.end, Some(s.form)))
         .collect();
+    // Every shape: the stretch it matches, and the part of it that it
+    // replaces (all but the prefix it keeps, and the closing quote of a
+    // member's value). The matches of one pattern are in order and apart, so
+    // each pattern's are kept by their start, and each is taken once.
+    let mut shapes: Vec<(usize, usize, usize, usize)> = Vec::new();
+    let mut waiting: Vec<std::collections::BTreeMap<usize, usize>> = Vec::new();
     for (re, _) in compiled_patterns() {
+        let mut of_this = std::collections::BTreeMap::new();
         for found in re.captures_iter(body) {
             let whole = found.get(0).expect("a match has its whole");
-            // The spans are in order and apart, so their ends are too: the
-            // first that ends after the match starts is the only one to look at.
-            let first = exact.partition_point(|s| s.end <= whole.start());
-            if exact.get(first).is_some_and(|s| s.start < whole.end()) {
-                // What the pattern replaces: all but the prefix it keeps, and
-                // the closing quote of a member's value.
-                let from = found.get(1).map_or(whole.start(), |kept| kept.end());
-                let held = body[from..whole.end()].trim_end_matches('"');
-                let to = from + held.len();
+            let from = found.get(1).map_or(whole.start(), |kept| kept.end());
+            let to = from + body[from..whole.end()].trim_end_matches('"').len();
+            of_this.insert(whole.start(), shapes.len());
+            shapes.push((whole.start(), whole.end(), from, to));
+        }
+        waiting.push(of_this);
+    }
+    // A shape that overlaps what is replaced is replaced too, and what it
+    // replaces can overlap another shape in turn (`Bearer` + a value + an
+    // `API_TOKEN=`): until no other one does.
+    let mut reach: Vec<(usize, usize)> = exact.iter().map(|s| (s.start, s.end)).collect();
+    while let Some((start, end)) = reach.pop() {
+        for of_this in &mut waiting {
+            // The one that starts at or before `start` may reach into it;
+            // those that start inside it do.
+            let before = of_this.range(..=start).next_back().map(|(&k, &i)| (k, i));
+            let mut taken: Vec<(usize, usize)> = before
+                .filter(|&(_, i)| shapes[i].1 > start)
+                .into_iter()
+                .collect();
+            taken.extend(of_this.range(start + 1..end).map(|(&k, &i)| (k, i)));
+            for (key, i) in taken {
+                of_this.remove(&key);
+                let (_, _, from, to) = shapes[i];
                 // Held within one form, it goes with that form's text.
                 let within = exact.partition_point(|s| s.end <= from);
                 if !exact
@@ -525,6 +547,7 @@ fn replace_with_shapes(body: &str, set: &ScrubSet) -> String {
                     .is_some_and(|s| s.start <= from && to <= s.end)
                 {
                     parts.push((from, to, None));
+                    reach.push((from, to));
                 }
             }
         }
