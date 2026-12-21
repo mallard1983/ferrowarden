@@ -468,7 +468,7 @@ impl Metrics {
         );
         registry.register(
             "session_captures",
-            "Capture entries of forward requests by outcome (the capture status: captured, not_found, not_a_string, ambiguous, too_short, too_long, expired, limit_reached, card_number or vault_locked)",
+            "Capture entries of forward requests by outcome (the capture status: captured, not_found, not_a_string, ambiguous, too_short, too_long, expired, limit_reached, card_number, vault_locked, key_changed)",
             m.session_captures.clone(),
         );
         registry.register(

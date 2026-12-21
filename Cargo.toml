@@ -119,6 +119,10 @@ sha2 = "0.11"
 # URL encoding for vault item lookups and response scrubbing variants
 urlencoding = "2"
 
+# Finds a value in a response body in time that grows with its length alone
+# (also in bytes that are not text). `regex` already uses it.
+memchr = "2"
+
 # Base64 encoding: scrubbing base64-encoded credential echoes and returning
 # non-UTF-8 response bodies to the agent
 base64 = "0.23"

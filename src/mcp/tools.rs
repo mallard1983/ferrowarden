@@ -255,6 +255,7 @@ fn unexpected_result(raw: &Raw, what: &str) -> CallToolResult {
 /// a target's own 4xx or 5xx, which arrives inside a 2xx.
 fn failure_result(client: &FerroClient, raw: &Raw) -> CallToolResult {
     let message = render::error_message(&raw.body).map(|m| client.redactor.scrub_error_text(&m));
+    let runs_after = render::runs_after(&raw.body);
     // A human's approval is needed (or was refused): the agent is told what to
     // do about it, which is not what any other 403 or 429 asks of it.
     if let Some(code) = render::approval_code(&raw.body) {
@@ -265,6 +266,7 @@ fn failure_result(client: &FerroClient, raw: &Raw) -> CallToolResult {
             message.as_deref(),
             raw.request_id.as_deref(),
             approval_id.as_deref(),
+            runs_after.as_deref(),
         );
         return tool_error(
             text,
@@ -273,15 +275,19 @@ fn failure_result(client: &FerroClient, raw: &Raw) -> CallToolResult {
                 "status": raw.status,
                 "code": code,
                 "approval_id": approval_id,
+                "runs_after": runs_after,
                 "error": message,
                 "request_id": raw.request_id,
             }),
         );
     }
+    let code = render::error_code(&raw.body);
     let text = render::ferrowarden_error_text(
         raw.status,
+        code,
         message.as_deref(),
         raw.request_id.as_deref(),
+        runs_after.as_deref(),
         raw.retry_after_secs,
     );
     tool_error(
@@ -289,6 +295,8 @@ fn failure_result(client: &FerroClient, raw: &Raw) -> CallToolResult {
         json!({
             "error_source": "ferrowarden",
             "status": raw.status,
+            "code": code,
+            "runs_after": runs_after,
             "error": message,
             "request_id": raw.request_id,
             "retry_after_secs": raw.retry_after_secs,

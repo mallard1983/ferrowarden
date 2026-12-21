@@ -38,6 +38,7 @@ fn ctx_from(ip: &str) -> RequestContext {
 fn agent(name: &str, id: &str) -> AgentKey {
     AgentKey {
         gens: Default::default(),
+        session_generation: 0,
         id: id.into(),
         name: name.into(),
         created_at: chrono::Utc::now(),

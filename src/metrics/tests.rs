@@ -14,6 +14,7 @@ fn metrics(credential_labels: bool) -> Arc<Metrics> {
 fn key(name: &str) -> AgentKey {
     AgentKey {
         gens: Default::default(),
+        session_generation: 0,
         id: "11111111-1111-1111-1111-111111111111".into(),
         name: name.into(),
         created_at: chrono::Utc::now(),

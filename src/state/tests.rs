@@ -113,6 +113,7 @@ async fn authenticate_finds_inserted_key() {
     let state = test_state();
     let key = AgentKey {
         gens: Default::default(),
+        session_generation: 0,
         id: "test-id".to_string(),
         name: "test-agent".to_string(),
         created_at: chrono::Utc::now(),
@@ -161,6 +162,7 @@ async fn authenticate_rejects_wrong_token() {
     let state = test_state();
     let key = AgentKey {
         gens: Default::default(),
+        session_generation: 0,
         id: "test-id".to_string(),
         name: "test-agent".to_string(),
         created_at: chrono::Utc::now(),
