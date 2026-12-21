@@ -37,7 +37,7 @@ RUN mkdir -p src/bin \
 # compiled output stays in the image layer), so that a build that fails on the
 # network starts again from what it already has.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    cargo build --release --bin ferrowarden-exec --bin ferrowarden-install --bin ferrowarden-compose \
+    cargo build --release --locked --bin ferrowarden-exec --bin ferrowarden-install --bin ferrowarden-compose \
         --bin ferrowarden-read
 
 # The wrapper's and the three helpers' own source, and nothing else of the server.
@@ -54,7 +54,7 @@ COPY src/read ./src/read
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     touch src/bin/ferrowarden-exec.rs src/bin/ferrowarden-install.rs src/bin/ferrowarden-compose.rs \
         src/bin/ferrowarden-read.rs \
-    && cargo build --release --bin ferrowarden-exec --bin ferrowarden-install --bin ferrowarden-compose \
+    && cargo build --release --locked --bin ferrowarden-exec --bin ferrowarden-install --bin ferrowarden-compose \
         --bin ferrowarden-read
 
 # ── Runtime stage ────────────────────────────────────────────────────────────

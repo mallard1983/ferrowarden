@@ -48,10 +48,10 @@ jobs:
         run: cargo fmt --check
 
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Run unit tests
-        run: cargo test --bins
+        run: cargo test --locked --bins
 
       # The whole `ferrowarden-compose` helper, as root, with the real Docker
       # Compose and a Docker daemon of its own, in a throwaway container. A
@@ -81,6 +81,43 @@ jobs:
       # npx and Node come with the ubuntu runner image.
       - name: Lint the OpenAPI specification
         run: npx --yes @redocly/cli@2.83.0 lint docs/openapi.yaml
+
+  # ── Unit tests on Windows ────────────────────────────────────────────────────
+  # A release has a Windows build, and files behave differently there (what an
+  # append-only handle may do, renames of open files, no directory syncs), so
+  # the same unit tests run on it. No Docker, no lints: those are the job
+  # above's. Not a required check on main: see docs/cicd.md, "Required checks".
+  unit-windows:
+    name: Unit tests (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      # The runner's git would check text files out with CRLF, and some tests
+      # compare files byte for byte.
+      - name: Keep line endings as they are
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: stable
+
+      - name: Cache Cargo
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-
+
+      - name: Run unit tests
+        run: cargo test --locked --bins
 
   # ── Workflow lint ─────────────────────────────────────────────────────────────
   # actionlint checks every workflow file: expressions, `needs:` references,
@@ -223,14 +260,14 @@ jobs:
           rm -f target/integration-secrets.txt
           set -a; source .env.test; set +a
           export FERROWARDEN_KEEP_GATE_SECRETS=1
-          cargo test --test integration -- --nocapture --test-threads=1
+          cargo test --locked --test integration -- --nocapture --test-threads=1
 
       # ferrowarden-mcp (docs/mcp.md): the real binary over stdio against the
       # same stack.
       - name: Run MCP integration tests
         run: |
           set -a; source .env.test; set +a
-          cargo test --test mcp -- --nocapture --test-threads=1
+          cargo test --locked --test mcp -- --nocapture --test-threads=1
 
       # The SSH end-to-end suite (docs/cicd.md, "The SSH target and its
       # end-to-end suite"): the real Ferrowarden, a real sshd and the real
@@ -239,7 +276,7 @@ jobs:
       - name: Run SSH end-to-end tests
         run: |
           set -a; source .env.test; set +a
-          cargo test --test ssh -- --nocapture --test-threads=1
+          cargo test --locked --test ssh -- --nocapture --test-threads=1
 
       # Secret gate: no seeded secret value, agent key, admin key, master
       # password, Vaultwarden API key, session token or generated password
@@ -383,12 +420,12 @@ jobs:
           rm -f target/integration-secrets.txt
           set -a; source .env.test; set +a
           export FERROWARDEN_KEEP_GATE_SECRETS=1
-          cargo test --test integration -- --nocapture --test-threads=1
+          cargo test --locked --test integration -- --nocapture --test-threads=1
 
       - name: Run MCP integration tests
         run: |
           set -a; source .env.test; set +a
-          cargo test --test mcp -- --nocapture --test-threads=1
+          cargo test --locked --test mcp -- --nocapture --test-threads=1
 
       # The SSH end-to-end suite (docs/cicd.md): the same tests as the native
       # job runs, through ferrowarden-kv and the KV secrets that hold the two
@@ -396,7 +433,7 @@ jobs:
       - name: Run SSH end-to-end tests
         run: |
           set -a; source .env.test; set +a
-          cargo test --test ssh -- --nocapture --test-threads=1
+          cargo test --locked --test ssh -- --nocapture --test-threads=1
 
       # The KV instance's log, event file and metrics, searched for the root
       # token, the unseal key, the role ID and secret ID, the agent key and

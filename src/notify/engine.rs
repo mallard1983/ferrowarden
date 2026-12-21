@@ -194,11 +194,22 @@ struct AuthTrack {
 struct Hour {
     start: Instant,
     sent: u32,
-    /// Refused SSH commands sent this hour: their own budget
-    /// ([`ssh_budget`]), never taken from `sent`.
-    ssh_sent: u32,
+    /// What each [`OwnBudget`] sent this hour, never taken from `sent`.
+    own_sent: [u32; OwnBudget::COUNT],
     suppressed: u64,
     paused: bool,
+}
+
+impl Hour {
+    fn starting(start: Instant) -> Self {
+        Self {
+            start,
+            sent: 0,
+            own_sent: [0; OwnBudget::COUNT],
+            suppressed: 0,
+            paused: false,
+        }
+    }
 }
 
 /// A notification waiting for the rate limits.
@@ -212,17 +223,37 @@ struct Candidate {
     /// Skips the per-subject limit and leaves its state alone (recovery
     /// notices: the operator must hear that the problem is over).
     bypass: bool,
-    /// A refused SSH command: limited by its own hourly budget
-    /// ([`ssh_budget`]) instead of the shared one, so that a burst of them
-    /// never uses up the slots of the other alerts (a blocked forward, a
-    /// vault lock).
-    own_budget: bool,
+    own_budget: Option<OwnBudget>,
 }
 
-/// The hourly budget of refused SSH commands: a quarter of `max_per_hour`,
-/// at least one. It is apart from the shared budget, which they never use.
-fn ssh_budget(max_per_hour: u32) -> u32 {
-    (max_per_hour / 4).max(1)
+/// The notifications that others can cause at will: an agent with refused
+/// requests, anybody who reaches the port with failed sign-ins. Each kind is
+/// limited by an hourly budget of its own instead of the shared one, so that
+/// a burst of them never uses up the slots of the alerts nobody can provoke
+/// (a vault lock, a journal that can't be written), nor of each other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnBudget {
+    BlockedForward,
+    RefusedSsh,
+    AuthFailure,
+}
+
+impl OwnBudget {
+    const COUNT: usize = 3;
+
+    /// Notifications an hour: a quarter of `max_per_hour`, at least one.
+    fn limit(max_per_hour: u32) -> u32 {
+        (max_per_hour / 4).max(1)
+    }
+
+    fn of(class: Class, action: Action) -> Option<Self> {
+        match class {
+            Class::Blocked if action == Action::SshExec => Some(Self::RefusedSsh),
+            Class::Blocked => Some(Self::BlockedForward),
+            Class::Auth(_) | Class::LockedOut => Some(Self::AuthFailure),
+            _ => None,
+        }
+    }
 }
 
 pub struct Engine {
@@ -244,13 +275,7 @@ impl Engine {
             subjects: HashMap::new(),
             auth: HashMap::new(),
             lock_notified: false,
-            hour: Hour {
-                start: now,
-                sent: 0,
-                ssh_sent: 0,
-                suppressed: 0,
-                paused: false,
-            },
+            hour: Hour::starting(now),
             last_prune: now,
             stats,
         }
@@ -280,7 +305,7 @@ impl Engine {
             .map(|k| k.id.clone())
             .unwrap_or_else(|| "unknown".to_string());
 
-        let own_budget = class == Class::Blocked && event.event.action == Action::SshExec;
+        let own_budget = OwnBudget::of(class, event.event.action);
         let (subject, kind, count, bypass) = match class {
             // A refused SSH command and a refused forward are limited apart:
             // a burst of one must not hold back the first of the other.
@@ -429,7 +454,7 @@ impl Engine {
                 fields,
                 count: n,
                 bypass: false,
-                own_budget: false,
+                own_budget: None,
             },
         )
     }
@@ -453,15 +478,9 @@ impl Engine {
             }
         }
 
-        // At most `max_per_hour` in total.
+        // At most `max_per_hour` of those with no budget of their own.
         if now.saturating_duration_since(self.hour.start) >= HOUR {
-            self.hour = Hour {
-                start: now,
-                sent: 0,
-                ssh_sent: 0,
-                suppressed: 0,
-                paused: false,
-            };
+            self.hour = Hour::starting(now);
         }
         // An approval prompt is never held back by the hourly cap: a request
         // is waiting for it, and approvals are limited per agent key already
@@ -472,18 +491,20 @@ impl Engine {
         // digest: it is one message a day however many items it lists, and a
         // reminder that is held back is a missed rotation. All of them count
         // towards the cap.
-        // A refused SSH command spends its own budget, never the shared one.
-        // Past it, the rest of the hour's are counted as suppressed (they are
-        // all in the event log) and nothing else is held back.
-        if cand.own_budget {
-            if self.hour.ssh_sent >= ssh_budget(self.s.max_per_hour) {
-                self.hour.suppressed += cand.count;
+        // What has a budget of its own never spends the shared one. Past it,
+        // the rest of the hour's are counted as suppressed (each is still an
+        // event, delivered best effort) and nothing else is held back. Not in
+        // the hour's count: that is what the shared cap held back, which the
+        // "paused" notice reports.
+        if let Some(own) = cand.own_budget {
+            let sent = &mut self.hour.own_sent[own as usize];
+            if *sent >= OwnBudget::limit(self.s.max_per_hour) {
                 self.stats
                     .suppressed
                     .fetch_add(cand.count, Ordering::Relaxed);
                 return Vec::new();
             }
-            self.hour.ssh_sent += 1;
+            *sent += 1;
         } else if self.hour.sent >= self.s.max_per_hour
             && !matches!(
                 cand.kind,
@@ -516,7 +537,7 @@ impl Engine {
                 None,
             )];
         }
-        if !cand.own_budget {
+        if cand.own_budget.is_none() {
             self.hour.sent += 1;
         }
 

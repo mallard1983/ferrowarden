@@ -51,22 +51,33 @@ jobs:
       - name: Install cargo-audit
         run: cargo install --locked cargo-audit --version 0.23.0
 
-      # cargo audit exits 1 for a vulnerability and 0 for a clean lock file
-      # or warnings only. Any other failure (the advisory database could not
-      # be fetched) fails this step, and no issue is opened or closed on it.
+      # The result is the count in cargo-audit's JSON report, never a word in
+      # its text: "Scanning Cargo.lock for vulnerabilities" is printed on every
+      # run. No report, one without a count, or a failure with a count of 0
+      # (the advisory database could not be fetched) fails this step, and no
+      # issue is opened or closed on it. The text for the issue comes from a
+      # second run on the same copy of the database.
       - name: Audit Cargo.lock
         id: audit
         run: |
           set -uo pipefail
           status=0
-          cargo audit --file Cargo.lock --color never > audit.txt 2>&1 || status=$?
-          cat audit.txt
-          if [ "$status" -eq 0 ]; then
-            echo "found=false" >> "$GITHUB_OUTPUT"
-          elif grep -q "vulnerabilit" audit.txt; then
+          cargo audit --file Cargo.lock --json > audit.json || status=$?
+          if ! count="$(jq -er '.vulnerabilities.count | numbers' audit.json)"; then
+            echo "::error::cargo audit gave no report (status ${status})"
+            exit 1
+          fi
+          echo "vulnerabilities: ${count}"
+          if [ "$count" -gt 0 ]; then
+            cargo audit --file Cargo.lock --no-fetch --color never > audit.txt 2>&1 || true
+            cat audit.txt
             echo "found=true" >> "$GITHUB_OUTPUT"
+          elif [ "$status" -eq 0 ]; then
+            # The warnings (unmaintained and yanked crates), for the log.
+            cargo audit --file Cargo.lock --no-fetch --color never
+            echo "found=false" >> "$GITHUB_OUTPUT"
           else
-            echo "::error::cargo audit failed without a result"
+            echo "::error::cargo audit failed without finding a vulnerability (status ${status})"
             exit 1
           fi
 

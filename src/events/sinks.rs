@@ -6,15 +6,17 @@
 
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use reqwest::Url;
 use rustls::pki_types::ServerName;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::time::timeout;
 use tokio_rustls::{client::TlsStream, TlsConnector};
@@ -203,6 +205,17 @@ pub struct FileSink {
 /// reported).
 const MAX_HANDLE_ERRORS: u32 = 3;
 
+/// Whether the file's last byte is a newline. A file that can't be read counts
+/// as unfinished: an empty line too many does no harm.
+fn ends_a_line(path: &Path) -> bool {
+    let mut last = [0];
+    let read = fs::File::open(path).and_then(|mut f| {
+        f.seek(SeekFrom::End(-1))?;
+        f.read_exact(&mut last)
+    });
+    read.is_ok() && last == *b"\n"
+}
+
 impl FileSink {
     pub fn new(path: PathBuf, max_bytes: u64, keep: u32) -> io::Result<Self> {
         let mut sink = Self {
@@ -234,7 +247,14 @@ impl FileSink {
         }
         let file = options.open(&self.path)?;
         self.size = file.metadata()?.len();
-        self.file = Some(BufWriter::new(Box::new(file)));
+        let mut file = BufWriter::new(Box::new(file) as Box<dyn Write + Send>);
+        // A crash or a full disk can leave the last line unfinished. End it,
+        // or the next event would be joined to it and lost with it.
+        if self.size > 0 && !ends_a_line(&self.path) {
+            file.write_all(b"\n")?;
+            self.size += 1;
+        }
+        self.file = Some(file);
         self.errors = 0;
         Ok(())
     }
@@ -536,6 +556,38 @@ enum Conn {
     Tls(Box<TlsStream<TcpStream>>),
 }
 
+impl Conn {
+    /// Whether the collector has closed the connection, as far as this host
+    /// has heard. A write to a closed one still succeeds (the first one at
+    /// least), and what it took is lost with no error, so this is asked
+    /// before each event. Never waits.
+    async fn is_closed(&mut self) -> bool {
+        match self {
+            Self::Udp(_) => false,
+            Self::Tcp(s) => ended(s).await,
+            Self::Tls(s) => ended(s.as_mut()).await,
+        }
+    }
+}
+
+/// Whether reading from `stream` gives its end or an error. A collector sends
+/// nothing; what one sends anyway is dropped, a bounded amount at a time.
+async fn ended(stream: &mut (impl AsyncRead + Unpin)) -> bool {
+    let mut space = [0u8; 1024];
+    for _ in 0..16 {
+        let mut buf = ReadBuf::new(&mut space);
+        let read =
+            std::future::poll_fn(|cx| Poll::Ready(Pin::new(&mut *stream).poll_read(cx, &mut buf)))
+                .await;
+        match read {
+            Poll::Pending => return false,
+            Poll::Ready(Ok(())) if !buf.filled().is_empty() => {}
+            Poll::Ready(_) => return true,
+        }
+    }
+    false
+}
+
 pub struct SyslogSink {
     target: SyslogTarget,
     facility: u8,
@@ -603,6 +655,11 @@ impl SyslogSink {
     /// Send one frame. A stale connection is replaced and the frame resent
     /// once; connection attempts back off exponentially (1 s .. 60 s).
     async fn send(&mut self, frame: &[u8]) -> io::Result<()> {
+        if let Some(conn) = self.conn.as_mut() {
+            if conn.is_closed().await {
+                self.conn = None;
+            }
+        }
         for attempt in 0..2 {
             let had_conn = self.conn.is_some();
             if !had_conn {

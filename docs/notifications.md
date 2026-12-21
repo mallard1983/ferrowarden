@@ -40,8 +40,8 @@ A single failed key or password is not an alert; five from one address in five m
 ## Rate limiting
 
 - At most **one notification per category and subject** every `min_interval_secs` (default 60). The subject is the key id for `blocked` and `admin`, the source IP for `auth_failure` (a lockout is its own subject), `vault` for the vault and `system` for system notices. Occurrences held back are counted and summarised in the next notification for that subject: *"and 14 more since 12:03 UTC"*.
-- At most **`max_per_hour`** notifications in total (default 60). Beyond that Ferrowarden sends one *"notifications paused, N suppressed"* message and then stays silent until the hour rolls over.
-- **Refused SSH commands** (`protected_container`) have a budget of their own, apart from that one: a quarter of `max_per_hour` (at least 1) each hour, for all keys together. They never use the shared budget, so a burst of them cannot hold back a blocked forward or a vault lock. Past their budget the rest of the hour's are counted as suppressed, with no message; each is still in the event log.
+- At most **`max_per_hour`** notifications an hour (default 60), not counting those of the next point. Beyond that Ferrowarden sends one *"notifications paused, N suppressed"* message and then stays silent until the hour rolls over.
+- **Alerts that others can cause at will** have budgets of their own, apart from that one and from each other: blocked forwards, refused SSH commands (`protected_container`), and failed sign-ins with their lockouts. Each gets a quarter of `max_per_hour` (at least 1) each hour, for all keys and addresses together. They never use the shared budget, so an agent with refused requests, or somebody guessing keys from many addresses, can't silence a vault or a system alert. Past a budget the rest of the hour's are counted as suppressed, with no message; each is still an event, which reaches the event log as other events do (best effort: one is dropped when the queue is full, and counted).
 - The rotation digest is not held back by either limit: it is at most one message a day, however many items it lists, and a reminder that was held back is a rotation that was missed. It counts towards the hourly cap but is not held back by it.
 - The recovery notice after a vault lock is not held back by the per-subject limit, so you always hear that the problem is over. It counts towards the hourly cap but is not held back by it: with `max_per_hour = 1` the lock notice uses the hour's only slot and the recovery notice still goes out.
 - The tables behind these limits are bounded (1024 subjects, 4096 source addresses) and expired entries are pruned, so a flood of distinct keys or addresses cannot grow memory without limit.
@@ -80,7 +80,7 @@ webhook_url = "https://hooks.example.com/ferrowarden"    # generic JSON POST; to
 
 events = ["blocked", "auth_failure", "vault", "system", "approval", "rotation"]  # add "admin" to be told about key changes
 min_interval_secs = 60          # per category and subject
-max_per_hour = 60               # all notifications together
+max_per_hour = 60               # an hour; see "Rate limiting"
 auth_failure_threshold = 5      # failures from one IP ...
 auth_failure_window_secs = 300  # ... within this many seconds
 allow_http = false              # permit http:// URLs for hosts other than this machine
@@ -119,7 +119,7 @@ Tokens are **never read from the config file**. They come from the environment, 
 | `FERROWARDEN_NOTIFY_NTFY_TOKEN` | `FERROWARDEN_NOTIFY_NTFY_TOKEN_FILE` | ntfy access token (optional) |
 | `FERROWARDEN_NOTIFY_WEBHOOK_TOKEN` | `FERROWARDEN_NOTIFY_WEBHOOK_TOKEN_FILE` | Bearer token for the webhook (optional) |
 
-Setting both a variable and its `_FILE` is a startup error, as is an empty file or a token that is not printable ASCII. Surrounding whitespace is trimmed. A token is held in memory that is wiped when it is dropped (the HTTP client library keeps its own copy of the header value while a request is built and sent, which this program cannot zero), sent only as a header marked sensitive, and never written to a log, an event, an error message or the status page. Error messages name the variable and the kind of problem, not the value.
+Setting both a variable and its `_FILE` is a startup error, and so is a token for a sender whose URL isn't set (that sender would be off), as is an empty file or a token that is not printable ASCII. Surrounding whitespace is trimmed. A token is held in memory that is wiped when it is dropped (the HTTP client library keeps its own copy of the header value while a request is built and sent, which this program cannot zero), sent only as a header marked sensitive, and never written to a log, an event, an error message or the status page. Error messages name the variable and the kind of problem, not the value.
 
 ### Gotify
 
@@ -184,7 +184,7 @@ Ferrowarden sends `POST` to the topic URL with the message as the body and the h
 | Field | Meaning |
 |---|---|
 | `schema_version` | `1`. Fields are not removed or renamed within a version; new ones may be added |
-| `category` | `blocked`, `auth_failure`, `vault`, `admin`, `system`, `approval` or `rotation`. `approval` uses the same envelope, with an `approval` member in `event` whose shape depends on `kind` (`forward`, `card_use`, `create` or `rotate`): see [The approval prompt](#the-approval-prompt). `rotation` adds a top-level `rotation` member with the digest's lists: see [The rotation digest](#the-rotation-digest) |
+| `category` | `blocked`, `auth_failure`, `vault`, `admin`, `system`, `approval` or `rotation`. `approval` uses the same envelope, with an `approval` member in `event` whose shape depends on `kind` (`forward`, `card_use`, `create`, `rotate` or `ssh_exec`): see [The approval prompt](#the-approval-prompt). `rotation` adds a top-level `rotation` member with the digest's lists: see [The rotation digest](#the-rotation-digest) |
 | `severity` | `high` or `normal` |
 | `event` | The [allow-listed fields](#what-a-notification-contains). Fields that do not apply are omitted. `count` is how many occurrences the notification stands for (failures in the window, events dropped) |
 | `suppressed` | Occurrences for the same subject held back by the rate limit since the previous notification (also written into `message`) |
@@ -217,6 +217,11 @@ A request that uses a **payment card** ([approvals.md](approvals.md#cards-every-
 
 > **Ferrowarden: approval needed**
 > Key "shopper" (id 3f2b8c1e) wants to use the PAYMENT CARD Visa (code, number) for POST shop.example.com/pay. Approving covers this one request only: the next use of the card, even an identical request, asks again. Approve or deny: https://ferrowarden-admin.example.com/approvals/2m3x8Qk0Zr1YtV5pUa9bLw (approving needs an approver code) Approval 2m3x8Qk0Zr1YtV5pUa9bLw, open until 12:10 UTC.
+
+A request that **runs a command or writes a file on an SSH target** ([approvals.md](approvals.md), [ssh-guide.md](ssh-guide.md)) sends the same prompt, in the same category, with `kind` `ssh_exec`. For a command it names the target, the rule's number, whether it is a read or a write rule, the program as the rule names it, the profile and the credentials, and says what approving covers: this one command, or any read rule of the target with that profile and those credentials for a number of minutes. For `write-file` it names the target and the credentials only, and says that approving covers this one write. It never shows the command's arguments, or for `write-file` the path or the content: the approver reads those on the approval page. The webhook's `approval` member has an `ssh` object with `target`, `rule_index`, `program`, `profile`, `write_rule`, `one_shot` and `write_file`.
+
+> **Ferrowarden: approval needed**
+> Key "homelab-claude" (id 3f2b8c1e) wants to run a command on the SSH target web1 (rule 4, write, program systemctl) using web1_ssh. Approving covers this one command only: the next one asks again. See the command and approve or deny: https://ferrowarden-admin.example.com/approvals/2m3x8Qk0Zr1YtV5pUa9bLw (approving needs an approver code) Approval 2m3x8Qk0Zr1YtV5pUa9bLw, open until 12:10 UTC.
 
 A request to **create a credential** ([managed-credentials.md](managed-credentials.md)) sends the same prompt, in the same category, with what the agent asked for instead of a request: the key, the credential name, the username, the URLs, the length and character set of the password, whether the new item will need approval too, and the collection it goes to. There is no method, target or path (`kind` is `create` and the `approval` member has a `create` object), and no value: none has been generated yet. The names and URLs are chosen by the agent, so they are cleaned like every other field.
 
@@ -301,5 +306,5 @@ curl -X POST https://ferrowarden.example.com:3000/v1/admin/notify/test \
 | `set only one of ... and ..._FILE` | Remove one of the two |
 | The test button reports `could not connect` | The hostname must resolve from inside the Ferrowarden container; mind the Docker network |
 | `the notifier answered HTTP 401` or `403` | Wrong or missing token |
-| Nothing arrives for blocked requests | `events` must include `blocked`; the same key notifies at most once per `min_interval_secs` (the rest are summarised) and the hourly cap pauses everything for the rest of the hour |
+| Nothing arrives for blocked requests | `events` must include `blocked`; the same key notifies at most once per `min_interval_secs` (the rest are summarised), and blocked forwards stop for the rest of the hour after a quarter of `max_per_hour` |
 | `a notifier is not keeping up` in the logs | That notifier is slower than the notifications arrive; its queue (100) overflowed |

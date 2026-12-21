@@ -412,7 +412,6 @@ async fn state(keys_file: Option<&std::path::Path>) -> AppState {
 
 fn locked_state(keys_file: Option<&std::path::Path>) -> AppState {
     let mut cfg: Config = serde_json::from_value(serde_json::json!({
-        "admin_key": "a".repeat(32),
         "unlock_mode": "manual"
     }))
     .unwrap();
@@ -755,7 +754,6 @@ fn a_summary_event_never_holds_an_item_id_or_a_value() {
 #[tokio::test]
 async fn the_task_is_not_started_when_reminders_are_off() {
     let mut cfg: Config = serde_json::from_value(serde_json::json!({
-        "admin_key": "a".repeat(32),
         "unlock_mode": "manual",
         "reminders": { "enabled": false }
     }))

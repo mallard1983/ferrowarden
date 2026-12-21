@@ -24,6 +24,11 @@
 //! the record says so. No change the journal covers can happen with no record
 //! of it.
 //!
+//! An intent whose write failed outright is not in the journal, and what came
+//! of its change (a refusal, or a change that only takes access away) is then
+//! written as an `event` record with the note `intent: not_written`, with no
+//! operation id. An `outcome` record always closes an intent that is there.
+//!
 //! **Fail closed, for what widens access.** When the intent cannot be written
 //! (disk full, an I/O error), a change that grants or widens access
 //! ([`Effect::Widens`]) is refused, and nothing changes. A change that only
@@ -124,6 +129,9 @@ const BATCH_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 /// The lock file in the journal directory.
 pub const LOCK_FILE: &str = "journal.lock";
+
+/// The note of an outcome whose intent is not in the journal.
+const INTENT_NOT_WRITTEN: &str = "not_written";
 
 /// The `prev` of the very first record.
 const GENESIS: Digest = [0u8; crate::digest::LEN];
@@ -560,7 +568,8 @@ impl Journal {
     /// out without a synced outcome (the change was made; refusing now would
     /// misstate it). The intent then stays without an outcome, and the next
     /// start reports it as unknown. A change whose intent could not be
-    /// written gets its outcome on its own. A reducing change waits only for
+    /// written gets its outcome as an `event` record (the writer thread knows
+    /// which intents it wrote). A reducing change waits only for
     /// what is left of its [`REDUCE_WAIT`].
     pub async fn outcome(&self, op: Op, event: &SecurityEvent) {
         if !self.is_on() {
@@ -1180,9 +1189,7 @@ impl Writer {
             if self.fail {
                 return Err(io::Error::other("a test made this write fail"));
             }
-            // data-inventory: audit-journal
-            self.file.set_len(self.segment_bytes)?;
-            self.file.sync_data()?;
+            self.cut_back()?;
         }
         let total = list_segments(&self.dir)
             .and_then(|s| segments_bytes(&s))
@@ -1196,8 +1203,34 @@ impl Writer {
         self.write_open(note)
     }
 
+    /// Cut the segment back to its last synced record.
+    #[cfg(not(windows))]
+    fn cut_back(&self) -> io::Result<()> {
+        // data-inventory: audit-journal
+        self.file.set_len(self.segment_bytes)?;
+        self.file.sync_data()
+    }
+
+    /// Cut the segment back to its last synced record. Windows lets a handle
+    /// that may only append do nothing but append ("Access is denied" for a
+    /// change of the length), so the cut is made through a handle of its own.
+    #[cfg(windows)]
+    fn cut_back(&self) -> io::Result<()> {
+        let path = self.dir.join(&self.segment);
+        // data-inventory: audit-journal
+        let file = std::fs::OpenOptions::new().write(true).open(path)?;
+        file.set_len(self.segment_bytes)?;
+        file.sync_data()
+    }
+
     /// Append `batch` with one sync: all of it is on the disk, or none of it
     /// counts (the segment is cut back to its last synced record).
+    ///
+    /// An outcome whose intent is not in the journal (its write failed) is
+    /// written as an event with a note that says so: an outcome that closes
+    /// nothing is what a removed intent looks like. Only here is it known
+    /// which intents were written, since one may land after its caller
+    /// stopped waiting.
     fn append(&mut self, batch: &[Append]) -> io::Result<()> {
         if self.broken {
             self.roll("broken")?;
@@ -1206,26 +1239,48 @@ impl Writer {
         } else if self.segment_bytes >= SEGMENT_MAX_BYTES {
             self.roll("full")?;
         }
-        let records: Vec<Record<'_>> = batch
-            .iter()
-            .map(|a| Record {
+        let no_intent = json!({ "intent": INTENT_NOT_WRITTEN });
+        // What this batch does to the open intents, kept apart until it is on
+        // the disk: `Some` for one it opens, `None` for one it closes.
+        let mut changed: BTreeMap<&str, Option<&Value>> = BTreeMap::new();
+        let mut records: Vec<Record<'_>> = Vec::with_capacity(batch.len());
+        for a in batch {
+            let mut record = Record {
                 kind: a.kind,
                 op: a.op.as_deref(),
                 event: Some(&a.value),
                 note: None,
-            })
-            .collect();
-        self.write_records(&records)?;
-        for a in batch {
-            let Some(op) = &a.op else { continue };
-            match a.kind {
-                Kind::Intent => {
-                    self.pending.insert(op.clone(), a.value.clone());
+            };
+            match (a.kind, record.op) {
+                (Kind::Intent, Some(op)) => {
+                    changed.insert(op, Some(&a.value));
                 }
-                Kind::Outcome | Kind::Unknown => {
-                    self.pending.remove(op);
+                (Kind::Outcome, Some(op)) => {
+                    let open = match changed.get(op) {
+                        Some(state) => state.is_some(),
+                        None => self.pending.contains_key(op),
+                    };
+                    if open {
+                        changed.insert(op, None);
+                    } else {
+                        record.kind = Kind::Event;
+                        record.op = None;
+                        record.note = Some(&no_intent);
+                    }
                 }
                 _ => {}
+            }
+            records.push(record);
+        }
+        self.write_records(&records)?;
+        for (op, state) in changed {
+            match state {
+                Some(event) => {
+                    self.pending.insert(op.to_string(), event.clone());
+                }
+                None => {
+                    self.pending.remove(op);
+                }
             }
         }
         Ok(())

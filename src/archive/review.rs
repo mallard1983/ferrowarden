@@ -66,6 +66,9 @@ pub struct Segment {
     /// For an archived segment, the date in its key (`yyyy/mm/dd`), which
     /// must be the day of its first record.
     pub key_day: Option<(i32, u32, u32)>,
+    /// For an archived segment, the SHA-384 its key holds (none in the keys
+    /// 0.5.0 made), which must be that of the segment.
+    pub key_hash: Option<Digest>,
     /// Why the segment could not be read (an archived object that did not
     /// decrypt): its records are unknown, so the chain cannot be checked
     /// across it.
@@ -330,6 +333,12 @@ impl Verifier {
                 // an identical one under the right date.
                 found.push((c.origin.clone(), what));
             }
+            if c.unreadable.is_none() && c.key_hash.is_some_and(|h| h != sha384(&c.data)) {
+                found.push((
+                    c.origin.clone(),
+                    "the hash in the object's key is not the hash of the segment in it".into(),
+                ));
+            }
         }
         // The same segment twice: archived and still local (the upload
         // finished and the delete did not), or archived under two keys.
@@ -359,7 +368,7 @@ impl Verifier {
                 found.push((
                     other.origin.clone(),
                     format!(
-                        "differs from the copy at {}: one of them was changed",
+                        "differs from the copy at {}: one of them was changed, or the journal was restored from a backup and went on from there",
                         segment.origin
                     ),
                 ));
@@ -806,12 +815,14 @@ fn key_day_problem(segment: &Segment) -> Option<String> {
 }
 
 /// The parts of an archived object's key under `{prefix}journal/`:
-/// `{journal_id}/{yyyy}/{mm}/{dd}/segment-{seq:020}.jsonl.age`.
+/// `{journal_id}/{yyyy}/{mm}/{dd}/segment-{seq:020}-{sha384}.jsonl.age`, or
+/// without the `-{sha384}`, as 0.5.0 named them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArchiveKey {
     pub journal_id: String,
     pub day: (i32, u32, u32),
     pub seq: u64,
+    pub hash: Option<Digest>,
 }
 
 /// Read an object key; `None` for anything that is not an archived segment.
@@ -828,12 +839,22 @@ pub fn parse_key(prefix: &str, key: &str) -> Option<ArchiveKey> {
             .flatten()
     };
     let (y, m, d) = (num(y, 4)?, num(m, 2)?, num(d, 2)?);
-    let seq = segment_seq(name.strip_suffix(".age")?)?;
+    let name = name.strip_suffix(".jsonl.age")?;
+    // `segment-` and 20 digits, then the hash or nothing.
+    let (numbered, hash) = match name.get(28..)?.strip_prefix('-') {
+        Some(h) if !h.bytes().any(|b| b.is_ascii_uppercase()) => {
+            (name.get(..28)?, Some(unhex_digest(h)?))
+        }
+        Some(_) => return None,
+        None => (name, None),
+    };
+    let seq = segment_seq(&format!("{numbered}.jsonl"))?;
     chrono::NaiveDate::from_ymd_opt(y as i32, m, d)?;
     valid_id.then(|| ArchiveKey {
         journal_id: (*id).to_string(),
         day: (y as i32, m, d),
         seq,
+        hash,
     })
 }
 

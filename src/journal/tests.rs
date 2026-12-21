@@ -464,6 +464,50 @@ async fn a_hung_disk_refuses_what_widens_in_time_and_keeps_the_order() {
     assert_eq!(verify_chain(dir.path()), Ok(()));
 }
 
+#[test]
+fn a_batch_knows_the_intents_written_in_it_and_an_outcome_closes_one_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut writer, _) = Writer::open(dir.path()).unwrap();
+    let append = |kind, op: &str| Append {
+        kind,
+        op: Some(op.to_string()),
+        action: Action::KeyRevoke,
+        value: to_value(&event(Action::KeyRevoke)).unwrap(),
+        note: false,
+        reply: None,
+    };
+    writer
+        .append(&[
+            append(Kind::Intent, "a"),
+            append(Kind::Outcome, "a"),
+            append(Kind::Outcome, "a"),
+            append(Kind::Outcome, "b"),
+            append(Kind::Intent, "c"),
+        ])
+        .unwrap();
+    assert_eq!(
+        kinds(dir.path()),
+        ["open", "intent", "outcome", "event", "event", "intent"]
+    );
+    assert_eq!(writer.pending.keys().collect::<Vec<_>>(), ["c"]);
+    // A batch that failed changes nothing: its intent was not written, and
+    // the one it meant to close is still open.
+    writer.fail = true;
+    assert!(writer
+        .append(&[append(Kind::Outcome, "c"), append(Kind::Intent, "d")])
+        .is_err());
+    writer.fail = false;
+    writer
+        .append(&[append(Kind::Outcome, "d"), append(Kind::Outcome, "c")])
+        .unwrap();
+    assert_eq!(
+        kinds(dir.path())[6..],
+        ["open".to_string(), "event".into(), "outcome".into()]
+    );
+    assert!(writer.pending.is_empty());
+    assert_eq!(verify_chain(dir.path()), Ok(()));
+}
+
 #[tokio::test]
 async fn a_damaged_seq_never_names_a_segment_before_the_newest() {
     let dir = tempfile::tempdir().unwrap();

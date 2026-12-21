@@ -120,12 +120,14 @@ async fn a_round_uploads_what_is_complete_encrypted_and_deletes_it() {
     // Dated by the segment's first record, not by the upload.
     let day = first_record_day(&before).unwrap();
     let want = format!(
-        "/audit/ferrowarden/journal/{}/{:04}/{:02}/{:02}/segment-{:020}.jsonl.age",
+        "/audit/ferrowarden/journal/{}/{:04}/{:02}/{:02}/segment-{:020}-{}.jsonl.age",
         s.journal.id(),
         day.year(),
         day.month(),
         day.day(),
-        0
+        0,
+        // The hash of the segment as it was uploaded, its seal included.
+        hex(&sha384(&decrypt(&s.identity, &put.body).unwrap().1))
     );
     assert_eq!(put.path, want);
     assert_eq!(put.header("if-none-match"), Some("*"));
@@ -182,6 +184,81 @@ async fn an_object_already_there_counts_as_archived() {
     assert_eq!(a.status().uploaded, 1);
 }
 
+/// A store that keeps what it is sent and answers 412 for a key it has.
+async fn keeping_store() -> Store {
+    let got: Arc<Mutex<Vec<Received>>> = Arc::default();
+    let server = serve_handler(Arc::new({
+        let got = got.clone();
+        move |r: &Received| {
+            let mut got = got.lock().unwrap();
+            if got.iter().any(|g| g.path == r.path) {
+                return 412;
+            }
+            got.push(r.clone());
+            200
+        }
+    }))
+    .await;
+    Store {
+        got,
+        url: format!("https://localhost:{}", server.addr.port()),
+        ca_pem: server.ca_pem,
+    }
+}
+
+/// A backup of the journal's directory is put back on the day it was made:
+/// the journal goes on from there, under numbers the archive already has.
+#[tokio::test]
+async fn a_restored_journals_segments_are_archived_beside_the_ones_they_count_like() {
+    let st = keeping_store().await;
+    let s = setup().await;
+    s.journal.record(&event(Action::KeyCreate)).await.unwrap();
+    s.journal.seal().await.unwrap();
+    let backup = tempfile::tempdir().unwrap();
+    for (_, path) in crate::journal::list_segments(s.dir.path()).unwrap() {
+        std::fs::copy(&path, backup.path().join(path.file_name().unwrap())).unwrap();
+    }
+    // The first timeline: its segments are archived and deleted.
+    s.journal.record(&event(Action::KeyRevoke)).await.unwrap();
+    archive(&s, &st, true).round().await.unwrap();
+    let first: Vec<String> = st
+        .got
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| r.path.clone())
+        .collect();
+    assert_eq!(first.len(), 2);
+
+    // The second, from the backup.
+    let (journal, _) =
+        crate::journal::test_util::open(backup.path(), 1 << 30, s.log.clone()).unwrap();
+    let restored = Setup {
+        dir: backup,
+        files: tempfile::tempdir().unwrap(),
+        journal: Arc::new(journal),
+        log: s.log.clone(),
+        identity: s.identity,
+    };
+    let only_here = Action::ApproverRemove;
+    restored.journal.record(&event(only_here)).await.unwrap();
+    archive(&restored, &st, true).round().await.unwrap();
+
+    // The segment from the backup was there already; the new one was not,
+    // though the archive holds one with its number, and it was uploaded
+    // before it was deleted.
+    assert_eq!(
+        segments(restored.dir.path()),
+        [restored.journal.live_segment()]
+    );
+    let got = st.got.lock().unwrap().clone();
+    assert_eq!(got.len(), 3);
+    let number = |path: &str| path.rsplit('/').next().unwrap()[..28].to_string();
+    assert_eq!(number(&got[2].path), number(&first[1]));
+    let (_, plain) = decrypt(&restored.identity, &got[2].body).unwrap();
+    assert!(String::from_utf8_lossy(&plain).contains(only_here.as_str()));
+}
+
 #[tokio::test]
 async fn a_failed_upload_keeps_the_segment_and_the_ones_after_it_and_raises_the_alarm() {
     let s = setup().await;
@@ -214,9 +291,9 @@ async fn a_failed_upload_keeps_the_segment_and_the_ones_after_it_and_raises_the_
     a.round().await.unwrap();
     let got = st.got.lock().unwrap().clone();
     assert_eq!(got.len(), 3);
-    assert!(got[1]
-        .path
-        .ends_with(&format!("segment-{:020}.jsonl.age", 0)));
+    assert!(got[1].path.contains(&format!("/segment-{:020}-", 0)));
+    // The same segment has the same name on the second try.
+    assert_eq!(got[0].path, got[1].path);
     // Oldest first: the keys sort by segment number.
     assert!(got[1].path < got[2].path);
     assert_eq!(segments(s.dir.path()), [s.journal.live_segment()]);

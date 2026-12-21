@@ -51,6 +51,27 @@ fn make_ca() -> (rcgen::Certificate, KeyPair, CertificateParams) {
     (cert, key, params)
 }
 
+/// A server's TLS configuration under `profile` with a certificate for
+/// `localhost`, and the CA made for it as PEM.
+pub fn server_identity(
+    profile: crate::tls::Profile,
+) -> (tokio_rustls::rustls::ServerConfig, String) {
+    let (ca, ca_key, ca_params) = make_ca();
+    let issuer = Issuer::new(ca_params, ca_key);
+    let leaf_key = KeyPair::generate().unwrap();
+    let leaf = CertificateParams::new(vec!["localhost".to_string()])
+        .unwrap()
+        .signed_by(&leaf_key, &issuer)
+        .unwrap();
+    let config = crate::tls::server_config(
+        profile,
+        vec![CertificateDer::from(leaf.der().to_vec())],
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der())),
+    )
+    .unwrap();
+    (config, ca.pem())
+}
+
 pub async fn serve() -> TlsServer {
     serve_with_profile(crate::tls::Profile::Compatible).await
 }
@@ -98,19 +119,7 @@ pub async fn serve_handler(respond: Arc<dyn Fn(&Received) -> u16 + Send + Sync>)
 
 /// Like [`serve_handler`], with the whole answer chosen by `respond`.
 pub async fn serve_replies(respond: Arc<dyn Fn(&Received) -> Reply + Send + Sync>) -> TlsServer {
-    let (ca, ca_key, ca_params) = make_ca();
-    let issuer = Issuer::new(ca_params, ca_key);
-    let leaf_key = KeyPair::generate().unwrap();
-    let leaf = CertificateParams::new(vec!["localhost".to_string()])
-        .unwrap()
-        .signed_by(&leaf_key, &issuer)
-        .unwrap();
-    let config = crate::tls::server_config(
-        crate::tls::Profile::Compatible,
-        vec![CertificateDer::from(leaf.der().to_vec())],
-        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der())),
-    )
-    .unwrap();
+    let (config, ca_pem) = server_identity(crate::tls::Profile::Compatible);
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -185,28 +194,12 @@ pub async fn serve_replies(respond: Arc<dyn Fn(&Received) -> Reply + Send + Sync
             });
         }
     });
-    TlsServer {
-        addr,
-        ca_pem: ca.pem(),
-    }
+    TlsServer { addr, ca_pem }
 }
 
 /// Like [`serve`], with the listeners' configuration under `profile`.
 pub async fn serve_with_profile(profile: crate::tls::Profile) -> TlsServer {
-    let (ca, ca_key, ca_params) = make_ca();
-    let issuer = Issuer::new(ca_params, ca_key);
-    let leaf_key = KeyPair::generate().unwrap();
-    let leaf = CertificateParams::new(vec!["localhost".to_string()])
-        .unwrap()
-        .signed_by(&leaf_key, &issuer)
-        .unwrap();
-
-    let config = crate::tls::server_config(
-        profile,
-        vec![CertificateDer::from(leaf.der().to_vec())],
-        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der())),
-    )
-    .unwrap();
+    let (config, ca_pem) = server_identity(profile);
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -229,8 +222,5 @@ pub async fn serve_with_profile(profile: crate::tls::Profile) -> TlsServer {
             });
         }
     });
-    TlsServer {
-        addr,
-        ca_pem: ca.pem(),
-    }
+    TlsServer { addr, ca_pem }
 }

@@ -2,7 +2,14 @@
 
 Every cryptographic operation Ferrowarden performs or relies on, in one place: what it protects, the algorithm and its parameters, the crate that does it (versions are those of `Cargo.lock` at the time of writing), where the key comes from and lives, and the source file. Nothing here is a design claim beyond what the code does; where a property depends on a library, the library is named.
 
-Ferrowarden uses primitives from established crates (the RustCrypto family, `aws-lc-rs`, `rustls`). It implements no cipher, hash or protocol itself. What it does implement is the Bitwarden client formats (the `EncString` text form and the key hierarchy) from published descriptions, with those primitives; no Bitwarden SDK code is used. No independent audit of that code has been published ([security.md](security.md)).
+Ferrowarden uses primitives from established crates (the RustCrypto family, `aws-lc-rs`, `rustls`). It implements no cipher, hash function, signature or key exchange itself. It does put them together itself in these places, each from a published description:
+
+- the Bitwarden client formats (the `EncString` text form and the key hierarchy); no Bitwarden SDK code is used;
+- the age file format for the [audit archive](#the-audit-journal-and-its-archive), with its post-quantum hybrid recipient (HPKE, and the X-Wing way of combining ML-KEM-768 and X25519), because the Rust `age` crate has no such recipient;
+- AWS Signature Version 4, for the requests to the archive's store;
+- TOTP codes (RFC 6238).
+
+And these formats are its own: the audit journal's hash chain, the tickets for the root helpers on SSH targets, the tagged hashes and the fingerprints. No independent audit of any of this code has been published ([security.md](security.md)).
 
 ## Contents
 
@@ -14,6 +21,7 @@ Ferrowarden uses primitives from established crates (the RustCrypto family, `aws
 - [The admin UI: sessions, sign-in and local accounts](#the-admin-ui-sessions-sign-in-and-local-accounts)
 - [One-time codes: approvers and TOTP fields](#one-time-codes-approvers-and-totp-fields)
 - [Other tokens, ids and fingerprints](#other-tokens-ids-and-fingerprints)
+- [The audit journal and its archive](#the-audit-journal-and-its-archive)
 - [Hashes: SHA-384 and the algorithm tag](#hashes-sha-384-and-the-algorithm-tag)
 - [TLS](#tls)
 - [The internal CA](#the-internal-ca)
@@ -53,6 +61,9 @@ Ferrowarden uses primitives from established crates (the RustCrypto family, `aws
 | Approval and policy fingerprints | Binding an approval to one request or policy | SHA-384 over a canonical JSON text | Nothing secret | `src/card_use.rs`, `create.rs`, `rotate.rs`, `policy.rs` | Hash | CNSA 2.0 (SHA-384) | None needed |
 | SSH connections | Commands and files on the operator's hosts (`POST /v1/ssh/exec`, `POST /v1/ssh/write-file`) | russh: key exchange, host key and cipher lists set by the `ssh` [crypto profile](#the-ssh-client) (`compatible` prefers the `mlkem768x25519-sha256` hybrid; `cnsa1` is RFC 9212 on P-384; `cnsa2` is `mlkem1024nistp384-sha384` with `ssh-mldsa87-p384` host keys); AEAD ciphers only; host keys pinned, never trusted on first use | The target's SSH key item, fetched from the vault for the run; the pinned host keys in the target | `src/ssh/` | Key establishment, symmetric, signature | CNSA 1.0 under `cnsa1`; under `cnsa2`, CNSA 2.0 algorithms in a hybrid with P-384, not the draft pure profile; not approved under `compatible` | [The SSH client](#the-ssh-client) |
 | Host tickets | What lets `ferrowarden-install` write one file, `ferrowarden-compose` change one project, and `ferrowarden-read` run one read, on a host | ML-DSA-87 signature over a versioned ticket that names the target and binds the content, or the protected list, by its SHA-384; each ticket expires within minutes. The three kinds differ in magic and signing context, so none can stand in for another | The install key (`ssh.install_key_file`, by default `install_key.pk8` beside the key file); a host holds only its public half, `install.pub` | `src/ssh/ticket.rs`, `src/ssh/compose_ticket.rs`, `src/ssh/read_ticket.rs`, `src/ssh/install_key.rs` | Signature, hash | CNSA 2.0 (ML-DSA-87, SHA-384) | None needed |
+| Audit journal chain | The journal's records against a change, a gap or a cut that isn't at the end | SHA-384 of each line, stored in the next one (`prev`). No key: somebody who can write the files can make a new chain | Nothing secret | `src/journal.rs`, checked by `src/archive/review.rs` | Hash | CNSA 2.0 (SHA-384) | None needed |
+| Audit archive encryption | The journal segments in the archive's store | age v1 to one or more `mlkem768x25519` recipients: ML-KEM-768 and X25519 combined with SHA3-256 (X-Wing), HPKE with HKDF-SHA-256 and ChaCha20-Poly1305; the payload in 64 KiB chunks under ChaCha20-Poly1305, the header under HMAC-SHA-256 | A new 16-byte file key for each segment, from `aws-lc-rs`'s random generator. The recipients' public keys are in `audit.s3.recipients_file`; the identity is never on the Ferrowarden host | `src/archive/age.rs` | Key establishment, symmetric, MAC, KDF | Not approved (ML-KEM-768, X25519, ChaCha20-Poly1305, SHA-256) | [The audit archive](#the-audit-archive) |
+| Audit archive requests | The requests to the archive's store | AWS Signature Version 4: HMAC-SHA-256 over the request and the body's SHA-256, which the store checks too; over TLS | The store's secret access key, from the environment or a secret file, in memory | `src/archive/s3.rs` | MAC, hash | Not approved (SHA-256) | [The audit archive](#the-audit-archive) |
 | Release integrity | A release you download | Signed tag (SSH), SHA-256 sums, build provenance, an SBOM | The maintainer's signing key | [verifying-releases.md](verifying-releases.md) | Signature, hash | Not approved (an Ed25519 tag signature, SHA-256 sums, a Sigstore ECDSA signature) | [Release signing](#release-signing) |
 
 ## Vaultwarden vault decryption
@@ -135,13 +146,32 @@ The store's own encryption at rest is the store's.
 | Device identifier | UUIDv5 (SHA-1 inside the `uuid` crate) of a fixed label and the API key's client id | An identifier Vaultwarden keeps one device row for; not a security control |
 | Agent key id, request id, temporary file names | UUID v4 and v7 | Identifiers. Not secrets |
 
+## The audit journal and its archive
+
+**The journal's chain** (`src/journal.rs`). Every line of the [audit journal](events.md#the-audit-journal) holds, as `prev`, the SHA-384 of the line before it, across segments. A changed, removed or inserted record breaks the chain, and `ferrowarden audit verify` checks all of it (a start checks the newest part). The chain has no key and no signature: it shows damage and careless edits, not the work of somebody who can write the files and makes a new chain, or who cuts records off the end. The copy in the archive is what stands against those.
+
+**The archive's encryption** (`src/archive/age.rs`). Each complete segment is encrypted as an [age v1](https://c2sp.org/age) file before it is uploaded. Stock `age` 1.3 or later decrypts it.
+
+1. A random 16-byte file key is made for the segment.
+2. For each recipient the file key is wrapped with HPKE (RFC 9180, base mode). Its key exchange is ML-KEM-768 and X25519 together, their shared secrets hashed into one with SHA3-256 (X-Wing), so it holds as long as one of the two does. HKDF-SHA-256 makes the key and ChaCha20-Poly1305 encrypts.
+3. The header carries an HMAC-SHA-256 under a key derived from the file key.
+4. The segment is encrypted in chunks of 64 KiB with ChaCha20-Poly1305, under a key derived from the file key and a random 16-byte nonce. A chunk's nonce holds its number and whether it is the last, so chunks can't be moved, dropped or cut off.
+
+ML-KEM-768, X25519, SHA3-256, ChaCha20-Poly1305 and the random numbers are `aws-lc-rs`'s; HKDF and HMAC are the RustCrypto crates. Ferrowarden holds only public keys, so it can't read what it uploaded. The code is tested against the age project's own test files. `ferrowarden audit`, on the reviewer's machine, decrypts with the same module.
+
+Encryption to a public key doesn't show who made the file: anybody with the recipient can make one. What shows that is the store, which accepts objects only with the writer's credentials and keeps them under Object Lock ([audit-archive.md](audit-archive.md)).
+
+**The requests to the store** (`src/archive/s3.rs`) are signed with AWS Signature Version 4: an HMAC-SHA-256 under a key derived, by four more HMACs, from the secret access key, the date, the region and the service. It covers the method, the path, the query, the signed headers and the SHA-256 of the body. The secret key itself is never sent. The body's SHA-256 also goes in `x-amz-checksum-sha256`, so the store refuses a body that was damaged on the way. The connection is TLS under the `archive` [crypto profile](#crypto-profiles).
+
+**The object's name** holds the SHA-384 of the unencrypted segment. It ties the object to its content; the reviewer checks it.
+
 ## Hashes: SHA-384 and the algorithm tag
 
-Every hash Ferrowarden makes for itself is SHA-384 (CNSA 2.0 lists SHA-384 and SHA-512): the agent token, admin key, metrics token, session and link token digests, the request and policy fingerprints and the internal CA's `ca-next.published` record, all through one module (`src/digest.rs`), and the two MACs, the notification form token and the `kv_` ids, as HMAC-SHA-384. Up to release 0.3.x these were SHA-256. SHA-256 is not weak against a quantum computer for these uses (Grover's algorithm at most halves the bits of a preimage search, and every input here is far too large to search either way); the change is so that a reviewer working to CNSA finds one hash, and so the next change is cheap.
+Every hash Ferrowarden makes for itself is SHA-384 (CNSA 2.0 lists SHA-384 and SHA-512): the agent token, admin key, metrics token, session and link token digests, the request and policy fingerprints, the audit journal's chain and the internal CA's `ca-next.published` record, all through one module (`src/digest.rs`), and the two MACs, the notification form token and the `kv_` ids, as HMAC-SHA-384. Up to release 0.3.x these were SHA-256. SHA-256 is not weak against a quantum computer for these uses (Grover's algorithm at most halves the bits of a preimage search, and every input here is far too large to search either way); the change is so that a reviewer working to CNSA finds one hash, and so the next change is cheap.
 
 A hash that is **stored**, or that a client may hold across an upgrade, names its algorithm, `<algorithm>:<lowercase hex>`: the agent key file's `token_hash`, `ca-next.published` and a key's `policy_version`. A reader accepts only the algorithms it knows, at their exact length, in lowercase, so a damaged or hand-edited value fails rather than being guessed at. A value written before the tag existed (a bare hex SHA-256: a 0.3.x key file, a `ca-next.published` from before the tag, a `policy_version` that 0.3.x gave out) is read as SHA-256 and compared under it. A hash kept only in memory carries no tag: the session, link token and metrics token digests, and the create, rotate and card fingerprints, which bind an approval that ends at a restart. Nothing of them outlives the process to be read by another release.
 
-SHA-256 is still used where a format Ferrowarden does not own fixes it: Bitwarden's `EncString` MAC, key stretching, RSA-OAEP, the login hash and URI checksums, and TOTP fields whose issuer chose it. Each use says so in the code. They are not changed: a mitigation plan for them is still to be written (the cryptography inventory, #111). The release checksums (`SHA256SUMS`, [Release integrity](#release-integrity)) are also still SHA-256.
+SHA-256 is still used where a format Ferrowarden does not own fixes it: Bitwarden's `EncString` MAC, key stretching, RSA-OAEP, the login hash and URI checksums, TOTP fields whose issuer chose it, and the age format and request signature of the [audit archive](#the-audit-journal-and-its-archive). Each use says so in the code. They are not changed: a mitigation plan for them is still to be written (the cryptography inventory, #111). The release checksums (`SHA256SUMS`, [Release integrity](#release-integrity)) are also still SHA-256.
 
 ## TLS
 
@@ -240,6 +270,14 @@ Every row Ferrowarden can change is CNSA 2.0 or can be set to it, with three exc
 - **Path forward:** sign tags with ML-DSA or LMS when git and GitHub accept such keys, and publish SHA-384 or SHA-512 sums beside `SHA256SUMS`.
 - **Trigger for change:** GitHub accepting ML-DSA or LMS signing keys, or Sigstore issuing ML-DSA certificates.
 
+### The audit archive
+
+- **Owner:** the age project (the file format and its recipients) and AWS (the request signature, which every S3-compatible store expects).
+- **Algorithm:** the age recipient `mlkem768x25519` with HKDF-SHA-256, HMAC-SHA-256 and ChaCha20-Poly1305, and AWS Signature Version 4 with HMAC-SHA-256.
+- **Exposure and what limits it:** the encryption is a post-quantum hybrid, so an object copied today isn't readable with a quantum computer later unless ML-KEM-768 fails too. Classical age recipients are refused. A segment holds names, addresses and times, never a credential value. A request signature is valid for minutes and only inside TLS.
+- **Path forward:** use an age recipient with ML-KEM-1024 when the age format has one. The `archive` crypto profile can already make the connection itself CNSA 2.0 when the store supports it.
+- **Trigger for change:** an ML-KEM-1024 recipient type in the age specification, or a new AWS signature version that S3-compatible stores accept.
+
 ### The KV store's TLS
 
 - **Owner:** OpenBao or HashiCorp Vault, both written in Go, and the operator who configures the store.
@@ -262,7 +300,7 @@ A release is built from a **signed tag** (an SSH signature by a key the reposito
 
 ## Randomness
 
-Everything secret comes from the **operating system's** generator through the `getrandom` crate (0.4.3): the TOTP secrets, session and CSRF tokens, approval and rotation ids, the notification-link key, the KV instance key, item keys, IVs, the salts of local-account hashes (through `argon2`'s `password-hash` 0.6.1, which uses `getrandom` too), generated passwords and the certificate serial numbers. `aws-lc-rs` uses the system generator for the CA and leaf keys. The one exception is the **agent key token**, which uses `rand::rng()`: a ChaCha12 generator that `rand` seeds from the operating system and reseeds from it periodically. If the operating system cannot supply random bytes, the operation fails; nothing falls back to a weaker source.
+Everything secret comes from the **operating system's** generator through the `getrandom` crate (0.4.3): the TOTP secrets, session and CSRF tokens, approval and rotation ids, the notification-link key, the KV instance key, item keys, IVs, the salts of local-account hashes (through `argon2`'s `password-hash` 0.6.1, which uses `getrandom` too), generated passwords and the certificate serial numbers. `aws-lc-rs` uses its own generator, seeded from the system's, for the CA and leaf keys, the install key and the archive's file keys, key exchanges and nonces. The one exception is the **agent key token**, which uses `rand::rng()`: a ChaCha12 generator that `rand` seeds from the operating system and reseeds from it periodically. If the operating system cannot supply random bytes, the operation fails; nothing falls back to a weaker source.
 
 ## Constant-time comparisons
 
@@ -284,12 +322,15 @@ Keys, values, tokens, the master password and their copies are in `Zeroizing` bu
 
 ## What is not encrypted
 
-Ferrowarden encrypts nothing at rest. Each of these is stored as it is, and protected by the file mode and the volume only (full detail in [data-inventory.md](data-inventory.md)):
+Ferrowarden encrypts nothing on its own disk. (The audit archive's objects are encrypted, in the store they're uploaded to.) Each of these is stored as it is, and protected by the file mode and the volume only (full detail in [data-inventory.md](data-inventory.md)):
 
 - **The approvers' TOTP secrets** (`approvers.json`), in base32. The server computes codes with them, so it must be able to read them. Whoever can read the volume can make codes.
 - **Local accounts' TOTP secrets** (`ui_accounts.json`). The password hashes in the same file are Argon2id, which is a hash, not encryption.
 - **The agent key file** (`agent_keys.json`): SHA-384 hashes of the tokens (SHA-256 for keys made by 0.3.x or earlier), and each key's policy in clear text.
 - **The CA private key, the next CA key and the Vaultwarden certificate key** (`internal-pki`), as PEM files.
+- **The install key** (`install_key.pk8`), which signs the tickets for the root helpers on SSH targets, as PKCS#8.
+- **The audit journal** (`audit/`): the records of the segments that aren't in the archive yet, and without an archive all of them.
+- **The SSH targets and the paths written on them** (`ssh_targets.json`, `ssh_written.json`). No key is in either.
 - **The `kv_id_key`**, 32 raw bytes.
 - **The event file**, if enabled, and the rotation state file.
 - **The secret files** an operator provides (the admin key, the master password in file mode, the API key, tokens, the TLS private key). Ferrowarden reads them and does not protect them at rest: that is the deployment's job (Docker secrets, file modes, an encrypted disk).

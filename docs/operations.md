@@ -486,6 +486,21 @@ curl -H "Authorization: Bearer $(cat secrets/metrics_token)" http://<ferrowarden
 
 Useful alerts: `ferrowarden_vault_unlocked == 0` (every proxy request is failing), `time() - ferrowarden_vault_last_sync_timestamp_seconds > 600` (the vault copy is stale), and a rising `ferrowarden_auth_failures_total`. To rotate the metrics token, write the new secret file, restart Ferrowarden and update the file Prometheus reads (`credentials_file`). Setup, every metric, TLS and the privacy rules are in [metrics.md](metrics.md); the dashboard is in [`examples/grafana`](../examples/grafana/README.md).
 
+### Connection limits
+
+Each listener (the API, the admin UI, the metrics) limits what a client can hold open before it has shown a key:
+
+- **The headers of a connection's first request have 15 seconds to arrive**, counted from the connect (with TLS, from the end of the handshake, which has 10 seconds of its own). After that the connection is closed.
+- **An HTTP/1 connection that has had a request may be idle for 150 seconds.** The headers of the next request have to arrive in that time. After that the connection is closed. These times aren't settings.
+- **An HTTP/2 connection** on which nothing arrives for 30 seconds is pinged, and closed if there's no answer within 15 seconds.
+- **At most `connections.max` connections** are open per listener (default 512), and at most `connections.max_per_address` from one address (default 256). One over a limit is closed before anything is read from it, and the log has a warning with the address, at most once a minute.
+
+There's no limit on how long a request takes once its headers are in: a request held for an approval and a slow upload go on until their own limits.
+
+**Behind a reverse proxy** every client comes from the proxy's address. List it in `trusted_proxies`: then only `connections.max` applies to it. The proxy has to close idle connections to Ferrowarden before Ferrowarden does, or it can send a request on a connection that is just being closed, and its client gets a 502. The defaults of nginx (60 s), Traefik (90 s) and Caddy (120 s) are below the 150 seconds, so there's nothing to set. If you raised your proxy's idle time, keep it below 150 seconds. Docker can have the same effect as a proxy: with its userland proxy or Docker Desktop, every client can appear as the bridge's gateway. That's why the limit per address is high. Lower it if your clients connect directly and you know how many connections one needs.
+
+**File descriptors.** Each connection uses one, and three listeners at 512 can use 1536. If the process may open fewer (`ulimit -n`, the container's `nofile`), raise that or lower `connections.max`. Out of descriptors, Ferrowarden accepts no new connection until some close.
+
 ### Push notifications
 
 Ferrowarden can push blocked requests, repeated authentication failures, vault lock and unlock failures, and (opt-in) admin changes to Gotify, ntfy or a generic webhook. Configure a sender (`[notify]`, `FERROWARDEN_NOTIFY__*`), put its token in a secret file (`FERROWARDEN_NOTIFY_*_TOKEN_FILE`), restart, then check it:
@@ -743,31 +758,45 @@ After case 2, a certificate signed with the old key still verifies on any machin
 
 ## Backup and recovery
 
-This section is for the Vaultwarden stack. With the KV backend the credentials are in the store, so back them up there ([deploy-kv.md](deploy-kv.md#backups-and-the-store)); Ferrowarden keeps only the agent-key and approver files (the volume that holds `/data`) and your secret files.
+This section is for the Vaultwarden stack. With the KV backend the credentials are in the store, so back them up there ([deploy-kv.md](deploy-kv.md#backups-and-the-store)); what Ferrowarden keeps is the volume that holds `/data` (item 2 below) and your secret files, and what this section says about both goes for that stack too.
 
 ### What to back up
 
 1. **Vaultwarden data volume** (`vaultwarden-data`): Contains the encrypted vault. This is the critical data — lose this, lose your credentials.
-2. **Agent-key store** (`ferrowarden-keys` volume, `/data/agent_keys.json` in the container): The hashes and policies of every issued agent key. If it is lost, every agent key stops working (agents get 401), the tokens cannot be recovered, and you must issue new keys and re-create their policies.
+2. **Ferrowarden's own data** (`ferrowarden-keys` volume, `/data` in the container). **A copy of it is as sensitive as the secret files**: some of it is secret, and none of it is encrypted. It holds:
+   - `agent_keys.json`: the hashes and policies of every issued agent key. If it is lost, every agent key stops working (agents get 401), the tokens cannot be recovered, and you must issue new keys and re-create their policies.
+   - `approvers.json`: **every approver's TOTP secret**. Whoever has it can make their codes.
+   - `ui_accounts.json`, with local accounts: their password hashes and **TOTP secrets**.
+   - `install_key.pk8`: **the private key that signs tickets** for the root helpers on your SSH targets.
+   - `ssh_targets.json` and `ssh_written.json`: the SSH targets made through the admin API, and the paths `write-file` has written on them.
+   - `audit/`: the [audit journal](events.md#the-audit-journal), or the part of it that isn't in the [audit archive](audit-archive.md) yet.
+   - `kv_id_key` (the KV backend only), `reminders_state.json`, and empty `.lock` files.
+
+   [data-inventory.md](data-inventory.md#what-a-copy-of-the-data-volume-gives-an-attacker) says file by file what somebody with a copy gets.
 3. **Secret files** (`secrets/`): The master password, client credentials, and admin key. Store these separately from the vault data (a compromised backup should not yield both the encrypted vault and the master password).
 4. **Internal PKI** (`internal-pki` volume) — optional. It only secures the internal Ferrowarden → Vaultwarden hop; if lost, `internal-certs` creates a new CA and certificate on the next `docker compose up`. It holds the CA private key, so treat the backup like the secret files. (`internal-ca-public` is a copy of `ca.crt`, and `vaultwarden-tls` a copy of the server certificate and its key, that `internal-certs` rebuilds on every start; they need no backup.)
 5. **The web vault's own certificate**, if you set `VAULTWARDEN_WEB_CERT_DIR` (for example `certs/web/`, [tls.md](tls.md#the-web-vaults-certificate)): `vaultwarden.pem`, the certificate chain and its key. Nothing regenerates it: back it up on the same media as the secret files (the key is a secret), in a directory of its own, or be ready to get it issued again, for the same names, from the CA your devices trust.
 
-Compose prefixes volume names with the project name, which defaults to the directory name (`ferrowarden`, so `ferrowarden_vaultwarden-data`). Check yours with `docker volume ls`. The commands below use `ferrowarden_`; substitute your project name if it differs. The archives keep numeric owners and modes (`tar` with `--numeric-owner -p`), which matters because the agent-key store is owned by UID 999 with mode 600.
+Compose prefixes volume names with the project name, which defaults to the directory name (`ferrowarden`, so `ferrowarden_vaultwarden-data`). Check yours with `docker volume ls`. The commands below use `ferrowarden_`; substitute your project name if it differs. The archives keep numeric owners and modes (`tar` with `--numeric-owner -p`), which matters because Ferrowarden's files are owned by UID 999 with mode 600.
 
 ### Backing up
 
-Stop the stack first so the files are not written mid-copy. The secret files go to a **separate** destination from the volume archives (`/backup-secrets` below stands for other media or an encrypted store), so that one stolen backup never holds both the encrypted vault and the master password:
+Stop the stack first so the files are not written mid-copy. The secret files go to a **separate** destination from the vault (`/backup-secrets` below stands for other media or an encrypted store), so that one stolen backup never holds both the encrypted vault and the master password. The volumes that hold secrets in clear text, Ferrowarden's own and the PKI's, go to `/backup-keys`: keep it with `/backup-secrets`, not with `/backup`.
 
 Each block runs in a subshell with `set -e`: pasted into a terminal, it stops at the first command that fails, before `docker compose up -d`, and leaves the terminal open.
 
 ```sh
 ( set -e
 docker compose down
-sudo mkdir -p /backup /backup-secrets /backup-web-cert
+sudo mkdir -p /backup /backup-web-cert
+sudo install -d -m 0700 /backup-secrets /backup-keys
 
-for vol in vaultwarden-data ferrowarden-keys internal-pki; do
-  docker run --rm -v "ferrowarden_${vol}:/data:ro" -v /backup:/backup alpine \
+docker run --rm -v ferrowarden_vaultwarden-data:/data:ro -v /backup:/backup alpine \
+  tar czpf /backup/vaultwarden-data.tar.gz --numeric-owner -C /data .
+
+# These two hold keys and TOTP secrets: keep /backup-keys with /backup-secrets
+for vol in ferrowarden-keys internal-pki; do
+  docker run --rm -v "ferrowarden_${vol}:/data:ro" -v /backup-keys:/backup alpine \
     tar czpf "/backup/${vol}.tar.gz" --numeric-owner -C /data .
 done
 
@@ -806,14 +835,71 @@ docker compose down
 # Then every client that imported the old ca.crt rejects the vault until it imports the
 # new bundle (docker compose cp ferrowarden:/ca-public/ca.crt ./vault-ca.crt; see
 # "Importing a bundle of two CAs" in docs/tls.md).
+# A backup made with this page before v0.6.0 has all three in /backup. Which of the
+# two a backup is goes by its keys archive, and the two are never mixed: with
+# /backup-keys/ferrowarden-keys.tar.gz the keys and the PKI come from /backup-keys,
+# without it (and with no PKI archive there either) both come from /backup, and a
+# backup with neither stops here.
+# The audit journal's place in the keys volume: `audit` (beside keys_file) unless you
+# set audit.journal_dir to another directory in it; then its path there. One outside
+# the volume is not in the backup: move it apart yourself before the start below.
+journal=audit
+keys_from=/backup-keys
+if sudo test ! -e "$keys_from/ferrowarden-keys.tar.gz"; then
+  if sudo test -e "$keys_from/internal-pki.tar.gz"; then
+    echo "$keys_from has a PKI archive and no keys archive: choose a backup that has both"
+    exit 1
+  fi
+  keys_from=/backup
+fi
+for vol in vaultwarden-data ferrowarden-keys; do
+  if [ "$vol" = vaultwarden-data ]; then from=/backup; else from=$keys_from; fi
+  if sudo test ! -e "$from/${vol}.tar.gz"; then
+    echo "No $from/${vol}.tar.gz: choose a backup that has it"
+    exit 1
+  fi
+done
 for vol in vaultwarden-data ferrowarden-keys internal-pki; do
-  if [ "$vol" = internal-pki ] && [ ! -e "/backup/${vol}.tar.gz" ]; then
-    echo "No /backup/${vol}.tar.gz: skipping it"
+  from=$keys_from
+  if [ "$vol" = vaultwarden-data ]; then
+    from=/backup
+  fi
+  if [ "$vol" = internal-pki ] && sudo test ! -e "$from/${vol}.tar.gz"; then
+    echo "No $from/${vol}.tar.gz: skipping it"
     continue
   fi
-  docker volume create "ferrowarden_${vol}"
-  docker run --rm -v "ferrowarden_${vol}:/data" -v /backup:/backup alpine \
+  # Into a volume of its own first: an archive that can't be read whole stops here,
+  # with the volume as it was.
+  # One left by an earlier run is removed; one that can't be stops the restore.
+  if docker volume inspect "ferrowarden_${vol}-restore" >/dev/null 2>&1; then
+    docker volume rm "ferrowarden_${vol}-restore"
+  fi
+  docker volume create "ferrowarden_${vol}-restore"
+  docker run --rm -v "ferrowarden_${vol}-restore:/data" -v "$from:/backup" alpine \
     tar xzpf "/backup/${vol}.tar.gz" --numeric-owner -C /data
+  docker volume create "ferrowarden_${vol}"
+  # A volume that is still there: its journal's newest segments may not be archived yet,
+  # so it is moved apart first; then the volume is emptied, so that nothing made after
+  # the backup (an SSH target, say) is left beside what the backup holds.
+  if [ "$vol" = ferrowarden-keys ]; then
+    docker run --rm -e j="$journal" -v "ferrowarden_${vol}:/data" -v /backup-keys:/out alpine \
+      sh -c 'if [ -d "/data/$j" ]; then mv "/data/$j" "/out/audit-current-$(date +%Y%m%d%H%M%S)"; fi'
+  fi
+  # What the volume held before the restore is kept in a volume of its own, in its
+  # `data` directory, before anything in the volume is removed: a copy that fails
+  # leaves it to put back (cp -a /keep/data/. into the emptied volume). `complete`
+  # beside it is written once the copy is whole. One with `complete` is from a
+  # restore that stopped later on and holds what the volume held before that one: it
+  # is kept as it is, so this can be run again. One without is a copy cut off, and
+  # the volume was not touched yet: it is made again. Remove the -previous volumes
+  # once the stack runs as it should (docker volume rm), and before the next restore.
+  docker volume create "ferrowarden_${vol}-previous"
+  docker run --rm -v "ferrowarden_${vol}:/data:ro" -v "ferrowarden_${vol}-previous:/keep" alpine \
+    sh -c 'if [ -e /keep/complete ]; then echo "Keeping the copy of the restore before"; exit 0; fi
+      rm -rf /keep/data && mkdir /keep/data && cp -a /data/. /keep/data/ && sync && touch /keep/complete'
+  docker run --rm -v "ferrowarden_${vol}:/data" -v "ferrowarden_${vol}-restore:/from:ro" alpine \
+    sh -c 'find /data -mindepth 1 -delete && cp -a /from/. /data/'
+  docker volume rm "ferrowarden_${vol}-restore"
 done
 
 # Restore secret files from their separate backup
@@ -834,11 +920,30 @@ if [ -n "$WEB_CERT_DIR" ]; then
   sudo cp -a /backup-web-cert/. "$WEB_CERT_DIR/"
 fi
 
-# Start the stack from the same directory (or with the same -p / COMPOSE_PROJECT_NAME)
-docker compose up -d
+# The restored journal would give numbers again that the archive already has: keep it
+# apart, with the keys' backup, and let the next start make a new one (audit-archive.md,
+# "After a restore"). Nothing is started here: see below first.
+docker run --rm -e j="$journal" -v ferrowarden_ferrowarden-keys:/data -v /backup-keys:/out alpine \
+  sh -c 'if [ -d "/data/$j" ]; then mv "/data/$j" "/out/audit-restored-$(date +%Y%m%d%H%M%S)"; fi'
 )
 ```
 
+**Don't start the stack yet if agents can reach it.** Stop them, or close their way to the proxy. Keep the admin UI and the approval links to yourself too (its port closed, or on a network only you reach): a local account or an approver the backup brought back could sign in or approve. Then start it from the same directory (or with the same `-p` / `COMPOSE_PROJECT_NAME`), do the checks below, and only then let agents and other people back:
+
+```sh
+docker compose up -d
+```
+
 Start the stack under the same Compose project name as the backup. A different name creates new, empty `<project>_…` volumes and ignores the ones you just restored. After the restore, check that `agent_keys.json` is owned by 999 (the Ferrowarden image has no shell, so look with a throwaway container): `docker run --rm -v ferrowarden_ferrowarden-keys:/data:ro alpine ls -ln /data`.
+
+**A restored `/data` is as old as the backup, and so is what it allows.** Nothing in the files says that they're older than they should be, so check these by hand, with agents still kept away:
+
+- **Agent keys revoked since the backup work again**, and policies narrowed since then are wide again. Compare the keys with the `key_revoke` and `key_policy_change` records since the backup (the audit archive has them, or your event log), and revoke and narrow them again. If you can't tell, revoke every key and issue new ones.
+- **Approvers and local accounts removed since the backup are back**, with the authenticator secrets they had. Remove them again. An approver enrolled since then is gone.
+- **SSH targets** deleted or narrowed since then are back as they were, with their rules: delete them again, and narrow them and their rules again. The paths `write-file` has written since then are forgotten, so a command that reads one is no longer refused: add them to the targets' `protected_paths`.
+- **`install_key.pk8`** replaced since the backup is the old one again: hosts that trust only the new key refuse its tickets. If you replaced it because somebody had a copy, don't use it again: delete it and let the next start make another (if you set `ssh.install_key_file`, Ferrowarden makes none: put a new key there yourself before you start), and put the new public key on the hosts.
+- **The audit journal** was moved to `/backup-keys` by the commands above, so the start made a new one ([why](audit-archive.md#after-a-restore)): `audit-restored-…` is the backup's, and `audit-current-…` the one the volume held, if it was still there. Keep both: segments that weren't archived yet are only there.
+
+If the backup itself may have been read by somebody else, treat everything in it as leaked: new agent keys, approvers enrolled again, local accounts made again, a new install key, and a new [internal CA](#internal-ca-renewal) by its case 2, the CA key compromised: the old CA leaves every bundle and trust store at once, not when it expires. If the secret files' backup may have been read too, also [a new admin key](#rotating-the-admin-key), and new vault credentials: on Vaultwarden, change the Ferrowarden account's master password and rotate its API key, and on the KV backend a new secret ID ([deploy-kv.md](deploy-kv.md#operations)); then put the new values in `secrets/`.
 
 Ferrowarden keeps no copy of the vault between runs: it signs in with the API key from the secret files and syncs on every start. Apart from the files listed above, there is nothing else to restore. With a web vault certificate of your own, put it back in `VAULTWARDEN_WEB_CERT_DIR` (on Linux, `vaultwarden.pem` owned by root with mode 0600, as [tls.md](tls.md#the-web-vaults-certificate) says) before starting the stack, then check that the web vault serves it for the name you browse with: `openssl s_client -connect 127.0.0.1:8443 -servername vault.example.com -verify_hostname vault.example.com -CAfile <its CA> -no-CApath -no-CAstore -verify_return_error </dev/null`.

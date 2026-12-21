@@ -68,6 +68,7 @@ fn build_journaled(
         forward_timeout_secs: 5,
         forward_ca_file: String::new(),
         trusted_proxies: String::new(),
+        connections: Default::default(),
         api_prefix: prefix.to_string(),
         agent_rate_limit_per_minute: 120,
         agent_rate_limit_burst: 20,

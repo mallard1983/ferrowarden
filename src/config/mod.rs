@@ -60,6 +60,7 @@ pub enum UnlockMode {
 }
 
 #[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     /// Address the ferrowarden HTTP server binds to.
     /// Default: 0.0.0.0:3000. Ferrowarden normally runs in a container, where
@@ -181,6 +182,12 @@ pub struct Config {
     #[serde(default)]
     pub trusted_proxies: String,
 
+    /// How many connections each listener holds open (src/listener.rs).
+    /// `[connections]` in the TOML file, `FERROWARDEN_CONNECTIONS__*` in the
+    /// environment.
+    #[serde(default)]
+    pub connections: ConnectionsConfig,
+
     /// Optional path prefix for every API route except `/health`, e.g.
     /// `/k7f3q9` serves the API at `/k7f3q9/v1/forward`. Empty (default)
     /// serves it at `/v1/...`. Use a hard-to-guess value to keep generic
@@ -278,6 +285,30 @@ pub struct Config {
     pub ssh: SshConfig,
 }
 
+/// `[connections]`: the most connections each listener (the API, the admin
+/// UI, the metrics) has open at once. One over a limit is closed unread.
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ConnectionsConfig {
+    /// In all. `FERROWARDEN_CONNECTIONS__MAX`.
+    pub max: usize,
+    /// From one address (an IPv6 /64 counts as one). The addresses of
+    /// `trusted_proxies` have only the limit in all: what comes from one is
+    /// many clients. `FERROWARDEN_CONNECTIONS__MAX_PER_ADDRESS`.
+    pub max_per_address: usize,
+}
+
+impl Default for ConnectionsConfig {
+    fn default() -> Self {
+        Self {
+            max: 512,
+            // Not small: behind Docker's port mapping or a proxy that isn't
+            // configured, every client can have the same address.
+            max_per_address: 256,
+        }
+    }
+}
+
 /// `[ssh]`: the SSH targets agents can run commands on, through
 /// `POST /v1/ssh/exec`.
 #[derive(Debug, Deserialize, Clone, PartialEq, Default)]
@@ -364,7 +395,7 @@ impl CryptoConfig {
 
 /// Settings of the daily rotation reminder check.
 #[derive(Debug, Deserialize, Clone, PartialEq)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct RemindersConfig {
     /// Run the check once a day. Default true. Without a notifier the check
     /// still emits its events and sets the gauges.
@@ -410,7 +441,7 @@ impl RemindersConfig {
 /// `[audit]`: the audit journal, a local write-ahead record of the
 /// audit-critical changes (#35).
 #[derive(Debug, Deserialize, Clone, PartialEq)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct AuditConfig {
     /// The directory of the journal's segments. Unset: `audit` next to
     /// `keys_file`, and with no `keys_file` either, no journal (the `startup`
@@ -532,8 +563,9 @@ impl ArchiveConfig {
         Ok(url)
     }
 
-    /// Load the writer's credentials (only when the archive is on: a stale
-    /// variable must not stop a start that does not use it).
+    /// Load the writer's credentials. With the archive off they must not be
+    /// set: somebody meant it to be on, and nothing else would say that no
+    /// segment leaves the host.
     pub fn load_credentials(
         &mut self,
         get: impl Fn(&str) -> Option<String> + Copy,
@@ -541,7 +573,15 @@ impl ArchiveConfig {
     ) -> FerroResult<()> {
         use crate::archive::s3::{ENV_ACCESS_KEY_ID, ENV_SECRET_ACCESS_KEY};
         if !self.enabled() {
-            return Ok(());
+            return match [ENV_ACCESS_KEY_ID, ENV_SECRET_ACCESS_KEY]
+                .iter()
+                .find_map(|name| secrets::given(name, get))
+            {
+                Some(given) => Err(FerroError::Config(format!(
+                    "{given} is set but audit.s3.endpoint is not, so the audit archive is off: set audit.s3.endpoint, or remove {given}"
+                ))),
+                None => Ok(()),
+            };
         }
         let one = |name: &'static str| -> FerroResult<Zeroizing<String>> {
             let value = secrets::load_secret(name, Both::Error, get, read)?.ok_or_else(|| {
@@ -658,7 +698,7 @@ impl AuditConfig {
 
 /// Settings of human approval (see docs/approvals.md).
 #[derive(Debug, Deserialize, Clone, PartialEq)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ApprovalConfig {
     /// How long a forward request that needs approval is held, waiting for a
     /// decision, in seconds. 1 to 300. Default 60. A reverse proxy in front
@@ -762,7 +802,7 @@ impl ApprovalConfig {
 
 /// Settings of captured sessions (see docs/sessions.md).
 #[derive(Debug, Deserialize, Clone, PartialEq)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct SessionsConfig {
     /// Accept `capture` and `{{session:NAME}}`. When false both are refused
     /// with a 400. Default true.
@@ -821,7 +861,7 @@ impl SessionsConfig {
 
 /// Settings of the admin web UI.
 #[derive(Debug, Deserialize, Clone, PartialEq)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct UiConfig {
     /// Address of the UI listener, e.g. `0.0.0.0:3001`. Empty (default)
     /// disables the UI. It is a separate server: the agent and admin API
@@ -1083,7 +1123,7 @@ impl MetricsAuth {
 
 /// Settings of the Prometheus endpoint (see docs/metrics.md).
 #[derive(Debug, Deserialize, Clone, Default)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct MetricsConfig {
     /// Address of the metrics listener, e.g. `0.0.0.0:9095`. Empty (default)
     /// disables metrics. A separate server: it serves `GET /metrics` and
@@ -1178,7 +1218,7 @@ pub const MAX_FILE_KEEP: u32 = 1000;
 
 /// Settings of the security event stream (see docs/events.md).
 #[derive(Debug, Deserialize, Clone, PartialEq)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct EventsConfig {
     /// Write events as JSON lines to stdout (alongside the application logs;
     /// events carry `event.dataset = "ferrowarden.security"`). Default: true.
@@ -1361,7 +1401,7 @@ impl VaultCredentials {
 
 /// Settings of the vault backend. `[vault]` in the TOML file.
 #[derive(Debug, Deserialize, Clone)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct VaultConfig {
     /// `native` (Vaultwarden, the default) or `kv` (OpenBao or HashiCorp
     /// Vault, `[vault.kv]`). `bw-serve` was removed in 0.3.0 and is a startup
@@ -1426,7 +1466,7 @@ pub const MAX_MANAGED_COLLECTION_CHARS: usize = 256;
 
 /// `[vault.managed]`: the managed collection (docs/managed-credentials.md).
 #[derive(Debug, Deserialize, Clone, Default, PartialEq, Eq)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ManagedConfig {
     /// An organisation collection, by **id** (a UUID) or by **name**: the only
     /// place Ferrowarden creates items. Unset (the default): creating
@@ -1685,7 +1725,7 @@ impl NotifyTokens {
 
 /// Settings of the notifier (see docs/notifications.md).
 #[derive(Debug, Deserialize, Clone)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct NotifyConfig {
     /// Gotify base URL, e.g. `https://gotify.example.com`. Needs
     /// `FERROWARDEN_NOTIFY_GOTIFY_TOKEN`. Empty (default) disables it.
@@ -1885,6 +1925,75 @@ impl NotifyConfig {
 /// The config file looked for in the working directory.
 const CONFIG_FILE: &str = "ferrowarden.toml";
 
+/// The variables that aren't settings: the log level, the server's secrets,
+/// which never come from the configuration file, and those of the `audit`
+/// command, which may run in the server's container. Each secret has a
+/// `_FILE` form.
+const OTHER_VARIABLES: [&str; 12] = [
+    "FERROWARDEN_LOG_LEVEL",
+    "FERROWARDEN_ADMIN_KEY",
+    ENV_VAULT_CLIENT_ID,
+    ENV_VAULT_CLIENT_SECRET,
+    ENV_METRICS_TOKEN,
+    ENV_GOTIFY_TOKEN,
+    ENV_NTFY_TOKEN,
+    ENV_WEBHOOK_TOKEN,
+    crate::archive::s3::ENV_ACCESS_KEY_ID,
+    crate::archive::s3::ENV_SECRET_ACCESS_KEY,
+    crate::archive::review_cli::ENV_READER_ACCESS_KEY_ID,
+    crate::archive::review_cli::ENV_READER_SECRET_ACCESS_KEY,
+];
+
+/// The sections in which an unknown variable stops the start, as it did from
+/// their first release: a setting that is missed there weakens the
+/// cryptography, or leaves the archive not as meant.
+const STRICT_SECTIONS: [&str; 3] = ["ssh__", "crypto__", "audit__s3__"];
+
+/// Whether `key` (`section.key`) is a setting: whether [`Config`] has a field
+/// of that name. Asked of the deserializer itself, so that no second list of
+/// the settings has to be kept in step. The value tried isn't the
+/// variable's, which may be a secret.
+fn is_setting(key: &str) -> bool {
+    let tried = config::Config::builder()
+        .set_default("unlock_mode", "file")
+        .and_then(|b| b.set_override(key, "0"))
+        .and_then(|b| b.build())
+        .and_then(config::Config::try_deserialize::<Config>);
+    match tried {
+        Ok(_) => true,
+        Err(e) => !e.to_string().contains("unknown field"),
+    }
+}
+
+/// The `FERROWARDEN_*` variables that are settings, and the names of those
+/// that are nothing Ferrowarden reads. Those are told to the operator and
+/// otherwise ignored: the environment is shared with other programs (the MCP
+/// bridge's `FERROWARDEN_URL`, the variables Kubernetes makes for a service
+/// called `ferrowarden`), so one of them doesn't stop the start.
+fn settings_of(vars: HashMap<String, String>) -> (HashMap<String, String>, Vec<String>) {
+    let mut settings = HashMap::new();
+    let mut unknown = Vec::new();
+    for (name, value) in vars {
+        let upper = name.to_ascii_uppercase();
+        let Some(key) = upper.strip_prefix("FERROWARDEN_") else {
+            continue;
+        };
+        // An empty variable counts as not set.
+        if value.is_empty() || OTHER_VARIABLES.contains(&upper.trim_end_matches("_FILE")) {
+            continue;
+        }
+        let key = key.to_ascii_lowercase();
+        if STRICT_SECTIONS.iter().any(|s| key.starts_with(s)) || is_setting(&key.replace("__", "."))
+        {
+            settings.insert(name, value);
+        } else {
+            unknown.push(name);
+        }
+    }
+    unknown.sort();
+    (settings, unknown)
+}
+
 /// The process environment as plain text pairs (non-Unicode entries are skipped).
 fn process_env() -> HashMap<String, String> {
     std::env::vars_os()
@@ -1981,12 +2090,15 @@ impl Config {
     /// The settings from `ferrowarden.toml` and `FERROWARDEN_*` variables,
     /// without secrets and without validation.
     fn load_settings() -> FerroResult<Self> {
-        Self::load_settings_from(Path::new(CONFIG_FILE), process_env()).map(|(cfg, _)| cfg)
+        let (settings, _) = settings_of(process_env());
+        Self::load_settings_from(Path::new(CONFIG_FILE), settings).map(|(cfg, _)| cfg)
     }
 
     /// [`load_settings`](Self::load_settings) with its two sources injected:
-    /// the TOML file (optional) and the variables. Also returns whether
-    /// `vault.url` was given at all.
+    /// the TOML file (optional) and the variables ([`settings_of`]). Also
+    /// returns whether `vault.url` was given at all. A key in the file that is
+    /// no setting is an error: a misspelled one would otherwise leave its
+    /// default in force with nothing said.
     fn load_settings_from(file: &Path, vars: HashMap<String, String>) -> FerroResult<(Self, bool)> {
         let settings = config::Config::builder()
             // Base config from file — ferrowarden.toml in the working directory.
@@ -2050,7 +2162,14 @@ impl Config {
         read: impl Fn(&Path) -> std::io::Result<Vec<u8>>,
     ) -> FerroResult<Self> {
         let get = |name: &str| vars.get(name).filter(|v| !v.is_empty()).cloned();
-        let (mut cfg, vault_url_set) = Self::load_settings_from(file, vars.clone())?;
+        let (settings, unknown) = settings_of(vars.clone());
+        for name in &unknown {
+            // The name only: a misspelled variable may hold a secret.
+            tracing::warn!(
+                "{name} is set but is nothing Ferrowarden reads: it is ignored. Check its spelling (docs/setup.md, \"Configuration reference\")"
+            );
+        }
+        let (mut cfg, vault_url_set) = Self::load_settings_from(file, settings)?;
 
         // The admin key never comes from a config file: from the environment,
         // or from the file FERROWARDEN_ADMIN_KEY_FILE names. A direct variable
@@ -2066,6 +2185,17 @@ impl Config {
                 })?
                 .into();
 
+        for (name, url, setting) in [
+            (ENV_GOTIFY_TOKEN, &cfg.notify.gotify_url, "gotify_url"),
+            (ENV_NTFY_TOKEN, &cfg.notify.ntfy_url, "ntfy_url"),
+            (ENV_WEBHOOK_TOKEN, &cfg.notify.webhook_url, "webhook_url"),
+        ] {
+            if let (true, Some(given)) = (url.trim().is_empty(), secrets::given(name, get)) {
+                return Err(FerroError::Config(format!(
+                    "{given} is set but notify.{setting} is not, so that notifier is off: set notify.{setting}, or remove {given}"
+                )));
+            }
+        }
         cfg.notify.tokens = NotifyTokens::load(get, &read)?;
         cfg.audit.s3.load_credentials(get, &read)?;
 
@@ -2579,6 +2709,13 @@ impl Config {
         if self.forward_timeout_secs == 0 {
             return Err(FerroError::Config(
                 "forward_timeout_secs must be greater than 0".to_string(),
+            ));
+        }
+
+        if self.connections.max == 0 || self.connections.max_per_address == 0 {
+            return Err(FerroError::Config(
+                "connections.max and connections.max_per_address must be greater than 0"
+                    .to_string(),
             ));
         }
 

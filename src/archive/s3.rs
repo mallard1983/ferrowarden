@@ -190,7 +190,8 @@ pub enum Put {
     /// Stored now.
     Stored,
     /// An object is already under the key (412): Ferrowarden made it on an
-    /// earlier try whose answer it did not get. Nothing was replaced.
+    /// earlier try whose answer it did not get (the key holds the hash of
+    /// what is in it, so it is the same segment). Nothing was replaced.
     AlreadyThere,
 }
 

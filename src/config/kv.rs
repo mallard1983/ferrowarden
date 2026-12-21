@@ -53,7 +53,7 @@ impl<'de> Deserialize<'de> for KvAuth {
 /// Settings of the KV backend. `[vault.kv]` in the TOML file,
 /// `FERROWARDEN_VAULT__KV__*` in the environment.
 #[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct KvConfig {
     /// Base URL of the OpenBao or HashiCorp Vault server, for example
     /// `https://openbao.internal:8200`. `https://` only: a plain `http://`

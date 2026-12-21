@@ -21,6 +21,7 @@ fn base_config(mode: UnlockMode) -> Config {
         forward_timeout_secs: 30,
         forward_ca_file: String::new(),
         trusted_proxies: String::new(),
+        connections: Default::default(),
         api_prefix: String::new(),
         agent_rate_limit_per_minute: 120,
         agent_rate_limit_burst: 20,
@@ -602,11 +603,14 @@ fn notify_settings_come_from_the_environment_too() {
         "FERROWARDEN_NOTIFY__ALLOW_HTTP".to_string(),
         "true".to_string(),
     );
-    // Token variables share the prefix: they must be ignored here.
+    // Token variables share the prefix: they are no settings, and not
+    // unknown either.
     env.insert(
         "FERROWARDEN_NOTIFY_GOTIFY_TOKEN".to_string(),
         "not-a-setting".to_string(),
     );
+    let (env, unknown) = settings_of(env);
+    assert!(unknown.is_empty());
     let cfg: Config = config::Config::builder()
         .add_source(
             config::Environment::with_prefix("FERROWARDEN")
@@ -702,17 +706,12 @@ fn tokens_are_redacted_in_debug_output_and_not_read_from_the_config_file() {
     cfg.notify.tokens = t;
     assert!(!format!("{cfg:?}").contains("gotify-secret"));
 
-    // A `tokens` key in the file is ignored (serde skip), not read.
-    let cfg: Config = config::Config::builder()
-        .add_source(config::File::from_str(
-            "unlock_mode = \"manual\"\n[notify.tokens]\ngotify = \"from-the-file-12345\"\n",
-            config::FileFormat::Toml,
-        ))
-        .build()
-        .unwrap()
-        .try_deserialize()
-        .unwrap();
-    assert!(cfg.notify.tokens.gotify.is_none());
+    // A `tokens` key in the file is refused, and its value is not repeated.
+    let err =
+        from_toml("unlock_mode = \"manual\"\n[notify.tokens]\ngotify = \"from-the-file-12345\"\n")
+            .unwrap_err();
+    assert!(err.contains("unknown field `tokens`"), "{err}");
+    assert!(!err.contains("from-the-file"), "{err}");
 }
 
 fn notify_cfg(f: impl Fn(&mut NotifyConfig)) -> FerroResult<()> {
@@ -899,6 +898,8 @@ fn vault_backend_comes_from_the_file_or_the_environment() {
         "FERROWARDEN_VAULT_CLIENT_SECRET".to_string(),
         "not-a-setting".to_string(),
     );
+    let (env, unknown) = settings_of(env);
+    assert!(unknown.is_empty());
     let cfg: Config = config::Config::builder()
         .add_source(
             config::Environment::with_prefix("FERROWARDEN")
@@ -1145,6 +1146,8 @@ credential_labels = true
     .into_iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))
     .collect();
+    let (env, unknown) = settings_of(env);
+    assert!(unknown.is_empty());
     let from_env: Config = config::Config::builder()
         .add_source(
             config::Environment::with_prefix("FERROWARDEN")
@@ -1164,20 +1167,12 @@ credential_labels = true
 
 #[test]
 fn a_token_cannot_be_set_in_the_config_file() {
-    let cfg: Config = config::Config::builder()
-        .add_source(config::File::from_str(
-            "unlock_mode = \"manual\"
-[metrics]
-bind = \"127.0.0.1:9095\"
-token = \"from-the-file-0123456789\"
-",
-            config::FileFormat::Toml,
-        ))
-        .build()
-        .unwrap()
-        .try_deserialize()
-        .unwrap();
-    assert_eq!(cfg.metrics.auth(), MetricsAuth::None);
+    let err = from_toml(
+        "unlock_mode = \"manual\"\n[metrics]\nbind = \"127.0.0.1:9095\"\ntoken = \"from-the-file-0123456789\"\n",
+    )
+    .unwrap_err();
+    assert!(err.contains("unknown field `token`"), "{err}");
+    assert!(!err.contains("from-the-file"), "{err}");
 }
 
 #[test]
@@ -2387,20 +2382,12 @@ fn only_a_digest_of_the_metrics_token_is_held() {
 #[test]
 fn the_admin_key_cannot_be_set_in_the_config_file() {
     let from_file = crate::test_values::random_secret();
-    let cfg: Config = config::Config::builder()
-        .add_source(config::File::from_str(
-            &format!("unlock_mode = \"manual\"\nadmin_key = \"{from_file}\"\n"),
-            config::FileFormat::Toml,
-        ))
-        .build()
-        .unwrap()
-        .try_deserialize()
-        .unwrap();
-    // The field is skipped: what the file says is not read (and so is not
-    // taken for the key either: the key then comes from the environment or
-    // the load fails).
-    assert!(cfg.admin_key.is_empty());
-    assert!(!cfg.admin_key.contains(&from_file));
+    let err = from_toml(&format!(
+        "unlock_mode = \"manual\"\nadmin_key = \"{from_file}\"\n"
+    ))
+    .unwrap_err();
+    assert!(err.contains("unknown field `admin_key`"), "{err}");
+    assert!(!err.contains(&from_file), "the value is in the message");
 }
 
 #[test]
@@ -3184,10 +3171,26 @@ fn an_archive_with_no_journal_to_archive_is_refused() {
 fn the_archive_credentials_come_from_the_environment_only_when_it_is_on() {
     let get_none = |_: &str| None;
     let read_none = |_: &std::path::Path| Err(std::io::Error::other("no file"));
-    // Off: nothing is asked for.
+    // Off: nothing is asked for, and a credential that is there anyway is
+    // an error that names the variable.
     let mut off = ArchiveConfig::default();
     off.load_credentials(get_none, read_none).unwrap();
     assert!(off.credentials.is_none());
+    for name in [
+        "FERROWARDEN_AUDIT_S3_ACCESS_KEY_ID",
+        "FERROWARDEN_AUDIT_S3_SECRET_ACCESS_KEY_FILE",
+    ] {
+        let value = crate::test_values::random_secret();
+        let err = off
+            .load_credentials(|n| (n == name).then(|| value.clone()), read_none)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(name) && err.contains("audit.s3.endpoint"),
+            "{err}"
+        );
+        assert!(!err.contains(&value), "the value is in the message");
+    }
 
     // On without them: refused, naming the variables.
     let mut on = archive_config().audit.s3;
@@ -3273,4 +3276,191 @@ fn the_archive_section_loads_from_the_environment() {
     assert_eq!(c.audit.s3.upload_interval_secs, 10);
     assert!(!c.audit.s3.object_lock);
     assert!(c.audit.s3.credentials.is_some());
+}
+
+// ── Unknown settings ──────────────────────────────────────────────────────────
+
+/// A misspelled key, or one in the wrong section, would leave a default in
+/// force with nothing said.
+#[test]
+fn an_unknown_key_in_the_file_is_refused_in_every_section() {
+    for (toml, key) in [
+        ("allowed_target = \"10.0.0.1\"", "allowed_target"),
+        ("[connections]\nper_address = 1", "per_address"),
+        ("[events]\nfiles = \"x\"", "files"),
+        ("[ui]\nbind_addr = \"x\"", "bind_addr"),
+        ("[notify]\nmax_per_hours = 1", "max_per_hours"),
+        (
+            "[metrics]\nallow_unauthenticate = true",
+            "allow_unauthenticate",
+        ),
+        ("[vault]\nallow_card = true", "allow_card"),
+        ("[vault.kv]\nadress = \"x\"", "adress"),
+        ("[vault.managed]\ncollections = \"x\"", "collections"),
+        ("[sessions]\nenable = false", "enable"),
+        ("[approval]\nwait_sec = 5", "wait_sec"),
+        ("[reminders]\ncheck = \"09:00\"", "check"),
+        ("[audit]\njournal = \"x\"", "journal"),
+        ("[audit.s3]\nlock = false", "lock"),
+        ("[crypto]\nprofiles = \"cnsa2\"", "profiles"),
+        ("[ssh]\ntarget_file = \"x\"", "target_file"),
+        // A setting of the root that slid under a table.
+        (
+            "[events]\nkeys_file = \"/data/agent_keys.json\"",
+            "keys_file",
+        ),
+    ] {
+        let err = from_toml(&format!("unlock_mode = \"manual\"\n{toml}\n")).unwrap_err();
+        assert!(err.contains(&format!("unknown field `{key}`")), "{err}");
+    }
+    // And the start itself refuses it.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("ferrowarden.toml"),
+        "[notify]\nmax_per_hours = 1\n",
+    )
+    .unwrap();
+    let mut vars = isolated_base_vars();
+    vars.push(("FERROWARDEN_ADMIN_KEY", crate::test_values::random_secret()));
+    let err = load_isolated(dir.path(), &vars).unwrap_err().to_string();
+    assert!(err.contains("max_per_hours"), "{err}");
+}
+
+#[test]
+fn an_unknown_variable_is_named_and_does_not_stop_the_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vars = isolated_base_vars();
+    vars.push(("FERROWARDEN_ADMIN_KEY", crate::test_values::random_secret()));
+    vars.push(("FERROWARDEN_NOTIFY__MAX_PER_HOUR", "7".into()));
+    let known = vars.len();
+    let unknown = [
+        "FERROWARDEN_ALLOWED_TARGET",
+        "FERROWARDEN_EVENTS_FILE",
+        "FERROWARDEN_NOTIFY__GOTIFY_TOKEN",
+        "FERROWARDEN_PORT_3000_TCP",
+        "FERROWARDEN_URL",
+    ];
+    for name in unknown {
+        vars.push((name, crate::test_values::random_secret()));
+    }
+    // Empty counts as not set, and another program's is not looked at.
+    vars.push(("FERROWARDEN_EMPTY", String::new()));
+    vars.push(("PATH", "/bin".into()));
+    let (settings, found) = settings_of(
+        vars.iter()
+            .map(|(k, v)| ((*k).to_string(), v.clone()))
+            .collect(),
+    );
+    assert_eq!(found, unknown);
+    // The admin key and the API key are no settings.
+    assert_eq!(settings.len(), known - 3);
+    let cfg = load_isolated(dir.path(), &vars).unwrap();
+    assert_eq!(cfg.notify.max_per_hour, 7);
+
+    // In the sections that always refused one, the start still stops.
+    for name in [
+        "FERROWARDEN_CRYPTO__PROFILES",
+        "FERROWARDEN_AUDIT__S3__LOCK",
+    ] {
+        let mut vars = vars.clone();
+        vars.push((name, "x".into()));
+        let err = load_isolated(dir.path(), &vars).unwrap_err().to_string();
+        assert!(err.contains("unknown field"), "{err}");
+    }
+}
+
+#[test]
+fn a_notifiers_token_without_its_url_stops_the_start() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, setting) in [
+        (ENV_GOTIFY_TOKEN, "notify.gotify_url"),
+        (ENV_WEBHOOK_TOKEN, "notify.webhook_url"),
+        ("FERROWARDEN_NOTIFY_NTFY_TOKEN_FILE", "notify.ntfy_url"),
+    ] {
+        let mut vars = isolated_base_vars();
+        vars.push(("FERROWARDEN_ADMIN_KEY", crate::test_values::random_secret()));
+        let token = crate::test_values::random_secret();
+        vars.push((name, token.clone()));
+        let err = load_isolated(dir.path(), &vars).unwrap_err().to_string();
+        assert!(err.contains(name) && err.contains(setting), "{err}");
+        assert!(!err.contains(&token), "the value is in the message");
+    }
+    let mut vars = isolated_base_vars();
+    vars.push(("FERROWARDEN_ADMIN_KEY", crate::test_values::random_secret()));
+    vars.push((ENV_WEBHOOK_TOKEN, crate::test_values::random_secret()));
+    vars.push((
+        "FERROWARDEN_NOTIFY__WEBHOOK_URL",
+        "https://hooks.example.com/x".into(),
+    ));
+    assert!(load_isolated(dir.path(), &vars).is_ok());
+}
+
+/// What this repository ships has no key or variable the start would refuse
+/// or warn about, commented-out ones included.
+#[test]
+fn the_shipped_examples_use_settings_that_exist() {
+    let example = include_str!("../../ferrowarden.toml.example").replace("\r\n", "\n");
+    let mut section = String::new();
+    let mut seen = 0;
+    for line in example.lines() {
+        let line = line.strip_prefix('#').unwrap_or(line).trim();
+        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            if !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b"._3[]".contains(&b))
+            {
+                section = format!("{name}.");
+            }
+            continue;
+        }
+        let Some((key, _)) = line.split_once(" = ") else {
+            continue;
+        };
+        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
+            continue;
+        }
+        // A setting that was removed, named in a sentence.
+        if line.starts_with("backend = \"bw-serve\"") {
+            continue;
+        }
+        // The list of targets is checked by the tests of the targets.
+        if section.starts_with("[ssh") || section.starts_with("ssh.") {
+            continue;
+        }
+        let key = format!("{section}{key}");
+        assert!(is_setting(&key), "ferrowarden.toml.example: {key}");
+        seen += 1;
+    }
+    assert!(seen > 60, "{seen} keys");
+
+    for (file, text) in [
+        (
+            "docker-compose.yml",
+            include_str!("../../docker-compose.yml"),
+        ),
+        (
+            "docker-compose.test.yml",
+            include_str!("../../docker-compose.test.yml"),
+        ),
+        (
+            "examples/kv/docker-compose.yml",
+            include_str!("../../examples/kv/docker-compose.yml"),
+        ),
+    ] {
+        let vars: HashMap<String, String> = text
+            .lines()
+            .filter_map(|l| l.trim().trim_start_matches(['#', ' ']).split_once(':'))
+            .filter(|(name, _)| {
+                name.starts_with("FERROWARDEN_")
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            })
+            .map(|(name, _)| (name.to_string(), "x".to_string()))
+            .collect();
+        assert!(vars.len() > 5, "{file}: {} variables", vars.len());
+        let (_, unknown) = settings_of(vars);
+        assert!(unknown.is_empty(), "{file}: {unknown:?}");
+    }
 }

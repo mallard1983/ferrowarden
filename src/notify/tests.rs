@@ -87,6 +87,12 @@ fn vault(action: Action, outcome: Outcome) -> SecurityEvent {
     SecurityEvent::new(action).outcome(outcome)
 }
 
+/// A notification that nobody can cause at will, so one that spends the
+/// shared hourly budget. Each `op` is a subject of its own.
+fn ordinary(op: &str) -> SecurityEvent {
+    vault(Action::JournalOutcomeUnknown, Outcome::Unknown).detail("op", op)
+}
+
 fn settings(categories: &[Category]) -> Settings {
     Settings {
         categories: CategorySet::of(categories),
@@ -540,12 +546,9 @@ fn the_hourly_cap_pauses_once_and_resumes_when_the_hour_rolls_over() {
     let (mut e, stats) = engine_with(s);
     let t0 = Instant::now();
     for i in 0..3 {
-        assert_eq!(
-            e.process(at(t0, i), &blocked(Reason::TargetBlocked)).len(),
-            1
-        );
+        assert_eq!(e.process(at(t0, i), &ordinary("a")).len(), 1);
     }
-    let paused = e.process(at(t0, 10), &blocked(Reason::TargetBlocked));
+    let paused = e.process(at(t0, 10), &ordinary("a"));
     assert_eq!(paused.len(), 1, "one notice");
     assert_eq!(paused[0].category, Category::System);
     assert_eq!(paused[0].title, "Ferrowarden: notifications paused");
@@ -558,17 +561,11 @@ fn the_hourly_cap_pauses_once_and_resumes_when_the_hour_rolls_over() {
     assert_eq!(paused[0].severity, Severity::High);
     // Then silence.
     for i in 11..40 {
-        assert!(e
-            .process(at(t0, i), &blocked(Reason::TargetBlocked))
-            .is_empty());
+        assert!(e.process(at(t0, i), &ordinary("a")).is_empty());
     }
     assert_eq!(stats.suppressed.load(Ordering::Relaxed), 30);
     // The hour rolls over.
-    assert_eq!(
-        e.process(at(t0, 3601), &blocked(Reason::TargetBlocked))
-            .len(),
-        1
-    );
+    assert_eq!(e.process(at(t0, 3601), &ordinary("a")).len(), 1);
 }
 
 #[test]
@@ -971,8 +968,8 @@ fn hostile_notifications() -> Vec<Notification> {
         auth_threshold: 1,
         auth_window: Duration::from_secs(300),
     });
-    capped.process(t0, &hostile(blocked(Reason::TargetBlocked)));
-    out.extend(capped.process(t0, &hostile(blocked(Reason::TargetBlocked))));
+    capped.process(t0, &ordinary("a"));
+    out.extend(capped.process(t0, &ordinary("b")));
     out
 }
 
@@ -1703,7 +1700,6 @@ async fn a_prompt_for_an_approval_the_store_cleared_is_not_sent_through_the_stat
     let log = Arc::new(EventLog::buffer_only(64));
     let handle = start_with(&config_for(&r.url), &log, fast()).unwrap();
     let cfg: crate::config::Config = serde_json::from_value(serde_json::json!({
-        "admin_key": "a".repeat(32),
         "unlock_mode": "manual"
     }))
     .unwrap();
@@ -2230,14 +2226,10 @@ fn every_new_approval_is_notified_once_and_is_not_held_back_by_the_limits() {
         max_per_hour: 1,
         ..settings(&Category::DEFAULT)
     });
-    assert_eq!(
-        capped
-            .process(t0, &hostile(blocked(Reason::TargetBlocked)))
-            .len(),
-        1
-    );
+    assert_eq!(capped.process(t0, &ordinary("a")).len(), 1);
     // The cap pauses the others (one notice)...
-    let paused = capped.process(at(t0, 100), &hostile(blocked(Reason::MethodNotAllowed)));
+    let paused = capped.process(at(t0, 100), &ordinary("a"));
+    assert_eq!(paused.len(), 1);
     assert!(paused.iter().all(|n| n.category == Category::System));
     // ...but not an approval prompt.
     let out = capped.process(at(t0, 101), &ev("C3333333333333333333333"));
@@ -2857,17 +2849,12 @@ fn the_digest_is_exempt_from_the_hourly_cap_but_counts_towards_it() {
     });
     let t0 = Instant::now();
     // The cap is used up by an ordinary notification.
-    assert_eq!(
-        e.process(t0, &hostile(blocked(Reason::TargetBlocked)))
-            .len(),
-        1
-    );
-    // A second ordinary one (another key, so the per-subject limit is not
+    assert_eq!(e.process(t0, &ordinary("a")).len(), 1);
+    // A second ordinary one (another subject, so the per-subject limit is not
     // what stops it) is held back by the cap, and the pause notice goes out.
-    let other = agent("other-agent", "22222222-2222-2222-2222-222222222222");
-    let held = e.process(at(t0, 1), &blocked(Reason::MethodNotAllowed).key(&other));
+    let held = e.process(at(t0, 1), &ordinary("b"));
     assert_eq!(held.len(), 1);
-    assert_eq!(held[0].category, Category::System);
+    assert_eq!(held[0].title, "Ferrowarden: notifications paused");
     // The digest still goes out, and so does the next day's.
     let digest = e.process(at(t0, 2), &rotation_check(&[("agent_db", 1)], &[], &[]));
     assert_eq!(digest.len(), 1);
@@ -3159,39 +3146,69 @@ fn a_refused_ssh_command_does_not_take_the_slot_of_a_blocked_forward() {
     assert_eq!(e.process(t0, &forward).len(), 0);
 }
 
+/// What others can provoke at will, an agent with refused requests or anybody
+/// at the port with failed sign-ins, doesn't silence the rest.
 #[test]
-fn refused_ssh_commands_have_their_own_hourly_budget() {
-    let ssh_from = |id: &str| {
+fn what_others_can_provoke_has_hourly_budgets_of_its_own() {
+    let key = |i: u32| agent("a", &format!("{i:08}"));
+    let ip = |i: u32| format!("10.0.0.{}", i + 1);
+    let ssh = |i: u32| {
         SecurityEvent::new(Action::SshExec)
             .request(&ctx_from("172.20.0.5"))
-            .key(&agent("ssh-agent", id))
+            .key(&key(i))
             .outcome(Outcome::Failure)
             .reason(Reason::ProtectedContainer)
             .status(403)
     };
-    let mut s = settings(&[Category::Blocked, Category::Vault]);
+    let forward = |i: u32| blocked(Reason::TargetBlocked).key(&key(i));
+    let sign_in = |i: u32| auth_failure(Action::AgentAuth, &ip(i));
+    let lockout = |i: u32| {
+        SecurityEvent::new(Action::UiLogin)
+            .request(&ctx_from(&ip(i)))
+            .outcome(Outcome::Failure)
+            .reason(Reason::LoginLockedOut)
+    };
+    let mut s = settings(&Category::DEFAULT);
     s.max_per_hour = 8;
-    let stats = Arc::new(Stats::default());
-    let mut e = Engine::new(s, stats);
+    s.auth_threshold = 1;
+    let (mut e, stats) = engine_with(s);
     let t0 = Instant::now();
-    // Many keys: each passes its own per-subject limit, but together they
-    // get only a quarter of the hour (2 of 8).
-    let sent: usize = (0..20)
-        .map(|i| e.process(t0, &ssh_from(&format!("{i:08}"))).len())
-        .sum();
-    assert_eq!(sent, 2);
-    // The shared budget is untouched: a blocked forward and the rest still go
-    // out, up to its own 8.
-    let forwards: usize = (0..8)
-        .map(|i| {
-            e.process(
-                t0,
-                &blocked(Reason::TargetBlocked).key(&agent("fwd", &format!("f{i:07}"))),
-            )
-            .len()
-        })
-        .sum();
-    assert_eq!(forwards, 8);
+    // Many keys and addresses: each passes its own per-subject limit, but
+    // together each kind gets only a quarter of the hour (2 of 8), whatever
+    // the kinds before it used.
+    type Event<'a> = &'a dyn Fn(u32) -> SecurityEvent;
+    for (name, event, sent) in [
+        ("ssh", &ssh as Event, 2),
+        ("forward", &forward, 2),
+        ("sign-in", &sign_in, 2),
+        // A lockout shares the budget of the failures that lead to it.
+        ("lockout", &lockout, 0),
+    ] {
+        let got: usize = (0..20).map(|i| e.process(t0, &event(i)).len()).sum();
+        assert_eq!(got, sent, "{name}");
+    }
+    assert_eq!(stats.suppressed.load(Ordering::Relaxed), 74);
+    // The shared budget is untouched: the vault and system alerts go out,
+    // and the rest, up to its own 8.
+    let out = e.process(t0, &vault(Action::VaultLock, Outcome::Success));
+    assert_eq!(out[0].title, "Ferrowarden: vault locked");
+    let out = e.process(t0, &vault(Action::JournalFailed, Outcome::Failure));
+    assert_eq!(out[0].category, Category::System);
+    for i in 0..6 {
+        let out = e.process(t0, &ordinary(&i.to_string()));
+        assert_eq!(out[0].category, Category::System);
+    }
+    let out = e.process(t0, &ordinary("6"));
+    assert_eq!(out[0].title, "Ferrowarden: notifications paused");
+    // It counts what the shared cap held back (the one that paused it), not
+    // what the budgets of their own did.
+    assert!(
+        out[0].message.contains("; 1 suppressed so far"),
+        "{}",
+        out[0].message
+    );
+    // The budgets are new with the hour.
+    assert_eq!(e.process(at(t0, 3601), &forward(30)).len(), 1);
 }
 
 #[test]

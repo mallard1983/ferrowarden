@@ -304,7 +304,9 @@ The request is refused with `403` and nothing is sent.
 
 See [`ferrowarden.toml.example`](../ferrowarden.toml.example) for all available settings with inline documentation.
 
-Environment variables mirror config file keys with the `FERROWARDEN_` prefix:
+Environment variables mirror config file keys with the `FERROWARDEN_` prefix. Two underscores stand for the dot of a section: `notify.max_per_hour` is `FERROWARDEN_NOTIFY__MAX_PER_HOUR`.
+
+**Unknown settings.** A key in `ferrowarden.toml` that isn't a setting stops the start, and the error names it: a misspelled key would otherwise leave the default in force. That goes for a key under the wrong `[section]` too. A `FERROWARDEN_` variable that Ferrowarden doesn't read is ignored with a warning that names it (never its value); under `FERROWARDEN_SSH__`, `FERROWARDEN_CRYPTO__` and `FERROWARDEN_AUDIT__S3__` it stops the start. A notifier's token without that notifier's URL, or the audit archive's credentials without `audit.s3.endpoint`, also stop the start: the feature they were set for would be off. An empty variable counts as not set.
 
 | Config key | Environment variable | Default |
 |---|---|---|
@@ -351,6 +353,8 @@ Environment variables mirror config file keys with the `FERROWARDEN_` prefix:
 | `admin_rate_limit_per_minute` | `FERROWARDEN_ADMIN_RATE_LIMIT_PER_MINUTE` | `30` — sustained admin requests per minute per client IP |
 | `admin_rate_limit_burst` | `FERROWARDEN_ADMIN_RATE_LIMIT_BURST` | `5` — keep low; slows admin key guessing |
 | `trusted_proxies` | `FERROWARDEN_TRUSTED_PROXIES` | *(empty)* — CIDRs/IPs of reverse proxies whose `X-Forwarded-For` is trusted for rate limiting |
+| `connections.max` | `FERROWARDEN_CONNECTIONS__MAX` | `512` — the most connections each listener (the API, the admin UI, the metrics) has open at once. One more is closed unread ([operations.md](operations.md#connection-limits)) |
+| `connections.max_per_address` | `FERROWARDEN_CONNECTIONS__MAX_PER_ADDRESS` | `256` — the most of them from one address; an IPv6 /64 counts as one. Doesn't apply to the addresses in `trusted_proxies` |
 | `ui.bind` | `FERROWARDEN_UI__BIND` | *(empty: admin web UI disabled)* — e.g. `0.0.0.0:3001`; see [admin-ui.md](admin-ui.md) |
 | `ui.vaultwarden_url`, `ui.vaultwarden_ca_file` | `FERROWARDEN_UI__VAULTWARDEN_URL`, `FERROWARDEN_UI__VAULTWARDEN_CA_FILE` | **deprecated aliases** of `vault.url` and `vault.ca_file` (a warning is logged) |
 | `ui.insecure_http` | `FERROWARDEN_UI__INSECURE_HTTP` | `false` — serve the sign-in form over plain HTTP (local testing only) |

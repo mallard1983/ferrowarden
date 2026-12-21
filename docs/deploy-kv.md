@@ -326,7 +326,50 @@ git pull
 docker compose up -d --build
 ```
 
-The state (agent keys, approvers, the id key) is on the `ferrowarden-data` volume and stays. [CHANGELOG.md](../CHANGELOG.md) lists what to do for a given release. Back the volume up with the rest of your Docker volumes; it holds hashes of agent keys and the approvers' authenticator secrets, never a credential.
+The state (agent keys, approvers, the id key) is on the `ferrowarden-data` volume and stays. [CHANGELOG.md](../CHANGELOG.md) lists what to do for a given release. Back the volume up, but keep the copy with your secret files: it holds no credential of the store, but it does hold the approvers' authenticator secrets and the key that signs tickets for SSH hosts ([what it holds and what a restore brings back](operations.md#backup-and-recovery)). The commands of that page are for the Vaultwarden stack (its volumes and its `traefik`); on this one, from `examples/kv`, they are the ones below. The volume is `ferrowarden-kv_ferrowarden-data` (the Compose project is `ferrowarden-kv`), and the secret files are the two AppRole files in `secrets/`: back those up apart, as for the other stack.
+
+
+```sh
+# Backup: the stack stopped, so that the store and the journal are not written meanwhile.
+( set -e
+docker compose stop ferrowarden
+sudo install -d -m 0700 /backup-keys
+docker run --rm -v ferrowarden-kv_ferrowarden-data:/data:ro -v /backup-keys:/backup alpine \
+  tar czpf /backup/ferrowarden-data.tar.gz --numeric-owner -C /data .
+docker compose start ferrowarden
+)
+```
+
+A restore is the one of [operations.md](operations.md#backup-and-recovery) for one volume. Keep agents and everybody but yourself away from the proxy and the admin UI until you have checked it, as that page says.
+
+```sh
+( set -e
+docker compose down
+vol=ferrowarden-kv_ferrowarden-data
+journal=audit   # audit.journal_dir in the volume, if you set it
+if docker volume inspect "${vol}-restore" >/dev/null 2>&1; then docker volume rm "${vol}-restore"; fi
+docker volume create "${vol}-restore"
+docker run --rm -v "${vol}-restore:/data" -v /backup-keys:/backup alpine \
+  tar xzpf /backup/ferrowarden-data.tar.gz --numeric-owner -C /data
+docker volume create "$vol"
+# The journal's newest segments may not be archived yet: moved apart first.
+docker run --rm -e j="$journal" -v "$vol:/data" -v /backup-keys:/out alpine \
+  sh -c 'if [ -d "/data/$j" ]; then mv "/data/$j" "/out/audit-current-$(date +%Y%m%d%H%M%S)"; fi'
+# What the volume held, kept until the stack runs as it should (as on operations.md).
+docker volume create "${vol}-previous"
+docker run --rm -v "$vol:/data:ro" -v "${vol}-previous:/keep" alpine \
+  sh -c 'if [ -e /keep/complete ]; then echo "Keeping the copy of the restore before"; exit 0; fi
+    rm -rf /keep/data && mkdir /keep/data && cp -a /data/. /keep/data/ && sync && touch /keep/complete'
+docker run --rm -v "$vol:/data" -v "${vol}-restore:/from:ro" alpine \
+  sh -c 'find /data -mindepth 1 -delete && cp -a /from/. /data/'
+docker volume rm "${vol}-restore"
+# The restored journal is kept apart; the next start makes a new one.
+docker run --rm -e j="$journal" -v "$vol:/data" -v /backup-keys:/out alpine \
+  sh -c 'if [ -d "/data/$j" ]; then mv "/data/$j" "/out/audit-restored-$(date +%Y%m%d%H%M%S)"; fi'
+# Started only when every step above worked.
+docker compose up -d
+)
+```
 
 ### Backups and the store
 

@@ -374,6 +374,7 @@ async fn harness(opts: Opts) -> Harness {
         forward_timeout_secs: 5,
         forward_ca_file: String::new(),
         trusted_proxies: opts.trusted_proxies.to_string(),
+        connections: Default::default(),
         api_prefix: String::new(),
         agent_rate_limit_per_minute: 120,
         agent_rate_limit_burst: 20,

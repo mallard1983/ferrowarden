@@ -194,6 +194,7 @@ fn the_mitigation_plan_names_each_items_limit_and_trigger() {
         "Bitwarden's vault format",
         "TOTP",
         "Release signing",
+        "The audit archive",
         "The KV store's TLS",
         "The SSH client",
     ] {

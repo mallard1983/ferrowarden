@@ -28,13 +28,13 @@ apt-get update -qq
 apt-get install -y -qq --no-install-recommends openssh-server openssh-client procps >/dev/null
 
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/t}"
-cargo build --bin ferrowarden-exec 2>&1 | tail -3
+cargo build --locked --bin ferrowarden-exec 2>&1 | tail -3
 WRAPPER=/usr/local/bin/ferrowarden-exec
 # Execute-only: the kernel makes a process non-dumpable at `execve` of a file
 # its user cannot read, so there is no window before the wrapper's first
 # statement.
 install -o root -g root -m 0711 "$CARGO_TARGET_DIR/debug/ferrowarden-exec" "$WRAPPER"
-cargo test --no-run --bin ferrowarden-exec >/tmp/build.log 2>&1 || { cat /tmp/build.log; exit 1; }
+cargo test --locked --no-run --bin ferrowarden-exec >/tmp/build.log 2>&1 || { cat /tmp/build.log; exit 1; }
 EXE=$(grep 'Executable unittests' /tmp/build.log | head -1 | sed 's/.*(//; s/)$//')
 [ -x "$EXE" ] || { echo "no test executable" >&2; exit 1; }
 
