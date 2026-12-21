@@ -1137,3 +1137,73 @@ fn a_link_loop_above_a_pattern_is_not_a_way_there_but_its_names_still_count() {
     assert_eq!(writable, Ok(true));
     assert_eq!(shut, Ok(false));
 }
+
+#[test]
+fn a_link_of_the_run_users_own_in_a_sticky_directory_lets_it_move_the_path() {
+    if is_root() {
+        return;
+    }
+    let me = sys::getuid();
+    // `/tmp` is root's and sticky: an entry there is only its owner's to
+    // rename. A link of this user's there is its own, though it leads to a
+    // directory of root's.
+    let tmp = fs::metadata("/tmp").unwrap();
+    if tmp.uid() != 0 || tmp.mode() & 0o1777 != 0o1777 {
+        eprintln!("/tmp is not root's and sticky here; not tried");
+        return;
+    }
+    // A name of its own in `/tmp`, made free again for the link.
+    let link = tempfile::Builder::new()
+        .prefix("ferrowarden-test-")
+        .tempfile_in("/tmp")
+        .unwrap()
+        .into_temp_path()
+        .to_path_buf();
+    let _ = fs::remove_file(&link);
+    symlink("/etc", &link).unwrap();
+    let through = movable_by(&[link.join("passwd")], &[], me);
+    let leading = movable_by(&[], std::slice::from_ref(&link), me);
+    // Another user's link, as far as the check knows: not this one's to move.
+    let others = movable_by(&[link.join("passwd")], &[], me.wrapping_add(1));
+    fs::remove_file(&link).unwrap();
+    assert_eq!(through, Ok(true));
+    assert_eq!(leading, Ok(true));
+    assert_eq!(others, Ok(false));
+}
+
+#[test]
+fn a_link_in_the_middle_of_a_chain_counts() {
+    if is_root() {
+        return;
+    }
+    let other = sys::getuid().wrapping_add(1);
+    let t = tempfile::tempdir().unwrap();
+    let a = t.path().join("a");
+    let b = t.path().join("b");
+    let c = t.path().join("c");
+    for d in [&a, &b, &c] {
+        fs::create_dir(d).unwrap();
+    }
+    fs::write(c.join("f"), b"x").unwrap();
+    // `a/alias` leads to `b/bridge`, which leads to `c`. Only `b`, which the
+    // protected name never shows, can be written.
+    symlink(b.join("bridge"), a.join("alias")).unwrap();
+    symlink("../c", b.join("bridge")).unwrap();
+    let path = a.join("alias/f");
+    for d in [&a, &c, &t.path().to_path_buf()] {
+        mode(d, 0o555);
+    }
+    let bridge = movable_by(std::slice::from_ref(&path), &[], other);
+    let leading = movable_by(&[], &[a.join("alias")], other);
+    mode(&b, 0o555);
+    // No link on the way can be changed.
+    let shut = movable_by(std::slice::from_ref(&path), &[], other);
+    let shut_leading = movable_by(&[], &[a.join("alias")], other);
+    for d in [&a, &b, &c, &t.path().to_path_buf()] {
+        mode(d, 0o755);
+    }
+    assert_eq!(bridge, Ok(true));
+    assert_eq!(leading, Ok(true));
+    assert_eq!(shut, Ok(false));
+    assert_eq!(shut_leading, Ok(false));
+}

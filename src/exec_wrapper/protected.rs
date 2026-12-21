@@ -402,74 +402,146 @@ pub(super) fn leading_dirs(pattern: &Pattern, root: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Whether `uid`, the run user (this process), could rename or remove an
-/// entry of the directory `dir`: it owns it (an owner can change the mode),
-/// or it may write to and search it and the directory is not sticky (in a
-/// sticky one only an entry's owner can rename it, and an entry the run user
-/// owns on the way to a protected path is refused by itself). A directory
-/// that is not there, or that the run user cannot reach, it cannot change
-/// through this name.
-fn lets_rename(dir: &Path, uid: u32) -> Result<bool, Incomplete> {
+/// The most links a lookup follows, as the kernel does (`MAXSYMLINKS`).
+/// More, and the path leads nowhere (`ELOOP`).
+const MAX_LINKS: usize = 40;
+
+/// How `uid`, the run user (this process), stands to the directory `dir`:
+/// `None` when it cannot rename or remove an entry of it (`dir` is not a
+/// directory, not there or out of reach, or it may not write to and search
+/// it), `Some(true)` when it can rename any entry (it owns `dir`, and an
+/// owner can change the mode, or `dir` is not sticky), `Some(false)` when
+/// `dir` is sticky and only the entries it owns are its to rename.
+fn rename_rights(dir: &Path, uid: u32) -> Result<Option<bool>, Incomplete> {
     let md = match probe(dir)? {
         Probe::Found(md) => md,
-        Probe::Gone | Probe::Denied => return Ok(false),
+        Probe::Gone | Probe::Denied => return Ok(None),
     };
     if !md.is_dir() {
-        return Ok(false);
+        return Ok(None);
     }
     if md.uid() == uid {
-        return Ok(true);
+        return Ok(Some(true));
     }
-    Ok(md.mode() & 0o1000 == 0 && may(dir, libc::W_OK | libc::X_OK)?)
+    if !may(dir, libc::W_OK | libc::X_OK)? {
+        return Ok(None);
+    }
+    Ok(Some(md.mode() & 0o1000 == 0))
+}
+
+/// Whether `uid` could rename or remove the entry `name` of the directory
+/// `dir`, or put one there. In a sticky directory that is so when the entry
+/// is its own, judged by the entry itself (`lstat`: a link of its own to a
+/// directory of root's is still its own to rename), or when there is no
+/// such entry (it could make one).
+fn entry_changeable(dir: &Path, name: &Path, uid: u32) -> Result<bool, Incomplete> {
+    match rename_rights(dir, uid)? {
+        None => Ok(false),
+        Some(true) => Ok(true),
+        Some(false) => match std::fs::symlink_metadata(dir.join(name)) {
+            Ok(md) => Ok(md.uid() == uid),
+            Err(e) if errno(&e) == libc::ENOENT => Ok(true),
+            Err(_) => Err(Incomplete),
+        },
+    }
+}
+
+/// Whether `uid` could change what `path` names, looking it up as the
+/// kernel does: one name at a time from `/`, each link read and its target
+/// looked up in turn (at most [`MAX_LINKS`]; more is a loop, which leads
+/// nowhere), the last name's link followed too. Every directory a name is
+/// looked up in counts, those reached through a link in the middle of a
+/// chain included: the run user could rename or remove that name, or put
+/// one there ([`entry_changeable`]). With `inside`, `path` is a directory
+/// and renaming any entry of it counts too (sticky: none that is not the
+/// run user's own, as before). A name that is not there, or out of the run
+/// user's reach, ends the walk: there is nothing beyond it to move.
+fn changeable_on_the_way(path: &Path, uid: u32, inside: bool) -> Result<bool, Incomplete> {
+    use std::collections::VecDeque;
+    use std::path::Component;
+    if !path.is_absolute() {
+        return Err(Incomplete);
+    }
+    let mut todo: VecDeque<OsString> = path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(n) => Some(n.to_os_string()),
+            Component::ParentDir => Some(OsString::from("..")),
+            _ => None,
+        })
+        .collect();
+    let mut dir = PathBuf::from("/");
+    let mut links = 0;
+    while let Some(name) = todo.pop_front() {
+        if name == ".." {
+            dir.pop();
+            continue;
+        }
+        if entry_changeable(&dir, Path::new(&name), uid)? {
+            return Ok(true);
+        }
+        let entry = dir.join(&name);
+        let md = match std::fs::symlink_metadata(&entry) {
+            Ok(md) => md,
+            Err(e) if matches!(errno(&e), libc::ENOENT | libc::ENOTDIR | libc::EACCES) => {
+                return Ok(false)
+            }
+            Err(_) => return Err(Incomplete),
+        };
+        if md.file_type().is_symlink() {
+            links += 1;
+            if links > MAX_LINKS {
+                return Ok(false);
+            }
+            let target = match std::fs::read_link(&entry) {
+                Ok(t) => t,
+                Err(e) if errno(&e) == libc::ENOENT => return Ok(false),
+                Err(_) => return Err(Incomplete),
+            };
+            if target.is_absolute() {
+                dir = PathBuf::from("/");
+            }
+            let mut ahead: Vec<OsString> = target
+                .components()
+                .filter_map(|c| match c {
+                    Component::Normal(n) => Some(n.to_os_string()),
+                    Component::ParentDir => Some(OsString::from("..")),
+                    _ => None,
+                })
+                .collect();
+            while let Some(n) = ahead.pop() {
+                todo.push_front(n);
+            }
+            continue;
+        }
+        if !md.is_dir() {
+            // A file: nothing is looked up in it.
+            return Ok(false);
+        }
+        dir = entry;
+    }
+    Ok(inside && rename_rights(&dir, uid)? == Some(true))
 }
 
 /// Whether `uid` could move a protected path out of its name: it could
-/// rename or remove an entry of a directory above one of `paths` (the paths
-/// the patterns match, and the directories the walk could not enter) or of
-/// one of `dirs` or a directory above them ([`leading_dirs`]). A later root
-/// read would then show the file under its new name. Each is looked at by
-/// its own name and by where it leads, so a link on the way counts both
-/// ways.
+/// rename or remove an entry on the way to one of `paths` (the paths the
+/// patterns match, and the directories the walk could not enter) or to one
+/// of `dirs` (the directories a pattern names before its first wildcard,
+/// [`leading_dirs`]), or any entry of one of `dirs`. A later root read
+/// would then show the file under its new name. The way is the kernel's
+/// lookup, links followed wherever they are ([`changeable_on_the_way`]).
 pub(super) fn movable_by(
     paths: &[PathBuf],
     dirs: &[PathBuf],
     uid: u32,
 ) -> Result<bool, Incomplete> {
-    let above = |path: &Path, skip: usize| -> Result<bool, Incomplete> {
-        for dir in path.ancestors().skip(skip) {
-            if lets_rename(dir, uid)? {
-                return Ok(true);
-            }
-        }
-        let resolved = match std::fs::canonicalize(path) {
-            Ok(p) => p,
-            // Gone, out of the run user's reach, or a link that never ends
-            // (as `probe` and `may` take it): no other way there. The names
-            // on the way were looked at above.
-            Err(e)
-                if matches!(
-                    errno(&e),
-                    libc::ENOENT | libc::ENOTDIR | libc::EACCES | libc::ELOOP
-                ) =>
-            {
-                return Ok(false)
-            }
-            Err(_) => return Err(Incomplete),
-        };
-        for dir in resolved.ancestors().skip(skip) {
-            if lets_rename(dir, uid)? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    };
     for path in paths {
-        if above(path, 1)? {
+        if changeable_on_the_way(path, uid, false)? {
             return Ok(true);
         }
     }
     for dir in dirs {
-        if above(dir, 0)? {
+        if changeable_on_the_way(dir, uid, true)? {
             return Ok(true);
         }
     }
