@@ -344,9 +344,19 @@ A restore is the one of [operations.md](operations.md#backup-and-recovery) for o
 
 ```sh
 ( set -e
-docker compose down
 vol=ferrowarden-kv_ferrowarden-data
 journal=audit   # audit.journal_dir in the volume, if you set it
+# resume=yes only to run this again after a restore that stopped part way (an error, or
+# the terminal closed). Otherwise a ${vol}-previous volume left from an earlier restore
+# stops this before anything is changed: run over it, the restore would keep that older
+# copy and lose what was made since. Remove it (docker volume rm) once the stack runs as
+# it should.
+resume=no
+if [ "$resume" != yes ] && docker volume inspect "${vol}-previous" >/dev/null 2>&1; then
+  echo "${vol}-previous is left from an earlier restore. If that restore stopped part way, set resume=yes and run this again. If it finished, check that the stack runs as it should, remove ${vol}-previous (docker volume rm) and run this again"
+  exit 1
+fi
+docker compose down
 if docker volume inspect "${vol}-restore" >/dev/null 2>&1; then docker volume rm "${vol}-restore"; fi
 docker volume create "${vol}-restore"
 docker run --rm -v "${vol}-restore:/data" -v /backup-keys:/backup alpine \
@@ -356,6 +366,7 @@ docker volume create "$vol"
 docker run --rm -e j="$journal" -v "$vol:/data" -v /backup-keys:/out alpine \
   sh -c 'if [ -d "/data/$j" ]; then mv "/data/$j" "/out/audit-current-$(date +%Y%m%d%H%M%S)"; fi'
 # What the volume held, kept until the stack runs as it should (as on operations.md).
+# With resume=yes a complete copy is kept as it is, and one cut off is made again.
 docker volume create "${vol}-previous"
 docker run --rm -v "$vol:/data:ro" -v "${vol}-previous:/keep" alpine \
   sh -c 'if [ -e /keep/complete ]; then echo "Keeping the copy of the restore before"; exit 0; fi

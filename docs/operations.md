@@ -702,7 +702,7 @@ With the stack stopped, read the volume instead: `docker run --rm -v ferrowarden
 
 **Force a renewal early.** Two different cases; pick the one that matches why you are doing it. `ferrowarden_internal-pki` is the volume name for Compose project `ferrowarden`; use yours (`docker volume ls`). Each block runs in a subshell with `set -e`: pasted into a terminal, it stops at the first command that fails, so `docker compose up -d` never runs after a failed change to the CA files (it would bring the stack back on the old CA), and the terminal stays open.
 
-*Case 1: a planned renewal (the CA key was not exposed).* This is the switch done by hand, with the old CA kept in the bundle until it expires. The old certificate goes in front of those already in `ca-previous.crt` (the CAs of earlier switches that have not expired), as the automatic switch does, so none of them is lost. There is no lead time: clients that imported the old `ca.crt` fail until they import the new bundle, so be ready to import it at once. The Vaultwarden certificate is issued under the new CA.
+*Case 1: a planned renewal (the CA key was not exposed).* This is the switch done by hand, with the old CA kept in the bundle until it expires. The old certificate goes in front of those already in `ca-previous.crt` (the CAs of earlier switches that have not expired), as the automatic switch does, so none of them is lost. There is no lead time: clients that imported the old `ca.crt` fail until they import the new bundle, so be ready to import it at once. The Vaultwarden certificate is issued under the new CA. A next CA waiting for the switch (`ca-next.*`) was made before the new CA and ends before it, so the run removes it (the log says so, `not worth switching to`) and it leaves the bundle; a new one is made when the new CA is a year from its end.
 
 ```sh
 ( set -e
@@ -826,6 +826,22 @@ docker compose up -d
 
 ```sh
 ( set -e
+# A restore keeps what each volume held in a -previous volume (below) until you remove
+# it. While one is there this stops, before anything is changed: a restore run over it
+# would keep that older copy and lose what was made since. Leave resume=no. Set
+# resume=yes only to run this again after a restore that stopped part way (an error,
+# or the terminal closed); it then keeps each complete copy that restore made and
+# makes again one that was cut off.
+resume=no
+if [ "$resume" != yes ]; then
+  for vol in vaultwarden-data ferrowarden-keys internal-pki; do
+    if docker volume inspect "ferrowarden_${vol}-previous" >/dev/null 2>&1; then
+      echo "ferrowarden_${vol}-previous is left from an earlier restore. If that restore stopped part way, set resume=yes and run this again. If it finished, check that the stack runs as it should, remove the -previous volumes (docker volume rm) and run this again"
+      exit 1
+    fi
+  done
+fi
+
 # Stop the stack
 docker compose down
 
@@ -852,6 +868,9 @@ if sudo test ! -e "$keys_from/ferrowarden-keys.tar.gz"; then
   fi
   keys_from=/backup
 fi
+# The journals are moved to /backup-keys (below): made 0700 first, as for a backup,
+# when it is not there (a backup from before v0.6.0 has none).
+sudo install -d -m 0700 /backup-keys
 for vol in vaultwarden-data ferrowarden-keys; do
   if [ "$vol" = vaultwarden-data ]; then from=/backup; else from=$keys_from; fi
   if sudo test ! -e "$from/${vol}.tar.gz"; then
@@ -888,11 +907,11 @@ for vol in vaultwarden-data ferrowarden-keys internal-pki; do
   # What the volume held before the restore is kept in a volume of its own, in its
   # `data` directory, before anything in the volume is removed: a copy that fails
   # leaves it to put back (cp -a /keep/data/. into the emptied volume). `complete`
-  # beside it is written once the copy is whole. One with `complete` is from a
-  # restore that stopped later on and holds what the volume held before that one: it
-  # is kept as it is, so this can be run again. One without is a copy cut off, and
-  # the volume was not touched yet: it is made again. Remove the -previous volumes
-  # once the stack runs as it should (docker volume rm), and before the next restore.
+  # beside it is written once the copy is whole. With resume=yes, one with `complete`
+  # is from the restore that stopped later on and holds what the volume held before
+  # that one: it is kept as it is. One without is a copy cut off, and the volume was
+  # not touched yet: it is made again. Remove the -previous volumes once the stack
+  # runs as it should (docker volume rm): the next restore stops while one is there.
   docker volume create "ferrowarden_${vol}-previous"
   docker run --rm -v "ferrowarden_${vol}:/data:ro" -v "ferrowarden_${vol}-previous:/keep" alpine \
     sh -c 'if [ -e /keep/complete ]; then echo "Keeping the copy of the restore before"; exit 0; fi
