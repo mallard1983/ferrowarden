@@ -19,7 +19,8 @@
 //!   values, but it is one more thing every operator has to write and keep
 //!   in step with the data.
 //! - [`parse_values_live`] runs per request. It reads one secret's data into
-//!   `Zeroizing` strings, with the `custom_metadata` of the version read, and
+//!   `Zeroizing` strings, with the secret's `custom_metadata` as the same read
+//!   returned it, and
 //!   the caller picks the one value it needs and drops the rest.
 //!
 //! Fail closed, per secret: whatever cannot be read as the documented shape

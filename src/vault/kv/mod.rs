@@ -1203,8 +1203,10 @@ impl Inner {
 
     /// The binding and the approval setting that were checked for this
     /// request are the ones in the store **now**, and the secret read is the
-    /// one the sync gave this id. The data answer carries the version's
-    /// `custom_metadata`, its number and when it was written; an answer that
+    /// one the sync gave this id. The data answer carries the secret's
+    /// `custom_metadata` as it was at that read (it belongs to the secret, not
+    /// to a version: a binding changed without new data changes it), and the
+    /// number of the version read and when it was written; an answer that
     /// does not, or one of another version than the sync saw, is followed by
     /// a read of the metadata, whose `created_time` must be the one the sync
     /// saw (a secret deleted and made again at the same path since is another
@@ -1297,8 +1299,8 @@ impl Inner {
             Some(seen) if synced_version(&seen) => seen.custom,
             // Another version: the metadata, read after the data, only says
             // whether it is still that secret. What is judged stays the data
-            // answer's own settings, which came with the values: the metadata
-            // may be of a later version already.
+            // answer's own settings, which came with the values: the secret's
+            // `custom_metadata` (and its version) may have changed since.
             Some(seen) => {
                 self.same_secret(path, label, known).await?;
                 seen.custom

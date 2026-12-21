@@ -4187,8 +4187,7 @@ impl ClearCause {
 fn grant_event(action: Action, g: &GrantView) -> SecurityEvent {
     SecurityEvent::new(action)
         .key_named(&g.key_id, &g.key_name)
-        .credentials(&g.items)
-        .detail("item_ids", g.item_ids.clone())
+        .credentials_with_ids(&g.items, &g.item_ids)
         .detail("grant_id", g.id.as_str())
         .detail("approval_id", g.approval_id.as_str())
         .detail("host", g.host.as_str())

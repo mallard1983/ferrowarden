@@ -3836,3 +3836,46 @@ fn a_cleared_grant_whose_minutes_had_run_out_expired() {
     let expired = cleared_grant_event(grant, ClearCause::KeyRevoke, Some(grant.expires));
     assert_eq!(expired.event.action, Action::GrantExpired);
 }
+
+#[test]
+fn a_grant_event_pairs_each_item_id_with_its_name_and_stays_bounded() {
+    use crate::events::schema::MAX_CREDENTIAL_LABELS;
+    let n = 2_000;
+    let items: Vec<String> = (0..n).map(|i| format!("item{i:04}")).collect();
+    let item_ids: Vec<String> = (0..n).map(|i| format!("id{i:04}")).collect();
+    let g = GrantView {
+        id: "g".into(),
+        approval_id: "a".into(),
+        key_id: "k".into(),
+        key_name: "agent".into(),
+        items,
+        item_ids,
+        scheme: "https".into(),
+        host: "h.example".into(),
+        port: 443,
+        ssh: None,
+        approver: "x".into(),
+        created: t0(),
+        expires: t0() + secs(60),
+        not_before: None,
+    };
+    for event in [
+        grant_event(crate::events::schema::Action::GrantExpired, &g),
+        cleared_grant_event(&g, ClearCause::VaultLock, None),
+    ] {
+        let v = serde_json::to_value(&event).unwrap();
+        let names = v["ferrowarden"]["credentials"].as_array().unwrap();
+        let ids = v["ferrowarden"]["details"]["item_ids"].as_array().unwrap();
+        assert_eq!(names.len(), MAX_CREDENTIAL_LABELS);
+        assert_eq!(ids.len(), names.len(), "one id per name");
+        for (name, id) in names.iter().zip(ids) {
+            assert_eq!(
+                name.as_str().unwrap().replace("item", "id"),
+                id.as_str().unwrap(),
+                "item_ids[i] is the item of credentials[i]"
+            );
+        }
+    }
+    // The grant keeps them all.
+    assert_eq!(g.item_ids.len(), n);
+}

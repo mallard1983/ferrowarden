@@ -1396,6 +1396,26 @@ impl SecurityEvent {
         self
     }
 
+    /// The credentials of a grant with the vault item behind each:
+    /// `ferrowarden.credentials` and the detail `item_ids`, both cut to the
+    /// same [`MAX_CREDENTIAL_LABELS`], so that `item_ids[i]` is the item of
+    /// `credentials[i]` and the event stays bounded however many items the
+    /// grant has. The grant itself (and the admin API) keeps them all.
+    pub fn credentials_with_ids<N, I>(self, names: N, ids: I) -> Self
+    where
+        N: IntoIterator,
+        N::Item: AsRef<str>,
+        I: IntoIterator,
+        I::Item: AsRef<str>,
+    {
+        let ids: Vec<Value> = ids
+            .into_iter()
+            .take(MAX_CREDENTIAL_LABELS)
+            .map(|i| Value::from(truncate(i.as_ref(), MAX_FIELD_CHARS)))
+            .collect();
+        self.credentials(names).detail("item_ids", ids)
+    }
+
     /// The captured-session names a request used (never values). Capped in
     /// count and length like the credential labels.
     pub fn sessions<I, S>(mut self, names: I) -> Self
