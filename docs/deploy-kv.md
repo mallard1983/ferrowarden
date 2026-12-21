@@ -326,7 +326,7 @@ git pull
 docker compose up -d --build
 ```
 
-The state (agent keys, approvers, the id key) is on the `ferrowarden-data` volume and stays. [CHANGELOG.md](../CHANGELOG.md) lists what to do for a given release. Back the volume up, but keep the copy with your secret files: it holds no credential of the store, but it does hold the approvers' authenticator secrets and the key that signs tickets for SSH hosts ([what it holds and what a restore brings back](operations.md#backup-and-recovery)).
+The state (agent keys, approvers, the id key) is on the `ferrowarden-data` volume and stays. [CHANGELOG.md](../CHANGELOG.md) lists what to do for a given release. Back the volume up, but keep the copy with your secret files: it holds no credential of the store, but it does hold the approvers' authenticator secrets and the key that signs tickets for SSH hosts ([what it holds and what a restore brings back](operations.md#backup-and-recovery)). The commands there name the Vaultwarden stack's `ferrowarden-keys` volume: on this stack it is `ferrowarden-data` (with its Compose project's prefix, `docker volume ls` shows it), and there is no `vaultwarden-data` or `internal-pki`.
 
 ### Backups and the store
 
