@@ -58,7 +58,7 @@ Most lines are checked on every run: the wrapper refuses a host that fails one w
 | No container runtime on the host that serves its API beyond a local socket (no `tcp://` host, in `daemon.json`, on a command line or in a systemd socket) | Checked on every target, whether or not the run user could reach it ([host checks](ferrowarden-exec.md#the-host-checks), check 1). A host that must keep a TCP API cannot have targets |
 | A read target's run user reaches **no** container runtime; no run user reaches a runtime that runs or holds a protected container or volume | Check 2. `protected_container` for the second |
 | On a target with protected paths, or a host that has `ferrowarden-install` installed: the run user reaches no runtime that root or another user runs | Check 3. This is what `ferrowarden-compose` is for ([part 6](#docker-compose)) |
-| Every protected path owned by someone who is not a run user, mode `0600` (or `0640` with a group no run user is in) | Check 3: "the run user can open a protected path" |
+| Every protected path owned by someone who is not a run user, mode `0600` (or `0640` with a group no run user is in) | Check 3: "the run user can open a protected path". A run user may not own one either, whatever its mode: an owner can change it |
 | `/proc` not mounted with `hidepid` | A `/proc` that hides other users' processes cannot be checked, so every run is refused |
 | `busctl` that accepts `--json=short`, on a host booted with systemd | Needed whenever a socket of the host listens beyond a local socket (an `ssh.socket` on a TCP port is enough). Check: `busctl --system --json=short get-property org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager Version` |
 | For `write-file`: `sudo`, and the files of [the installer](ferrowarden-exec.md#the-installer-ferrowarden-install) | `install.pub`, `install.conf`, `/var/lib/ferrowarden-install/spent/` |
@@ -462,7 +462,7 @@ A good answer is `200` with `"exit_code": 0` and `"ended_cleanly": true`. A refu
 For `POST /v1/ssh/exec` nothing is fetched and no connection is made until the approval gate has been passed. Before any rule is looked at:
 
 1. **The container gate.** A command that would get inside Ferrowarden, the vault or a container of their deployment (`docker exec ferrowarden`, `docker run --volumes-from vaultwarden`, `nsenter -t`) is `403` `protected_container`, whatever the rules, never held for approval.
-2. **The commands no rule can allow.** A fixed list, checked when a rule is saved and on the concrete argv of every request, so a `*` cannot fill one in: `sudo`, `su` and their kind; programs that run another program (`env`, `xargs`, `timeout`, `nohup`, `ssh`, ...); `awk` and `sed`; editors and pagers; shells and interpreters except as `interpreter /absolute/script`; `find -exec`; `exec`, `attach`, `debug` and `cp` of a container runtime; and the forms of `git`, `tar`, `rsync`, `scp`, `sftp` and `zip` that run a program ([the full list](ssh-security.md#the-fixed-list-of-commands-no-rule-can-allow)). `403` `ssh_command_forbidden`.
+2. **The commands no rule can allow.** A fixed list, checked when a rule is saved and on the concrete argv of every request, so a `*` cannot fill one in: `sudo`, `su` and their kind; programs that run another program (`env`, `xargs`, `timeout`, `nohup`, `ssh`, `prlimit`, `tmux`, ...), or do with an option (`sort --compress-program`, `rg --pre`, `fd -x`, `ip netns exec`, ...); `awk` and `sed`; editors and pagers; shells and interpreters except as `interpreter /absolute/script`; `find -exec`; `exec`, `attach`, `debug` and `cp` of a container runtime; and the forms of `git`, `tar`, `rsync`, `scp`, `sftp` and `zip` that run a program ([the full list](ssh-security.md#the-fixed-list-of-commands-no-rule-can-allow)). `403` `ssh_command_forbidden`.
 3. **The protected paths.** An argument that names one is `403` `ssh_path_protected`, whichever rule would match.
 4. **The rules.** `403` `ssh_no_rule` for none.
 
@@ -535,7 +535,7 @@ kind    = "read"
 profile = "inspect"
 
 [[ssh.targets.rules]]
-allow   = "systemctl status --no-pager *"
+allow   = "systemctl status --no-pager -- *"
 kind    = "read"
 reads   = ["/etc/systemd/system"]
 
@@ -544,6 +544,8 @@ allow   = "journalctl --no-pager -n 200 -u *"
 kind    = "read"
 reads   = ["/etc/systemd/system"]
 ```
+
+**Put `--` before a wildcard that stands for a name.** A `*` takes an option as readily as a name: `systemctl status *` also takes every option of `systemctl`. Ferrowarden refuses the ones it knows to start a program, such as `--host`, but it can't know them all. After `--` the program reads every word as a name. The `*` of the `journalctl` rule needs none, because it is the value of `-u`. Not every program knows `--`, so try the rule.
 
 `journalctl` shows only what the run user may read: giving it the `systemd-journal` group is your decision, and a group that owns files is exactly what to keep a run user out of. `ls **` over a directory that holds a protected file lists its name and nothing of its content. Avoid `cat **`, `grep **` and their kind on a host where secrets are on disk under paths you did not list as protected; the host layer holds only for paths it is told about.
 
@@ -679,7 +681,7 @@ allow   = "git pull --ff-only"
 profile = "git-deploy"
 ```
 
-Put the git server's host key in `/etc/ssh/ssh_known_hosts` on the host, after checking its fingerprint (`ssh-keyscan -t ed25519 git.lab`), or the command fails to verify the host. The repository must be the write user's, with a `.git/config` and hooks only it and root can change, and in a directory of its own: not under an `install.conf` `allow` directory such as `/srv/app`, which must be root's. The agent key must be allowed to use `gitlab_deploy_rw`. Ferrowarden refuses `git -c`, `--exec-path`, `--upload-pack`, `--receive-pack`, `-u` with `clone`, `fetch`, `pull` or `ls-remote`, `rebase --exec`, `bisect run`, `submodule foreach`, `filter-branch`, `difftool` and `mergetool` with `-x`, `-t` or `--extcmd`, and `git config` whole, wherever they stand in argv, and refuses them in a rule when it is saved. `rsync -e` and `--rsh`, `tar --to-command`, `scp -S -o -F`, and `zip -TT` are refused the same way.
+Put the git server's host key in `/etc/ssh/ssh_known_hosts` on the host, after checking its fingerprint (`ssh-keyscan -t ed25519 git.lab`), or the command fails to verify the host. The repository must be the write user's, with a `.git/config` and hooks only it and root can change, and in a directory of its own: not under an `install.conf` `allow` directory such as `/srv/app`, which must be root's. The agent key must be allowed to use `gitlab_deploy_rw`. Ferrowarden refuses the forms of `git` that run a program named in the arguments (`-c`, `--exec`, `--upload-pack`, `grep -O`, `init --template`, `rebase -x`, `bisect run`, `submodule foreach`, `send-email`, `git config` whole and [the rest of the list](ssh-security.md#the-fixed-list-of-commands-no-rule-can-allow)), wherever they stand in argv, and refuses them in a rule when it is saved. To name the repository in the rule instead of the profile's `cwd`, write it out: `git -C /srv/site pull --ff-only`. A `git **` doesn't take `-C` or `--git-dir` from the agent. `rsync -e` and `--rsh`, `tar --to-command`, `scp -S -o -F`, and `zip -TT` are refused the same way.
 
 ### Docker Compose
 
@@ -795,6 +797,8 @@ Delete the default key file (`install_key.pk8`, in the directory of `keys_file`)
 
 ### A run that did not end cleanly
 
+`failed_prepare` in an answer means that the rule's `prepare` command with that number (from 0) ended the run. The exit code is that command's, the output holds everything the `prepare` commands printed up to it, and the command of the request was never started. Without `failed_prepare` the answer doesn't say which command ran: a run cut off by the time limit during a `prepare` command has none either.
+
 `ended_cleanly: false` means processes of the run user were still alive after the sweep. The next run is refused `unsettled` (`409`) for as long as the sweep before it finds a leftover. The cause is almost always a second login of the run user, or a process that ignores `SIGKILL` (stuck in the kernel). `target_busy` (`409`) is another run holding the user's lock for longer than yours was willing to wait.
 
 ## 9. When something is refused
@@ -831,7 +835,7 @@ The answers, by who said no. `reason` is in the body of an `ssh_refused`; the fu
 
 | `reason` | Status | Cause and fix |
 |---|---|---|
-| `host_not_prepared` | 502 | The message says which. "The wrapper was started readable by its user": it is not root `0711`, or `fs.suid_dumpable` is 1. "Not the user's login shell": `usermod -s` it, and no shell between `sshd` and it. "The host has /etc/ssh/sshrc": remove it. "A systemd user manager": [3.5](#35-authorized_keys-and-sshd), close the account's sessions and check `user@<uid>.service`. The state directory not as [3.4](#34-the-per-user-state-directories) makes it: after a reboot, `tmpfiles.d` did not run. "A container runtime ... on more than a local unix socket": remove its `tcp://` host. "The run user of a read target can reach a container runtime": take it out of `docker`, or put the Docker work on the write target. "The run user can open a protected path": make it root `0600`. "Could not complete its checks of the host's container runtimes and protected paths": a check failed closed, for example `busctl` without `--json=short` or a `/proc` with `hidepid` |
+| `host_not_prepared` | 502 | The message says which. "The wrapper was started readable by its user": it is not root `0711`, or `fs.suid_dumpable` is 1. "Not the user's login shell": `usermod -s` it, and no shell between `sshd` and it. "The host has /etc/ssh/sshrc": remove it. "A systemd user manager": [3.5](#35-authorized_keys-and-sshd), close the account's sessions and check `user@<uid>.service`. The state directory not as [3.4](#34-the-per-user-state-directories) makes it: after a reboot, `tmpfiles.d` did not run. "A container runtime ... on more than a local unix socket": remove its `tcp://` host. "The run user of a read target can reach a container runtime": take it out of `docker`, or put the Docker work on the write target. "The run user can open a protected path": make it root `0600`. "The run user owns a protected path, or a directory above one": `chown` it to root; mode `0000` isn't enough, because its owner can change that. "Could not complete its checks of the host's container runtimes and protected paths": a check failed closed, for example `busctl` without `--json=short` or a `/proc` with `hidepid` |
 | `confinement_unavailable` | 502 | A kernel without Landlock ABI 6 (6.12), or a ruleset that could not be built. Check `cat /sys/kernel/security/lsm` and `uname -r` |
 | `reads_changeable` | 502 | A read run's `reads`, or a program it starts, can be changed by the run user (an owner, a writable directory, a group, an ACL), or could not be checked. Fix the ownership. Ferrowarden passes the refusal on as `502`; it does not turn the run into a request held for approval |
 | `target_busy` | 409 | The user's lock was not free within the run's `timeout_secs` |
