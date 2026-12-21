@@ -260,10 +260,12 @@ async fn a_value_echoed_in_the_form_it_was_sent_is_scrubbed() {
 #[tokio::test]
 async fn a_login_that_was_out_during_a_policy_change_stores_no_session() {
     let held: Arc<std::sync::OnceLock<(Arc<AppState>, String)>> = Arc::default();
+    let changing = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let ticket = crate::test_values::random_secret();
-    let (during, sent) = (held.clone(), ticket.clone());
+    let (during, sent, now) = (held.clone(), ticket.clone(), changing.clone());
     let up = upstream(move |_, _| {
-        if let Some((state, key_id)) = during.get() {
+        let changes = now.load(std::sync::atomic::Ordering::SeqCst);
+        if let Some((state, key_id)) = during.get().filter(|_| changes) {
             let cause = crate::sessions::DeleteCause::KeyPolicyChange;
             crate::sessions::clear_key(state, key_id, cause);
         }
@@ -280,9 +282,14 @@ async fn a_login_that_was_out_during_a_policy_change_stores_no_session() {
     assert_eq!(body["captures"][0]["status"], "captured");
     // From now on the change happens while the request is out.
     assert!(held.set((state.clone(), id.clone())).is_ok());
-    let (status, body) = fwd(&app, &token, login).await;
+    let (status, body) = fwd(&app, &token, login.clone()).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["captures"][0]["status"], "key_changed");
     assert!(body["body"] == r#"{"ticket":"[REDACTED]"}"#);
     assert!(state.sessions.values_for_key(&id).is_empty());
+    // A login made after the change is under the new policy, and is kept.
+    changing.store(false, std::sync::atomic::Ordering::SeqCst);
+    let (_, body) = fwd(&app, &token, login).await;
+    assert_eq!(body["captures"][0]["status"], "captured");
+    assert_eq!(state.sessions.values_for_key(&id).len(), 1);
 }
