@@ -1432,11 +1432,14 @@ fn a_protected_path_curl_would_read_is_refused() {
         "git@example.com:a/b.git",
         "HEAD@{1}",
         "/srv/a@b/x",
-        // A backslash in quotes is not an escaped quote (jq's `\(...)`).
-        r#""\(.name) \\ x""#,
+        // A backslash in quotes that is no escape `curl` knows (jq's `\(...)`).
+        r#""\(.name) x""#,
     ] {
         assert!(!hits(&p, &[arg]), "{arg}");
     }
+    // A name `curl` reads with an escape in it is refused, whatever it names.
+    assert!(hits(&["/srv/a\\b/key"], &[r#"f=@"/srv/a\\b/key""#]));
+    assert!(hits(&p, &[r#"f=@"/tmp/report\"2026.txt""#]));
     // A path that holds an `@` is read whole too.
     assert!(hits(&["/srv/a@b/key"], &["/srv/a@b/key"]));
     assert!(hits(&["/srv/a@b/key"], &["@/srv/a@b/key"]));

@@ -280,10 +280,10 @@ fn normalize(path: &str) -> Normalized<'_> {
 ///
 /// `None` when the argument cannot be read as paths within the limits (a
 /// candidate longer than [`MAX_CANDIDATE_BYTES`], or more than
-/// [`MAX_SUFFIXES`] separators), or holds a quoted name with an escaped
-/// quote in it (which `curl` reads as part of the name): the caller refuses
-/// it, because padding a protected path past a limit, or escaping it, must
-/// not get it unchecked.
+/// [`MAX_SUFFIXES`] separators), or holds a quoted name with an escape in it
+/// (`\"` or `\\`, which `curl` reads as one character of the name): the
+/// caller refuses it, because padding a protected path past a limit, or
+/// escaping it, must not get it unchecked.
 fn candidates(arg: &str) -> Option<Vec<&str>> {
     let seps: Vec<usize> = arg
         .char_indices()
@@ -321,11 +321,11 @@ fn candidates(arg: &str) -> Option<Vec<&str>> {
         let file = c.find(['@', '<']).map(|at| &c[at + 1..]);
         all.extend(file);
         for c in [Some(c), file].into_iter().flatten() {
-            // A quoted name ends at its quote only: `;` is in it then. One
-            // with an escaped quote (`\"`) ends at a later one, and the name it
-            // means is not a part of the argument: it is not read.
+            // A quoted name ends at its quote only: `;` is in it then. In
+            // one with an escape (`\"`, `\\`) `curl` reads a name that is not
+            // a part of the argument: it is not read.
             let (bare, ends) = match c.strip_prefix('"') {
-                Some(quoted) if quoted.contains("\\\"") => return None,
+                Some(quoted) if quoted.contains("\\\"") || quoted.contains("\\\\") => return None,
                 Some(quoted) => (quoted, &['"'][..]),
                 None => (c, &[';', '"'][..]),
             };
