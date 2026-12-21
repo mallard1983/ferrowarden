@@ -278,6 +278,9 @@ pub struct ExecOutcome {
     /// The SHA-384 of the definition a root read ran, as the host's helper
     /// gave it.
     pub definition_sha384: Option<[u8; super::frame::SHA384_LEN]>,
+    /// The index, from 0, of the rule's `prepare` command that ended the run
+    /// before the main command started: `exit` is then that command's.
+    pub failed_prepare: Option<u8>,
     pub duration: Duration,
     /// Bytes of the request sent to the wrapper.
     pub bytes_in: u64,
@@ -408,6 +411,7 @@ struct End {
     ended_cleanly: bool,
     bind_file_sha384: Option<[u8; super::frame::SHA384_LEN]>,
     definition_sha384: Option<[u8; super::frame::SHA384_LEN]>,
+    failed_prepare: Option<u8>,
 }
 
 /// The run's limit as the wrapper takes it: milliseconds, within what the
@@ -602,6 +606,7 @@ pub async fn run_guarded(
         ended_cleanly,
         bind_file_sha384,
         definition_sha384: raw.end.as_ref().and_then(|end| end.definition_sha384),
+        failed_prepare: raw.end.as_ref().and_then(|end| end.failed_prepare),
         duration: started.elapsed(),
         bytes_in: raw.bytes_sent,
         bytes_out,
@@ -978,7 +983,7 @@ fn take(frame: ResponseFrame, raw: &mut Raw, secrets: &ScrubSet) {
             ended_cleanly,
             bind_file_sha384,
             definition_sha384,
-            ..
+            failed_prepare,
         } => {
             raw.end = Some(End {
                 exit,
@@ -986,6 +991,7 @@ fn take(frame: ResponseFrame, raw: &mut Raw, secrets: &ScrubSet) {
                 ended_cleanly,
                 bind_file_sha384,
                 definition_sha384,
+                failed_prepare,
             })
         }
         ResponseFrame::Refused { reason, message } => {

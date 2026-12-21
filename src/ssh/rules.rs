@@ -61,7 +61,7 @@ pub use paths::{cwd_is_protected, parse_all as parse_protected, PathPattern};
 
 pub use compose::ComposeCall;
 pub use containers::ProtectedNames;
-use forbidden::{check_request, check_rule};
+use forbidden::{check_filled, check_request, check_rule};
 use lang::{tokenize, Tok};
 use paths::names_protected_path;
 
@@ -655,12 +655,17 @@ pub fn match_rule(
     if names_protected_or_written(target, argv) {
         return Err(Refusal::Protected);
     }
-    target
-        .rules
-        .iter()
-        .enumerate()
-        .find(|(_, rule)| rule.matches(argv, has_stdin))
-        .map(|(index, rule)| RuleMatch {
+    let mut none = Refusal::NoRule;
+    for (index, rule) in target.rules.iter().enumerate() {
+        if !rule.matches(argv, has_stdin) {
+            continue;
+        }
+        // Not this rule, but a later one may write the words out.
+        if let Err(why) = check_filled(&rule.pattern, argv) {
+            none = Refusal::Forbidden(why);
+            continue;
+        }
+        return Ok(RuleMatch {
             index,
             allow: rule.allow.clone(),
             kind: rule.kind,
@@ -670,8 +675,9 @@ pub fn match_rule(
             makes_bind_file: rule.makes_bind_file.clone(),
             compose: rule.compose.clone(),
             root_read: rule.root_read.clone(),
-        })
-        .ok_or(Refusal::NoRule)
+        });
+    }
+    Err(none)
 }
 
 #[cfg(test)]

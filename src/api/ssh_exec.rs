@@ -226,6 +226,11 @@ pub struct ExecResponse {
     /// that a later `bind_file` request is bound to.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bind_file_sha384: Option<String>,
+    /// The index, from 0, of the rule's `prepare` command that ended the run:
+    /// `exit_code` or `signal` is that command's, and the command of the
+    /// request was never started.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failed_prepare: Option<u8>,
 }
 
 impl From<ExecOutcome> for ExecResponse {
@@ -247,6 +252,7 @@ impl From<ExecOutcome> for ExecResponse {
             timed_out: o.timed_out,
             ended_cleanly: o.ended_cleanly,
             bind_file_sha384: o.bind_file_sha384.map(|h| crate::digest::hex(&h)),
+            failed_prepare: o.failed_prepare,
         }
     }
 }

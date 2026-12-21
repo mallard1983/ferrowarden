@@ -604,6 +604,27 @@ async fn what_a_timed_out_run_printed_is_returned_but_not_the_start_of_a_secret(
 }
 
 #[tokio::test]
+async fn the_prepare_command_that_ended_the_run_is_passed_on() {
+    for index in [None, Some(0), Some(2)] {
+        let server = serve(true, move |_req| {
+            Reply::frames(&[ResponseFrame::End {
+                exit: ExitStatus::Code(1),
+                timed_out: false,
+                ended_cleanly: true,
+                bind_file_sha384: None,
+                definition_sha384: None,
+                failed_prepare: index,
+            }])
+        })
+        .await;
+        let request = command(&["terraform", "plan"], b"");
+        let outcome = run_on(&server, request, &[], &opts(1 << 16)).await.unwrap();
+        assert_eq!(outcome.failed_prepare, index);
+        assert_eq!(outcome.exit, Some(ExitStatus::Code(1)));
+    }
+}
+
+#[tokio::test]
 async fn a_partial_secret_is_held_back_when_the_wrapper_reports_the_timeout() {
     let secret = random_secret();
     let started = format!("started\nkey=ok {}", &secret[..6]);
