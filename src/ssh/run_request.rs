@@ -5,7 +5,7 @@
 //! By the time a request is built, the rule has matched, the plan (if the
 //! rule has one) is bound, the approval gate has been passed and every value
 //! is fetched. This module only puts those together as the
-//! [`ExecRequest`] that [`super::exec::run`] sends, and says which values the
+//! [`ExecRequest`] that [`super::exec::run_guarded`] sends, and says which values the
 //! output is scrubbed of. It makes no connection and reads nothing from the
 //! vault, so it is tested without either.
 //!
@@ -67,7 +67,7 @@ pub struct RunInputs<'a> {
 /// The request to send, and every value of it that the output is scrubbed of:
 /// those of stdin and those substituted into the environment, in the forms
 /// [`super::exec::secrets_of`] takes. (The git key is added to them by
-/// [`super::exec::run`].) The values of `pin_env.set` are literals an
+/// [`super::exec::run_guarded`].) The values of `pin_env.set` are literals an
 /// operator wrote, not secrets.
 pub fn build(inputs: RunInputs<'_>) -> Result<(ExecRequest, Vec<Zeroizing<String>>), FerroError> {
     let RunInputs {

@@ -1005,3 +1005,273 @@ fn acl_write_malformed_or_unknown_tag_is_incomplete() {
         Err(Incomplete)
     );
 }
+
+// ---- the directories above a protected path ----
+
+#[test]
+fn leading_dirs_are_the_names_before_the_first_wildcard() {
+    let root = Path::new("/");
+    let of = |p: &str| leading_dirs(&pats(&[p])[0], root);
+    let paths = |list: &[&str]| list.iter().map(PathBuf::from).collect::<Vec<_>>();
+    assert_eq!(of("/srv/app/.env"), paths(&["/", "/srv", "/srv/app"]));
+    assert_eq!(of("/srv/app/**/.env"), paths(&["/", "/srv", "/srv/app"]));
+    assert_eq!(of("/home/*/.ssh/**"), paths(&["/", "/home"]));
+    assert_eq!(of("/a"), paths(&["/"]));
+    assert_eq!(of("/**/x"), paths(&["/"]));
+    let t = tempfile::tempdir().unwrap();
+    assert_eq!(
+        leading_dirs(&pats(&["/a/b"])[0], t.path()),
+        vec![t.path().to_path_buf(), t.path().join("a")]
+    );
+}
+
+#[test]
+fn a_directory_above_that_the_run_user_owns_lets_it_move_the_path() {
+    if is_root() {
+        return;
+    }
+    let me = sys::getuid();
+    let t = tempfile::tempdir().unwrap();
+    put(t.path(), "a/secret");
+    let secret = t.path().join("a/secret");
+    // The directories above are this user's.
+    assert_eq!(movable_by(std::slice::from_ref(&secret), &[], me), Ok(true));
+    // A pattern that matches nothing now: its leading directories count.
+    let gone = leading_dirs(&pats(&["/gone/**/.env"])[0], t.path());
+    assert_eq!(movable_by(&[], &gone, me), Ok(true));
+    // Root's all the way up.
+    assert_eq!(
+        movable_by(&[PathBuf::from("/etc/shadow")], &[], me),
+        Ok(false)
+    );
+    let roots = leading_dirs(&pats(&["/etc/ferrowarden-none/**/.env"])[0], Path::new("/"));
+    assert_eq!(movable_by(&[], &roots, me), Ok(false));
+    assert_eq!(movable_by(&[], &[], me), Ok(false));
+}
+
+#[test]
+fn a_directory_above_that_the_run_user_can_write_lets_it_move_the_path_unless_sticky() {
+    if is_root() {
+        return;
+    }
+    // Another uid, so only the modes decide (this process is the one that
+    // writes).
+    let other = sys::getuid().wrapping_add(1);
+    let t = tempfile::tempdir().unwrap();
+    put(t.path(), "a/secret");
+    put(t.path(), "s/f");
+    let secret = t.path().join("a/secret");
+    let in_sticky = t.path().join("s/f");
+    let a = t.path().join("a");
+    let s = t.path().join("s");
+    // `t` writable: the entry `a` can be renamed.
+    let writable = movable_by(std::slice::from_ref(&secret), &[], other);
+    mode(t.path(), 0o555);
+    mode(&a, 0o555);
+    let shut = movable_by(std::slice::from_ref(&secret), &[], other);
+    mode(&a, 0o755);
+    let open_a = movable_by(std::slice::from_ref(&secret), &[], other);
+    mode(&s, 0o1777);
+    let sticky = movable_by(std::slice::from_ref(&in_sticky), &[], other);
+    mode(&s, 0o777);
+    let not_sticky = movable_by(&[in_sticky], &[], other);
+    mode(t.path(), 0o755);
+    assert_eq!(writable, Ok(true));
+    assert_eq!(shut, Ok(false));
+    assert_eq!(open_a, Ok(true));
+    assert_eq!(sticky, Ok(false));
+    assert_eq!(not_sticky, Ok(true));
+}
+
+#[test]
+fn a_link_on_the_way_counts_by_its_name_and_where_it_leads() {
+    if is_root() {
+        return;
+    }
+    let other = sys::getuid().wrapping_add(1);
+    let t = tempfile::tempdir().unwrap();
+    let names = t.path().join("names");
+    let real = t.path().join("real");
+    fs::create_dir_all(real.join("d")).unwrap();
+    fs::create_dir(&names).unwrap();
+    fs::write(real.join("d/f"), b"x").unwrap();
+    symlink(real.join("d"), names.join("l")).unwrap();
+    let path = names.join("l/f");
+    // `names/l` leads to `real/d`, and neither it nor `names` can be
+    // written; `real`, above where it leads, can.
+    mode(&real.join("d"), 0o555);
+    mode(&names, 0o555);
+    mode(t.path(), 0o555);
+    let through = movable_by(std::slice::from_ref(&path), &[], other);
+    mode(&real, 0o555);
+    let neither = movable_by(std::slice::from_ref(&path), &[], other);
+    // The link's own directory, by name.
+    mode(&names, 0o755);
+    let by_name = movable_by(&[path], &[], other);
+    for d in [t.path().to_path_buf(), names, real.clone(), real.join("d")] {
+        mode(&d, 0o755);
+    }
+    assert_eq!(through, Ok(true));
+    assert_eq!(neither, Ok(false));
+    assert_eq!(by_name, Ok(true));
+}
+
+#[test]
+fn a_link_loop_above_a_pattern_is_not_a_way_there_but_its_names_still_count() {
+    if is_root() {
+        return;
+    }
+    let other = sys::getuid().wrapping_add(1);
+    let t = tempfile::tempdir().unwrap();
+    let lp = t.path().join("loop");
+    symlink(&lp, &lp).unwrap();
+    // `loop/.env` is protected: `loop` is a link to itself.
+    let leading = leading_dirs(&pats(&["/loop/.env"])[0], t.path());
+    assert_eq!(leading, vec![t.path().to_path_buf(), lp.clone()]);
+    // `t` can be written: the link can be renamed, by its name.
+    let writable = movable_by(&[], &leading, other);
+    mode(t.path(), 0o555);
+    // Nothing on the way can be changed, and the loop leads nowhere.
+    let shut = movable_by(&[], &leading, other);
+    mode(t.path(), 0o755);
+    assert_eq!(writable, Ok(true));
+    assert_eq!(shut, Ok(false));
+}
+
+#[test]
+fn a_link_of_the_run_users_own_in_a_sticky_directory_lets_it_move_the_path() {
+    if is_root() {
+        return;
+    }
+    let me = sys::getuid();
+    // `/tmp` is root's and sticky: an entry there is only its owner's to
+    // rename. A link of this user's there is its own, though it leads to a
+    // directory of root's.
+    let tmp = fs::metadata("/tmp").unwrap();
+    if tmp.uid() != 0 || tmp.mode() & 0o1777 != 0o1777 {
+        eprintln!("/tmp is not root's and sticky here; not tried");
+        return;
+    }
+    // A name of its own in `/tmp`, made free again for the link.
+    let link = tempfile::Builder::new()
+        .prefix("ferrowarden-test-")
+        .tempfile_in("/tmp")
+        .unwrap()
+        .into_temp_path()
+        .to_path_buf();
+    let _ = fs::remove_file(&link);
+    symlink("/etc", &link).unwrap();
+    let through = movable_by(&[link.join("passwd")], &[], me);
+    let leading = movable_by(&[], std::slice::from_ref(&link), me);
+    // Another user's link, as far as the check knows: not this one's to move.
+    let others = movable_by(&[link.join("passwd")], &[], me.wrapping_add(1));
+    fs::remove_file(&link).unwrap();
+    assert_eq!(through, Ok(true));
+    assert_eq!(leading, Ok(true));
+    assert_eq!(others, Ok(false));
+}
+
+#[test]
+fn a_link_in_the_middle_of_a_chain_counts() {
+    if is_root() {
+        return;
+    }
+    let other = sys::getuid().wrapping_add(1);
+    let t = tempfile::tempdir().unwrap();
+    let a = t.path().join("a");
+    let b = t.path().join("b");
+    let c = t.path().join("c");
+    for d in [&a, &b, &c] {
+        fs::create_dir(d).unwrap();
+    }
+    fs::write(c.join("f"), b"x").unwrap();
+    // `a/alias` leads to `b/bridge`, which leads to `c`. Only `b`, which the
+    // protected name never shows, can be written.
+    symlink(b.join("bridge"), a.join("alias")).unwrap();
+    symlink("../c", b.join("bridge")).unwrap();
+    let path = a.join("alias/f");
+    for d in [&a, &c, &t.path().to_path_buf()] {
+        mode(d, 0o555);
+    }
+    let bridge = movable_by(std::slice::from_ref(&path), &[], other);
+    let leading = movable_by(&[], &[a.join("alias")], other);
+    mode(&b, 0o555);
+    // No link on the way can be changed.
+    let shut = movable_by(std::slice::from_ref(&path), &[], other);
+    let shut_leading = movable_by(&[], &[a.join("alias")], other);
+    for d in [&a, &b, &c, &t.path().to_path_buf()] {
+        mode(d, 0o755);
+    }
+    assert_eq!(bridge, Ok(true));
+    assert_eq!(leading, Ok(true));
+    assert_eq!(shut, Ok(false));
+    assert_eq!(shut_leading, Ok(false));
+}
+
+#[test]
+fn a_sticky_leading_directory_with_an_entry_of_the_run_users_own_counts() {
+    if is_root() {
+        return;
+    }
+    let me = sys::getuid();
+    let tmp = fs::metadata("/tmp").unwrap();
+    if tmp.uid() != 0 || tmp.mode() & 0o1777 != 0o1777 {
+        eprintln!("/tmp is not root's and sticky here; not tried");
+        return;
+    }
+    // A name this user moved its protected directory to, in root's sticky
+    // `/tmp`, which a pattern names before its first wildcard.
+    let moved = tempfile::Builder::new()
+        .prefix("ferrowarden-test-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let owned = movable_by(&[], &[PathBuf::from("/tmp")], me);
+    // A sticky directory with entries, none of them the user's.
+    let other = me.wrapping_add(1);
+    let t = tempfile::tempdir().unwrap();
+    let s = t.path().join("s");
+    put(t.path(), "s/f");
+    mode(&s, 0o1777);
+    mode(t.path(), 0o555);
+    let none = movable_by(&[], std::slice::from_ref(&s), other);
+    mode(t.path(), 0o755);
+    drop(moved);
+    assert_eq!(owned, Ok(true));
+    assert_eq!(none, Ok(false));
+}
+
+#[test]
+fn a_literal_pattern_that_is_a_link_to_a_name_not_there_counts_where_it_leads() {
+    if is_root() {
+        return;
+    }
+    let other = sys::getuid().wrapping_add(1);
+    let t = tempfile::tempdir().unwrap();
+    let a = t.path().join("a");
+    let b = t.path().join("b");
+    fs::create_dir(&a).unwrap();
+    fs::create_dir(&b).unwrap();
+    // `/a/.env` leads to `b/.env`, which is not there: the pattern matches
+    // nothing. `b` can be written, so the name could be made there.
+    symlink(b.join(".env"), a.join(".env")).unwrap();
+    let dangling = pats(&["/a/.env"]);
+    // An ordinary name that is not there, beside it.
+    let absent = pats(&["/a/none"]);
+    let check = |p: &[Pattern]| {
+        let found = expansion(p, t.path()).unwrap();
+        assert!(found.paths.is_empty(), "the pattern must match nothing");
+        patterns_movable_by(p, &found.paths, &found.blocked, t.path(), other)
+    };
+    mode(&a, 0o555);
+    mode(t.path(), 0o555);
+    let open_b = check(&dangling);
+    let none = check(&absent);
+    mode(&b, 0o555);
+    let shut_b = check(&dangling);
+    for d in [&a, &b, &t.path().to_path_buf()] {
+        mode(d, 0o755);
+    }
+    assert_eq!(open_b, Ok(true));
+    assert_eq!(none, Ok(false));
+    assert_eq!(shut_b, Ok(false));
+}

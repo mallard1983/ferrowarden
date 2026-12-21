@@ -1,7 +1,7 @@
 //! The private `ssh-agent` of a run with a git key (#98, part 2d).
 //!
 //! After the `prepare` commands and just before the main command, the wrapper
-//! starts `ssh-agent -D -a <private dir>/agent.sock`, loads the key into it
+//! starts `ssh-agent -D -P '!*' -a <private dir>/agent.sock`, loads the key into it
 //! with `ssh-add -q -` (the key goes down a pipe the wrapper writes: never
 //! into a file, an argument, or the child's memory before `exec`), and gives
 //! the main command `SSH_AUTH_SOCK`. When the main command has ended, the
@@ -11,7 +11,10 @@
 //! Neither program is confined by Landlock: they are not the run's program,
 //! and the agent writes only its socket. Both have the filter of the run's
 //! processes ([`super::seccomp`]): the agent does what the main command asks of
-//! it, which can be to load a provider library. Both are started the way the run's
+//! it. It is never asked to load a provider library: `-P` with a pattern that
+//! matches no path ([`NO_PROVIDER`]) refuses every PKCS#11 and FIDO library a
+//! process of the run names, which `ssh-pkcs11-helper` would otherwise load
+//! outside the run's Landlock domain. Both are started the way the run's
 //! programs are: a cleared environment (`PATH` and `HOME` only), a session of
 //! their own (no controlling terminal to ask a passphrase on), no new
 //! privileges, no descriptor but 0 to 2, and stdout and stderr to
@@ -43,6 +46,21 @@ const SOCKET_WAIT: Duration = Duration::from_secs(5);
 const ADD_WAIT: Duration = Duration::from_secs(10);
 /// How often the waits look.
 const TICK: Duration = Duration::from_millis(10);
+/// The agent's `-P`, the pattern-list of the provider libraries it may load:
+/// `!*` refuses every path (OpenSSH 8.2 and later take `-P`).
+const NO_PROVIDER: &str = "!*";
+
+/// The agent's arguments: in the foreground, no provider library, listening
+/// on `socket`.
+pub(super) fn agent_args(socket: &Path) -> [&OsStr; 5] {
+    [
+        OsStr::new("-D"),
+        OsStr::new("-P"),
+        OsStr::new(NO_PROVIDER),
+        OsStr::new("-a"),
+        socket.as_os_str(),
+    ]
+}
 
 /// The agent could not be started or the key could not be loaded. Says
 /// nothing more: the caller's message is fixed.
@@ -192,12 +210,7 @@ impl Agent {
         let dir = run_dir.join(SOCKET_DIR);
         fresh_private_dir(&dir).map_err(|_| Failed)?;
         let socket = dir.join(SOCKET_FILE);
-        let mut cmd = command(
-            cfg,
-            &cfg.ssh_agent,
-            run_dir,
-            &[OsStr::new("-D"), OsStr::new("-a"), socket.as_os_str()],
-        );
+        let mut cmd = command(cfg, &cfg.ssh_agent, run_dir, &agent_args(&socket));
         cmd.stdin(Stdio::null());
         let mut agent = Agent {
             proc: Proc::start(&mut cmd)?,

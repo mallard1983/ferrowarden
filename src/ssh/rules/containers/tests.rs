@@ -92,7 +92,8 @@ fn the_lists_are_pinned() {
             "docker-compose"
         ]
     );
-    assert_eq!(GROUP_VERBS, ["compose", "container"]);
+    assert_eq!(GROUP_VERBS, ["compose", "container", "service"]);
+    assert_eq!(SHELL_VERBS, ["unshare", "runlabel"]);
     assert_eq!(
         ENTER_VERBS,
         ["exec", "attach", "cp", "export", "commit", "debug"]
@@ -394,6 +395,38 @@ fn run_and_create_may_not_share_a_protected_container_or_volume() {
         "docker create --name web -v data:/d alpine",
         "docker run -v /data alpine",
         "docker run alpine ls /",
+    ] {
+        assert_passes(line);
+    }
+}
+
+#[test]
+fn a_swarm_service_a_pod_and_podman_unshare_are_read_too() {
+    for line in [
+        "docker service create --mount type=volume,source=ferrowarden-keys,target=/d alpine",
+        "docker service create --name web --mount=src=vaultwarden-data,dst=/d alpine",
+        "docker service create -e A=b alpine ls --mount source=ferrowarden-keys,target=/d",
+        "docker service update --mount-add type=volume,source=ferrowarden-keys,target=/d web",
+        "docker service update --mount-add=src=vaultwarden-data,dst=/d web",
+        "docker -H unix:///x service create --mount source=vault,target=/d alpine",
+        "podman run --pod ferrowarden alpine sh",
+        "podman run --pod=vaultwarden-pod alpine sh",
+        "podman create --pod new:vault alpine",
+        "podman container run --pod ferrowarden alpine",
+        "podman unshare cat /home/u/.local/share/containers/x",
+        "podman unshare",
+        "podman --root /x unshare ls",
+        "podman runlabel install img",
+        "podman container runlabel run img",
+    ] {
+        assert_refused(line);
+    }
+    for line in [
+        "docker service create --mount type=volume,source=data,target=/d alpine",
+        "docker service update --mount-add src=data,dst=/d web",
+        "docker service ls",
+        "docker service logs web",
+        "podman run --pod web alpine sh",
     ] {
         assert_passes(line);
     }

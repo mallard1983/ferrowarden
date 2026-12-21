@@ -8,9 +8,11 @@
 //! This file depends on `std`, `zeroize` and `thiserror` only, and on nothing
 //! else in this crate, so the wrapper binary can `#[path]`-include the very
 //! same module and the two ends can never drift apart. The blocking functions
-//! ([`read_request`], [`ResponseReader`], [`ResponseWriter`]) are for the
-//! wrapper and for tests; [`ResponseDecoder`] is a push parser that async code
-//! feeds with whatever bytes arrive, with no runtime dependency.
+//! ([`read_request`], [`ResponseWriter`]) are for the wrapper;
+//! [`ResponseDecoder`] is a push parser that async code feeds with whatever
+//! bytes arrive, with no runtime dependency. The tests of both ends also have
+//! `write_request`, `Request::decode` and `ResponseReader`, which are built
+//! for tests only.
 //!
 //! # Wire format (version 1)
 //!
@@ -98,6 +100,7 @@
 // binary, so the lint is off for the file rather than for each item.
 #![allow(dead_code)]
 
+#[cfg(test)]
 use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -1347,6 +1350,7 @@ impl Request {
     }
 
     /// Parses a whole message held in memory. Bytes after it are an error.
+    #[cfg(test)]
     pub fn decode(bytes: &[u8], limits: &RequestLimits) -> Result<Request, FrameError> {
         let mut cursor = bytes;
         let req = read_request(&mut cursor, limits)?;
@@ -1578,6 +1582,7 @@ pub fn read_request<R: Read>(r: &mut R, limits: &RequestLimits) -> Result<Reques
 }
 
 /// Writes one request to a blocking stream.
+#[cfg(test)]
 pub fn write_request<W: Write>(w: &mut W, req: &Request) -> Result<(), FrameError> {
     let bytes = req.encode()?;
     w.write_all(&bytes)?;
@@ -2043,6 +2048,7 @@ impl ResponseDecoder {
     }
 
     /// True once the final frame has been returned.
+    #[cfg(test)]
     pub fn is_done(&self) -> bool {
         self.done
     }
@@ -2191,9 +2197,9 @@ impl ResponseDecoder {
     }
 }
 
-/// Reads response frames from a blocking stream: the client side in tests,
-/// and anything else that has a `Read`. It is [`ResponseDecoder`] driven by
-/// reads, so the two cannot disagree.
+/// Reads response frames from a blocking stream: the client side in tests.
+/// It is [`ResponseDecoder`] driven by reads, so the two cannot disagree.
+#[cfg(test)]
 pub struct ResponseReader<R: Read> {
     inner: R,
     decoder: ResponseDecoder,
@@ -2201,6 +2207,7 @@ pub struct ResponseReader<R: Read> {
     ended: bool,
 }
 
+#[cfg(test)]
 impl<R: Read> ResponseReader<R> {
     pub fn new(inner: R, output_ceiling: u64) -> Self {
         Self {

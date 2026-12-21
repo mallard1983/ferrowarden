@@ -17,7 +17,7 @@
 //! A program is recognised by its **base name** (`/usr/bin/docker` is
 //! `docker`): [`RUNTIMES`] and the group forms [`GROUP_VERBS`]
 //! (`docker compose`, `docker container`, `podman container`, `nerdctl
-//! compose`, ...). The global options before the verb are skipped, in any
+//! compose`, `docker service`, ...). The global options before the verb are skipped, in any
 //! order, with their values (`--opt value`, `--opt=value`, `-H value`,
 //! `-Hvalue`). Each runtime has a fixed table of the global options that take
 //! a value; boolean ones pass. **An option the table does not know before the
@@ -31,14 +31,21 @@
 //!   the container is the part before the `:` of the one that has one. For
 //!   `docker compose exec`, `cp`, `attach`, `export` and `commit` the operand
 //!   is a service name.
-//! * [`CREATE_VERBS`] (`run`, `create`, and `compose run`) make a new
-//!   container that can share a protected one. Every word after the verb is
-//!   read, so an option cannot hide behind another one's value: refused is
+//! * [`CREATE_VERBS`] (`run`, `create`, and `compose run`), and `service
+//!   create` and `service update` of Docker's swarm, make a new container
+//!   that can share a protected one. Every word after the verb is read, so an
+//!   option cannot hide behind another one's value: refused is
 //!   `--volumes-from X`, a `-v`/`--volume` whose source (the part before the
-//!   first `:`) or a `--mount` whose `source=` or `src=` names a protected
-//!   volume, and a [`NAMESPACE_OPTIONS`] value of `container:X` with a
-//!   protected X. `compose run SERVICE` is refused for a protected service,
-//!   since it starts a new container with that service's volumes.
+//!   first `:`) or a `--mount` or `--mount-add` whose `source=` or `src=`
+//!   names a protected volume, a [`NAMESPACE_OPTIONS`] value of
+//!   `container:X` with a protected X, and Podman's `--pod X` (the pod's
+//!   containers share namespaces) with a protected X. `compose run SERVICE`
+//!   is refused for a protected service, since it starts a new container with
+//!   that service's volumes.
+//! * [`SHELL_VERBS`] of Podman (`unshare`, `runlabel`), whatever follows:
+//!   `podman unshare CMD` runs a command in the user namespace of the run
+//!   user's rootless containers, where every one of their files is open, and
+//!   `runlabel` runs the command an image's label holds, on the host.
 //! * `nsenter` with any `-t` or `--target` (any form, abbreviations and
 //!   bundles included, and wherever it stands): Ferrowarden cannot map a PID
 //!   to a container, so it cannot tell which one is meant. The wrapper on the
@@ -77,7 +84,7 @@ use super::lang::Tok;
 /// Why a command is refused. Fixed text; never any of the request.
 pub type Reason = &'static str;
 
-const PROTECTED: Reason = "it would reach inside a protected container or its data (exec, attach, cp, export, commit or debug on one, run or create sharing its volumes or namespaces, nsenter), or it is a container runtime command line that cannot be read with certainty (an option the gate does not know before the verb)";
+const PROTECTED: Reason = "it would reach inside a protected container or its data (exec, attach, cp, export, commit or debug on one, run, create or a swarm service sharing its volumes, namespaces or pod, podman unshare or runlabel, nsenter), or it is a container runtime command line that cannot be read with certainty (an option the gate does not know before the verb)";
 
 /// Container runtimes and compose front ends, by base name.
 pub const RUNTIMES: &[&str] = &[
@@ -89,8 +96,14 @@ pub const RUNTIMES: &[&str] = &[
 ];
 
 /// The word after `docker`, `podman` or `nerdctl` that starts a group of
-/// verbs (`docker compose exec`, `podman container exec`).
-pub const GROUP_VERBS: &[&str] = &["compose", "container"];
+/// verbs (`docker compose exec`, `podman container exec`, `docker service
+/// create`).
+pub const GROUP_VERBS: &[&str] = &["compose", "container", "service"];
+
+/// Verbs of `podman` (and `podman container`) refused whatever follows: they
+/// run a command no rule looked at, with the rootless containers' files open
+/// (`unshare`) or as an image's label says (`runlabel`).
+pub const SHELL_VERBS: &[&str] = &["unshare", "runlabel"];
 
 /// Verbs that get inside a container (or, for `compose`, a service's).
 pub const ENTER_VERBS: &[&str] = &["exec", "attach", "cp", "export", "commit", "debug"];
@@ -819,6 +832,8 @@ fn create(cur: &mut Cursor<'_, '_>, names: &ProtectedNames) -> Walk<()> {
             let tracked = name == "volumes-from"
                 || name == "volume"
                 || name == "mount"
+                || name == "mount-add"
+                || name == "pod"
                 || NAMESPACE_OPTIONS.contains(&name);
             if !tracked {
                 continue;
@@ -829,7 +844,8 @@ fn create(cur: &mut Cursor<'_, '_>, names: &ProtectedNames) -> Walk<()> {
             let refused = match name {
                 "volumes-from" => protected(volume_source(value)),
                 "volume" => names.is_protected(volume_source(value)),
-                "mount" => mount_names_protected(value, names),
+                "mount" | "mount-add" => mount_names_protected(value, names),
+                "pod" => protected(value),
                 _ => value.strip_prefix("container:").is_some_and(protected),
             };
             if refused {
@@ -879,17 +895,18 @@ fn compose_run_service(cur: &mut Cursor<'_, '_>, names: &ProtectedNames) -> Walk
     Ok(())
 }
 
-/// Act on the verb of a container runtime. `grouped`: a group word
-/// (`compose`, `container`) was already taken.
+/// Act on the verb of a container runtime. `group`: the group word
+/// (`compose`, `container`, `service`) already taken, if any.
 fn dispatch(
     cur: &mut Cursor<'_, '_>,
     family: Family,
     name: &str,
     names: &ProtectedNames,
-    grouped: bool,
+    group: Option<&str>,
 ) -> Walk<()> {
     match name {
-        group if GROUP_VERBS.contains(&group) && !grouped && family != Family::Compose => {
+        g if GROUP_VERBS.contains(&g) && group.is_none() && family != Family::Compose => {
+            let group = g;
             let (opts, family) = if group == "compose" {
                 (&COMPOSE_GLOBALS, Family::Compose)
             } else {
@@ -903,8 +920,12 @@ fn dispatch(
             let Some(next) = next else {
                 return Ok(());
             };
-            dispatch(cur, family, next, names, true)
+            dispatch(cur, family, next, names, Some(group))
         }
+        // A swarm service is a container made with the options of `run`.
+        "create" | "update" if group == Some("service") => create(cur, names),
+        _ if group == Some("service") => Ok(()),
+        v if SHELL_VERBS.contains(&v) && family == Family::Podman => Err(Stop::Refuse),
         v if ENTER_VERBS.contains(&v) => enter(cur, v, names),
         "run" if family == Family::Compose => {
             // Two readings of the same words: every option, and the service.
@@ -964,7 +985,7 @@ fn check(args: &[Arg<'_>], names: &ProtectedNames) -> Result<(), Reason> {
             verb(&mut cur, globals(family))
         };
         taken.and_then(|v| match v {
-            Some(v) => dispatch(&mut cur, family, v, names, false),
+            Some(v) => dispatch(&mut cur, family, v, names, None),
             None => Ok(()),
         })
     };

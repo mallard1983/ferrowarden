@@ -179,7 +179,7 @@ async fn setup_waiting(wait_secs: u64) -> Setup {
             { "allow": "docker **", "stdin": true },
             { "allow": "cat **", "stdin": true },
             { "allow": "ls **", "kind": "read", "reads": ["/srv"] },
-            { "allow": "mysql **" },
+            { "allow": "dbtool **" },
             { "allow": "true" },
             { "allow": "terraform plan" },
             // Profiles: a read rule with a free item, a write rule, a read
@@ -944,7 +944,7 @@ async fn no_argument_reaches_the_event_whatever_it_holds() {
         json!({
             "target": "docker1-ro",
             "argv": [
-                "mysql",
+                "dbtool",
                 "--password",
                 bare,
                 "-H",
@@ -1320,7 +1320,7 @@ async fn the_decision_is_recorded_for_every_match_and_the_answer_is_always_the_s
         (
             "a write rule with no kind and no profile",
             "docker1-ro",
-            json!(["mysql", "x"]),
+            json!(["dbtool", "x"]),
             None,
             &s.token,
             true,

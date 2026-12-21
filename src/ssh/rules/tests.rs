@@ -2,11 +2,11 @@
 //! protected paths and `match_rule` as a whole.
 
 use super::forbidden::{
-    self, CONTAINER_RUNTIMES, CONTAINER_VERBS, EDITOR_PROGRAMS, FIND_ACTIONS, GIT_CODE_SUBCOMMANDS,
-    GIT_COMPANIONS, GIT_LONG_OPTIONS, GIT_REPOSITORY_OPTIONS, GIT_SUBCOMMAND_OPTIONS, INTERPRETERS,
-    INTERPRETER_PREFIXES, OPTION_RUNNERS, PRIVILEGE_PROGRAMS, PROGRAM_ARG_PROGRAMS,
-    RSYNC_LONG_OPTIONS, RUNNER_PREFIXES, RUNNER_PROGRAMS, SCP_SFTP_LETTERS, SHELLS,
-    TAR_LONG_OPTIONS, ZIP_LONG_OPTIONS,
+    self, COMMAND_LANGUAGE_PROGRAMS, CONTAINER_RUNTIMES, CONTAINER_VERBS, EDITOR_PROGRAMS,
+    FIND_ACTIONS, GIT_CODE_SUBCOMMANDS, GIT_COMPANIONS, GIT_LONG_OPTIONS, GIT_REPOSITORY_OPTIONS,
+    GIT_SUBCOMMAND_OPTIONS, INTERPRETERS, INTERPRETER_PREFIXES, OPTION_RUNNERS, PRIVILEGE_PROGRAMS,
+    PROGRAM_ARG_PROGRAMS, RSYNC_LONG_OPTIONS, RUNNER_PREFIXES, RUNNER_PROGRAMS, SCP_SFTP_LETTERS,
+    SFTP_BATCH_LETTERS, SHELLS, TAR_LONG_OPTIONS, ZIP_LONG_OPTIONS,
 };
 use super::lang::{self, Tok, MAX_ALLOW_BYTES, MAX_TOKENS};
 use super::paths::{self, PathPattern, MAX_PATTERNS, MAX_PATTERN_BYTES};
@@ -523,6 +523,9 @@ fn the_lists_are_what_the_documentation_says() {
             "valgrind",
             "bpftrace",
             "ld.so",
+            "at",
+            "batch",
+            "crontab",
         ]
     );
     assert_eq!(RUNNER_PREFIXES, ["ld-linux", "ld-musl"]);
@@ -550,12 +553,101 @@ fn the_lists_are_what_the_documentation_says() {
             &['H', 'M'],
             &["--host", "--machine"],
         ),
+        (
+            &["wget"],
+            &['e'],
+            &["--use-askpass", "--execute", "--config"],
+        ),
+        (
+            &["rpm"],
+            &['E', 'D'],
+            &[
+                "--eval",
+                "--define",
+                "--predefine",
+                "--macros",
+                "--rcfile",
+                "--load",
+                "--specfile",
+                "--pipe",
+            ],
+        ),
+        (&["nmap"], &[], &["--script", "--datadir", "--interactive"]),
+        (&["ssh-keygen"], &['D', 'w'], &[]),
+        (&["ssh-add"], &['s', 'S'], &[]),
     ];
     assert_eq!(OPTION_RUNNERS, option_runners);
     assert_eq!(PROGRAM_ARG_PROGRAMS, ["awk", "gawk", "mawk", "nawk", "sed"]);
     assert_eq!(
         EDITOR_PROGRAMS,
-        ["vi", "vim", "nvim", "view", "ex", "ed", "emacs", "less", "more", "man"]
+        [
+            "vi",
+            "vim",
+            "nvim",
+            "view",
+            "ex",
+            "ed",
+            "emacs",
+            "less",
+            "more",
+            "man",
+            "rvim",
+            "rview",
+            "vimdiff",
+            "gvim",
+            "vim.tiny",
+            "vim.basic",
+            "vim.nox",
+            "nano",
+            "pico",
+            "joe",
+            "jed",
+            "mg",
+            "micro",
+            "most",
+            "pg"
+        ]
+    );
+    assert_eq!(
+        COMMAND_LANGUAGE_PROGRAMS,
+        [
+            "psql",
+            "mysql",
+            "mariadb",
+            "mysqlsh",
+            "sqlite3",
+            "sqlite",
+            "mongo",
+            "mongosh",
+            "dc",
+            "bc",
+            "gnuplot",
+            "octave",
+            "octave-cli",
+            "jshell",
+            "ghc",
+            "ghci",
+            "runghc",
+            "runhaskell",
+            "ipython",
+            "ipython3",
+            "m4",
+            "ftp",
+            "pftp",
+            "tnftp",
+            "lftp",
+            "ncftp",
+            "smbclient",
+            "telnet",
+            "mail",
+            "mailx",
+            "s-nail",
+            "make",
+            "gmake",
+            "bmake",
+            "rpmbuild",
+            "rpmspec"
+        ]
     );
     let of_git: &[(&str, &[char], &[&str])] = &[
         ("clone", &['u'], &["--template"]),
@@ -613,6 +705,7 @@ fn the_lists_are_what_the_documentation_says() {
     );
     assert_eq!(RSYNC_LONG_OPTIONS, ["--rsh", "--rsync-path"]);
     assert_eq!(SCP_SFTP_LETTERS, ['S', 'o', 'F', 'D']);
+    assert_eq!(SFTP_BATCH_LETTERS, ['b']);
     assert_eq!(ZIP_LONG_OPTIONS, ["--unzip-command"]);
     assert_eq!(
         SHELLS,
@@ -630,7 +723,9 @@ fn the_lists_are_what_the_documentation_says() {
             "R",
             "osascript",
             "pwsh",
-            "powershell"
+            "powershell",
+            "julia",
+            "irb"
         ]
     );
     assert_eq!(
@@ -651,7 +746,10 @@ fn the_lists_are_what_the_documentation_says() {
             "runc", "crun"
         ]
     );
-    assert_eq!(CONTAINER_VERBS, ["exec", "attach", "debug", "cp"]);
+    assert_eq!(
+        CONTAINER_VERBS,
+        ["exec", "attach", "debug", "cp", "unshare", "runlabel"]
+    );
     assert_eq!(
         GIT_LONG_OPTIONS,
         [
@@ -729,6 +827,93 @@ fn editors_and_pagers_are_refused_as_programs() {
     for p in EDITOR_PROGRAMS {
         assert_refused_everywhere(p, &[]);
         assert_refused_everywhere(p, &["/etc/hosts"]);
+    }
+}
+
+#[test]
+fn programs_whose_commands_run_a_shell_are_refused_outright() {
+    for p in COMMAND_LANGUAGE_PROGRAMS {
+        assert_refused_everywhere(p, &[]);
+        assert_refused_everywhere(p, &["/srv/db"]);
+        assert_refused_everywhere(p, &["-c", "select 1"]);
+        let reason = forbidden::check_request(&argv(&[p, "x"]), false).unwrap_err();
+        assert!(reason.contains("shell command"), "{reason}");
+    }
+}
+
+#[test]
+fn programs_that_run_a_command_later_are_refused() {
+    for p in ["at", "batch", "crontab"] {
+        assert_refused_everywhere(p, &[]);
+        assert_refused_everywhere(p, &["-l"]);
+        assert_refused_everywhere(p, &["/srv/jobs"]);
+    }
+}
+
+#[test]
+fn wget_rpm_nmap_and_the_ssh_key_tools_with_an_option_that_runs_code_are_refused() {
+    for bad in [
+        "wget --use-askpass=/tmp/x https://h/",
+        "wget --use-a=/tmp/x https://h/",
+        "wget -e use_askpass=/tmp/x https://h/",
+        "wget -qe use_askpass=/tmp/x https://h/",
+        "wget --execute=use_askpass=/tmp/x https://h/",
+        "wget --config=/tmp/rc https://h/",
+        "rpm --eval x",
+        "rpm -E x",
+        "rpm -qa --define=x_y",
+        "rpm -D x -qa",
+        "rpm --predefine=x -qa",
+        "rpm --macros=/tmp/m -qa",
+        "rpm --rcfile=/tmp/r -qa",
+        "rpm --load=/tmp/m -qa",
+        "rpm -q --specfile /tmp/x.spec",
+        "rpm -qa --pipe=sh",
+        "nmap --script=/tmp/x.nse h",
+        "nmap --datadir=/tmp h",
+        "nmap --interactive",
+        "ssh-keygen -D /tmp/p.so",
+        "ssh-keygen -w /tmp/p.so -t ecdsa-sk",
+        "ssh-add -s /tmp/p.so",
+        "ssh-add -S /tmp/p.so",
+    ] {
+        assert_words_refused(bad);
+    }
+    for ok in [
+        "wget -q https://h/",
+        "wget --content-disposition https://h/",
+        "rpm -qa",
+        "rpm -qi bash",
+        "nmap -sT h",
+        "ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub",
+        "ssh-add -l",
+    ] {
+        assert_words_allowed(ok);
+    }
+}
+
+#[test]
+fn sftp_with_a_batch_file_or_stdin_is_refused() {
+    for bad in ["sftp -b /tmp/cmds h", "sftp -b - h", "sftp -qb /tmp/cmds h"] {
+        assert_words_refused(bad);
+    }
+    // Stdin is read as its commands, for a rule and for a request.
+    let mut with_stdin = spec("sftp h");
+    with_stdin.stdin = true;
+    assert!(Rule::compile(&with_stdin)
+        .expect_err("sftp with stdin")
+        .contains("never allows"));
+    assert!(forbidden::check_request(&argv(&["sftp", "h"]), true).is_err());
+    assert_words_allowed("sftp h:/srv/a /tmp/a");
+}
+
+#[test]
+fn julia_and_irb_run_only_a_script_path() {
+    for p in ["julia", "irb"] {
+        rule(&format!("{p} /opt/x"));
+        assert!(refused(&format!("{p} -e x")).contains("never allows"));
+        assert!(forbidden::check_request(&argv(&[p, "-e", "x"]), false).is_err());
+        assert!(forbidden::check_request(&argv(&[p, "/opt/x"]), false).is_ok());
     }
 }
 
@@ -901,7 +1086,7 @@ fn a_wildcard_does_not_choose_the_repository_of_git() {
     assert!(ok(&["git -C /srv/a log **"], "git -C /srv/a log -C"));
     assert!(ok(&["git rev-parse *"], "git rev-parse --git-dir"));
     // Another program's `-C` is nothing to this.
-    assert!(ok(&["make **"], "make -C /srv/a"));
+    assert!(ok(&["tar **"], "tar -C /srv/a"));
 }
 
 #[test]
@@ -1184,7 +1369,7 @@ fn find_with_an_action_that_runs_or_writes_is_refused() {
 }
 
 #[test]
-fn container_runtimes_with_exec_attach_debug_or_cp_are_refused() {
+fn container_runtimes_with_exec_attach_debug_cp_unshare_or_runlabel_are_refused() {
     for runtime in CONTAINER_RUNTIMES {
         for verb in CONTAINER_VERBS {
             let e = refused(&format!("{runtime} {verb} web sh"));
@@ -1202,10 +1387,14 @@ fn container_runtimes_with_exec_attach_debug_or_cp_are_refused() {
                 );
             }
             let t = target(&[&format!("{runtime} **")], &[]);
-            assert!(matches!(
-                match_rule(&t, &argv(&[runtime, verb]), false),
-                Err(Refusal::Forbidden(_))
-            ));
+            let got = match_rule(&t, &argv(&[runtime, verb]), false);
+            // The container gate comes first, and refuses Podman's
+            // `unshare` and `runlabel` itself.
+            if *runtime == "podman" && ["unshare", "runlabel"].contains(verb) {
+                assert!(matches!(got, Err(Refusal::ProtectedContainer)));
+            } else {
+                assert!(matches!(got, Err(Refusal::Forbidden(_))));
+            }
         }
         rule(&format!("{runtime} ps -a"));
         rule(&format!("{runtime} logs *"));
@@ -2154,18 +2343,18 @@ fn prepare_has_up_to_eight_literal_commands() {
     assert!(rule("ls").prepare.is_empty());
     let ok = Rule::compile(&with_prepare(
         "terraform plan",
-        &["terraform init -get=false", "make 'gen *'", "\"*\" x"],
+        &["terraform init -get=false", "mytool 'gen *'", "\"*\" x"],
     ))
     .unwrap();
     assert_eq!(ok.prepare.len(), 3);
     assert_eq!(ok.prepare[0].line, "terraform init -get=false");
     assert_eq!(ok.prepare[0].argv, ["terraform", "init", "-get=false"]);
     // Quotes are removed; a quoted `*` is a literal, as in `allow`.
-    assert_eq!(ok.prepare[1].argv, ["make", "gen *"]);
+    assert_eq!(ok.prepare[1].argv, ["mytool", "gen *"]);
     assert_eq!(ok.prepare[2].argv, ["*", "x"]);
     assert_eq!(
         ok.to_spec().prepare,
-        ["terraform init -get=false", "make 'gen *'", "\"*\" x"]
+        ["terraform init -get=false", "mytool 'gen *'", "\"*\" x"]
     );
 
     let eight: Vec<&str> = vec!["true"; 8];
@@ -2186,16 +2375,23 @@ fn prepare_has_up_to_eight_literal_commands() {
 
 #[test]
 fn a_prepare_command_has_no_wildcard_no_placeholder_and_a_valid_line() {
-    for line in ["make *", "make **", "make a * b"] {
+    for line in ["mytool *", "mytool **", "mytool a * b"] {
         let e = Rule::compile(&with_prepare("ls", &["true", line])).unwrap_err();
         assert!(
             e.starts_with("prepare[1] may not use a wildcard"),
             "{line}: {e}"
         );
     }
-    let e = Rule::compile(&with_prepare("ls", &["make {{vault:x}}"])).unwrap_err();
+    let e = Rule::compile(&with_prepare("ls", &["mytool {{vault:x}}"])).unwrap_err();
     assert!(e.starts_with("prepare[0] may not hold `{{`"), "{e}");
-    for line in ["", "   ", "* x", "make |", "make; id", "make 'unterminated"] {
+    for line in [
+        "",
+        "   ",
+        "* x",
+        "mytool |",
+        "mytool; id",
+        "mytool 'unterminated",
+    ] {
         let e = Rule::compile(&with_prepare("ls", &[line])).unwrap_err();
         assert!(e.starts_with("prepare[0]: "), "{line:?}: {e}");
     }
@@ -2227,7 +2423,7 @@ fn a_prepare_command_passes_the_fixed_lists_like_allow_does() {
         assert_eq!(kept.prepare.len(), 2);
     }
     // Other errors still fail a load.
-    assert!(Rule::compile_for_load(&with_prepare("ls", &["make *"])).is_err());
+    assert!(Rule::compile_for_load(&with_prepare("ls", &["mytool *"])).is_err());
     assert!(Rule::compile_for_load(&with_prepare("ls", &["true"; 9])).is_err());
     // A prepare stdin never opens a door that `allow` shut: a shell with no
     // `-c` is fine here as it is in an allow without stdin.
@@ -2277,7 +2473,7 @@ fn a_prepare_command_may_connect_only_in_the_one_terraform_init_form() {
         "terraform",
         "/usr/bin/terraform init -get=false -plugin-dir=/p",
         "tofu init -get=false -plugin-dir=/p",
-        "make init -get=false -plugin-dir=/p",
+        "mytool init -get=false -plugin-dir=/p",
         "terraform  init -GET=false -plugin-dir=/p",
     ] {
         assert!(!connects(no), "{no}");

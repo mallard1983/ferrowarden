@@ -80,9 +80,10 @@ fn cstring(path: &Path) -> Result<CString, Incomplete> {
 
 /// `faccessat(AT_FDCWD, path, mode, 0)`: whether this process may do `mode`
 /// to `path`. Never opens it (opening a FIFO blocks and opening a device has
-/// effects). "No" is `EACCES`, `EPERM`, or the path not being there
-/// (`ENOENT`, `ENOTDIR`, or `ELOOP` for a link that never ends: nothing can
-/// open those either); any other errno is [`Incomplete`].
+/// effects). "No" is `EACCES`, `EPERM`, the path not being there (`ENOENT`,
+/// `ENOTDIR`, or `ELOOP` for a link that never ends: nothing can open those
+/// either), or, for a write, a read-only file system (`EROFS`); any other
+/// errno is [`Incomplete`].
 fn may(path: &Path, mode: libc::c_int) -> Result<bool, Incomplete> {
     let c = cstring(path)?;
     // SAFETY: `c` is a NUL-terminated string that outlives the call, and
@@ -92,7 +93,9 @@ fn may(path: &Path, mode: libc::c_int) -> Result<bool, Incomplete> {
         return Ok(true);
     }
     match errno(&io::Error::last_os_error()) {
-        libc::EACCES | libc::EPERM | libc::ENOENT | libc::ENOTDIR | libc::ELOOP => Ok(false),
+        libc::EACCES | libc::EPERM | libc::ENOENT | libc::ENOTDIR | libc::ELOOP | libc::EROFS => {
+            Ok(false)
+        }
         _ => Err(Incomplete),
     }
 }
@@ -369,6 +372,272 @@ pub(super) fn first_owned_by(paths: &[PathBuf], uid: u32) -> Result<Option<usize
         }
     }
     Ok(None)
+}
+
+/// The directories a pattern names before its first wildcard, from `root`
+/// down: `/srv/app/.env` gives `/`, `/srv` and `/srv/app`, and
+/// `/home/*/.ssh/**` gives `/` and `/home`. They are above whatever the
+/// pattern matches, also when it matches nothing now because what it named
+/// was moved away. The last name of a pattern with no wildcard is the path
+/// itself, not a directory above it.
+pub(super) fn leading_dirs(pattern: &Pattern, root: &Path) -> Vec<PathBuf> {
+    let comps = pattern.comps();
+    let fixed = comps
+        .iter()
+        .take_while(|c| matches!(c, Comp::Lit(_)))
+        .count();
+    let above = if fixed == comps.len() {
+        fixed.saturating_sub(1)
+    } else {
+        fixed
+    };
+    let mut dir = root.to_path_buf();
+    let mut out = vec![dir.clone()];
+    for c in &comps[..above] {
+        if let Comp::Lit(name) = c {
+            dir.push(name);
+            out.push(dir.clone());
+        }
+    }
+    out
+}
+
+/// The path a pattern with no wildcard names, when its last name is a link:
+/// the link may lead to a name that is not there, so the pattern matches
+/// nothing, and the directories that name would be in are not above
+/// anything the expansion found. The run user could make the name there,
+/// and a later root read of the protected path would show what it wrote.
+/// [`movable_by`] walks such a path like one that was found. A name that is
+/// not there, or not a link, gives `None`; a lookup that fails otherwise is
+/// [`Incomplete`].
+pub(super) fn literal_link(pattern: &Pattern, root: &Path) -> Result<Option<PathBuf>, Incomplete> {
+    let mut path = root.to_path_buf();
+    for c in pattern.comps() {
+        match c {
+            Comp::Lit(name) => path.push(name),
+            Comp::One | Comp::Any => return Ok(None),
+        }
+    }
+    match std::fs::symlink_metadata(&path) {
+        Ok(md) if md.file_type().is_symlink() => Ok(Some(path)),
+        Ok(_) => Ok(None),
+        Err(e)
+            if matches!(
+                errno(&e),
+                libc::ENOENT | libc::ENOTDIR | libc::EACCES | libc::ELOOP
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(_) => Err(Incomplete),
+    }
+}
+
+/// [`movable_by`] for `patterns` expanded from `root`: the ways to the
+/// paths found (`paths`) and to the directories the walk could not enter
+/// (`blocked`), to a literal pattern that is a link ([`literal_link`]), and
+/// to the directories each pattern names before its first wildcard
+/// ([`leading_dirs`]).
+pub(super) fn patterns_movable_by(
+    patterns: &[Pattern],
+    paths: &[PathBuf],
+    blocked: &[PathBuf],
+    root: &Path,
+    uid: u32,
+) -> Result<bool, Incomplete> {
+    let mut ways: Vec<PathBuf> = paths.iter().chain(blocked).cloned().collect();
+    for p in patterns {
+        if let Some(link) = literal_link(p, root)? {
+            ways.push(link);
+        }
+    }
+    // Each directory once: many patterns share a leading directory (`/tmp`),
+    // and a sticky one is listed entry by entry.
+    ways.sort();
+    ways.dedup();
+    let leading: Vec<PathBuf> = patterns
+        .iter()
+        .flat_map(|p| leading_dirs(p, root))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    movable_by(&ways, &leading, uid)
+}
+
+/// The most links a lookup follows, as the kernel does (`MAXSYMLINKS`).
+/// More, and the path leads nowhere (`ELOOP`).
+const MAX_LINKS: usize = 40;
+
+/// How `uid`, the run user (this process), stands to the directory `dir`:
+/// `None` when it cannot rename or remove an entry of it (`dir` is not a
+/// directory, not there or out of reach, or it may not write to and search
+/// it), `Some(true)` when it can rename any entry (it owns `dir`, and an
+/// owner can change the mode, or `dir` is not sticky), `Some(false)` when
+/// `dir` is sticky and only the entries it owns are its to rename.
+fn rename_rights(dir: &Path, uid: u32) -> Result<Option<bool>, Incomplete> {
+    let md = match probe(dir)? {
+        Probe::Found(md) => md,
+        Probe::Gone | Probe::Denied => return Ok(None),
+    };
+    if !md.is_dir() {
+        return Ok(None);
+    }
+    if md.uid() == uid {
+        return Ok(Some(true));
+    }
+    if !may(dir, libc::W_OK | libc::X_OK)? {
+        return Ok(None);
+    }
+    Ok(Some(md.mode() & 0o1000 == 0))
+}
+
+/// Whether `uid` could rename or remove the entry `name` of the directory
+/// `dir`, or put one there. In a sticky directory that is so when the entry
+/// is its own, judged by the entry itself (`lstat`: a link of its own to a
+/// directory of root's is still its own to rename), or when there is no
+/// such entry (it could make one).
+fn entry_changeable(dir: &Path, name: &Path, uid: u32) -> Result<bool, Incomplete> {
+    match rename_rights(dir, uid)? {
+        None => Ok(false),
+        Some(true) => Ok(true),
+        Some(false) => match std::fs::symlink_metadata(dir.join(name)) {
+            Ok(md) => Ok(md.uid() == uid),
+            Err(e) if errno(&e) == libc::ENOENT => Ok(true),
+            Err(_) => Err(Incomplete),
+        },
+    }
+}
+
+/// Whether `uid` could change what `path` names, looking it up as the
+/// kernel does: one name at a time from `/`, each link read and its target
+/// looked up in turn (at most [`MAX_LINKS`]; more is a loop, which leads
+/// nowhere), the last name's link followed too. Every directory a name is
+/// looked up in counts, those reached through a link in the middle of a
+/// chain included: the run user could rename or remove that name, or put
+/// one there ([`entry_changeable`]). With `inside`, `path` is a directory
+/// and renaming any entry of it counts too (sticky: one the run user owns,
+/// [`owns_an_entry`]). A name that is not there, or out of the run
+/// user's reach, ends the walk: there is nothing beyond it to move.
+fn changeable_on_the_way(path: &Path, uid: u32, inside: bool) -> Result<bool, Incomplete> {
+    use std::collections::VecDeque;
+    use std::path::Component;
+    if !path.is_absolute() {
+        return Err(Incomplete);
+    }
+    let mut todo: VecDeque<OsString> = path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(n) => Some(n.to_os_string()),
+            Component::ParentDir => Some(OsString::from("..")),
+            _ => None,
+        })
+        .collect();
+    let mut dir = PathBuf::from("/");
+    let mut links = 0;
+    while let Some(name) = todo.pop_front() {
+        if name == ".." {
+            dir.pop();
+            continue;
+        }
+        if entry_changeable(&dir, Path::new(&name), uid)? {
+            return Ok(true);
+        }
+        let entry = dir.join(&name);
+        let md = match std::fs::symlink_metadata(&entry) {
+            Ok(md) => md,
+            Err(e) if matches!(errno(&e), libc::ENOENT | libc::ENOTDIR | libc::EACCES) => {
+                return Ok(false)
+            }
+            Err(_) => return Err(Incomplete),
+        };
+        if md.file_type().is_symlink() {
+            links += 1;
+            if links > MAX_LINKS {
+                return Ok(false);
+            }
+            let target = match std::fs::read_link(&entry) {
+                Ok(t) => t,
+                Err(e) if errno(&e) == libc::ENOENT => return Ok(false),
+                Err(_) => return Err(Incomplete),
+            };
+            if target.is_absolute() {
+                dir = PathBuf::from("/");
+            }
+            let mut ahead: Vec<OsString> = target
+                .components()
+                .filter_map(|c| match c {
+                    Component::Normal(n) => Some(n.to_os_string()),
+                    Component::ParentDir => Some(OsString::from("..")),
+                    _ => None,
+                })
+                .collect();
+            while let Some(n) = ahead.pop() {
+                todo.push_front(n);
+            }
+            continue;
+        }
+        if !md.is_dir() {
+            // A file: nothing is looked up in it.
+            return Ok(false);
+        }
+        dir = entry;
+    }
+    if !inside {
+        return Ok(false);
+    }
+    match rename_rights(&dir, uid)? {
+        None => Ok(false),
+        Some(true) => Ok(true),
+        Some(false) => owns_an_entry(&dir, uid),
+    }
+}
+
+/// Whether `uid` owns an entry of the sticky directory `dir`, by the entry
+/// itself (`lstat`): such an entry is its own to rename, and it may be a
+/// protected name moved away already. At most [`MAX_ENTRIES`] are looked
+/// at; a directory with more, or one that cannot be listed to its end, is
+/// [`Incomplete`].
+fn owns_an_entry(dir: &Path, uid: u32) -> Result<bool, Incomplete> {
+    let rd = std::fs::read_dir(dir).map_err(|_| Incomplete)?;
+    for (n, entry) in rd.enumerate() {
+        if n >= MAX_ENTRIES {
+            return Err(Incomplete);
+        }
+        let entry = entry.map_err(|_| Incomplete)?;
+        match std::fs::symlink_metadata(entry.path()) {
+            Ok(md) if md.uid() == uid => return Ok(true),
+            Ok(_) => {}
+            // Gone since it was listed.
+            Err(e) if errno(&e) == libc::ENOENT => {}
+            Err(_) => return Err(Incomplete),
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `uid` could move a protected path out of its name: it could
+/// rename or remove an entry on the way to one of `paths` (the paths the
+/// patterns match, and the directories the walk could not enter) or to one
+/// of `dirs` (the directories a pattern names before its first wildcard,
+/// [`leading_dirs`]), or any entry of one of `dirs`. A later root read
+/// would then show the file under its new name. The way is the kernel's
+/// lookup, links followed wherever they are ([`changeable_on_the_way`]).
+pub(super) fn movable_by(
+    paths: &[PathBuf],
+    dirs: &[PathBuf],
+    uid: u32,
+) -> Result<bool, Incomplete> {
+    for path in paths {
+        if changeable_on_the_way(path, uid, false)? {
+            return Ok(true);
+        }
+    }
+    for dir in dirs {
+        if changeable_on_the_way(dir, uid, true)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The IDs a rootless container of the run user acts as: its own uid and its

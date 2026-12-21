@@ -21,6 +21,15 @@
 //! therefore the pid 0: a process that names itself or its child by pid is
 //! refused too. The C libraries and Go pass 0 for a process's own limits.
 //!
+//! It also refuses, whole and with `ENOSYS` as a kernel built without them
+//! does, the calls that make or use what would outlive the run and that
+//! nothing removes: System V IPC (`shmget`, `shmat`, `shmctl`, `shmdt`,
+//! `semget`, `semop`, `semtimedop`, `semctl`, `msgget`, `msgsnd`, `msgrcv`,
+//! `msgctl`, and the `ipc` call that 32-bit x86 programs make them through),
+//! POSIX message queues (`mq_open` and the calls on a queue; Landlock does not
+//! hold them, they are not reached by a path) and the kernel's key store
+//! (`add_key`, `request_key`, `keyctl`).
+//!
 //! Everything else is allowed. The other calls that reach into a process of
 //! the same user ask for the right to trace it, which the kernel denies for a
 //! process outside the run (docs/ferrowarden-exec.md, "No change to a process
@@ -63,6 +72,9 @@ struct Abi {
     sched: [u32; 4],
     setpriority: u32,
     ioprio_set: u32,
+    /// The calls refused whole: System V IPC, POSIX message queues and the
+    /// key store.
+    whole: &'static [u32],
 }
 
 /// The architecture's own numbers, and those of its 32-bit programs (i386 and
@@ -83,6 +95,29 @@ const ABIS: [Abi; 2] = [
         ],
         setpriority: libc::SYS_setpriority as u32,
         ioprio_set: libc::SYS_ioprio_set as u32,
+        whole: &[
+            libc::SYS_shmget as u32,
+            libc::SYS_shmat as u32,
+            libc::SYS_shmctl as u32,
+            libc::SYS_shmdt as u32,
+            libc::SYS_semget as u32,
+            libc::SYS_semop as u32,
+            libc::SYS_semtimedop as u32,
+            libc::SYS_semctl as u32,
+            libc::SYS_msgget as u32,
+            libc::SYS_msgsnd as u32,
+            libc::SYS_msgrcv as u32,
+            libc::SYS_msgctl as u32,
+            libc::SYS_mq_open as u32,
+            libc::SYS_mq_unlink as u32,
+            libc::SYS_mq_timedsend as u32,
+            libc::SYS_mq_timedreceive as u32,
+            libc::SYS_mq_notify as u32,
+            libc::SYS_mq_getsetattr as u32,
+            libc::SYS_add_key as u32,
+            libc::SYS_request_key as u32,
+            libc::SYS_keyctl as u32,
+        ],
     },
     #[cfg(target_arch = "x86_64")]
     Abi {
@@ -91,6 +126,12 @@ const ABIS: [Abi; 2] = [
         sched: [156, 154, 351, 241],
         setpriority: 97,
         ioprio_set: 289,
+        // `ipc`, the mq calls, the key store, the System V calls of their own
+        // (Linux 5.1) and the 64-bit time forms.
+        whole: &[
+            117, 277, 278, 279, 280, 281, 282, 286, 287, 288, 393, 394, 395, 396, 397, 398, 399,
+            400, 401, 402, 418, 419, 420,
+        ],
     },
     #[cfg(target_arch = "aarch64")]
     Abi {
@@ -99,6 +140,12 @@ const ABIS: [Abi; 2] = [
         sched: [156, 154, 380, 241],
         setpriority: 97,
         ioprio_set: 314,
+        // The mq calls, the System V calls, the key store, `semtimedop` and
+        // the 64-bit time forms. (117 is the old ABI's `ipc`.)
+        whole: &[
+            117, 274, 275, 276, 277, 278, 279, 298, 299, 300, 301, 302, 303, 304, 305, 306, 307,
+            308, 309, 310, 311, 312, 418, 419, 420,
+        ],
     },
 ];
 
@@ -155,6 +202,9 @@ fn rules(abi: &Abi) -> Vec<sock_filter> {
             op(RETURN, ALLOW, 0, 0),
             op(RETURN, REFUSE, 0, 0),
         ]);
+    }
+    for &call in abi.whole {
+        out.extend([op(IF_EQ, call, 0, 1), op(RETURN, NOT_THERE, 0, 0)]);
     }
     out.push(op(RETURN, ALLOW, 0, 0));
     out

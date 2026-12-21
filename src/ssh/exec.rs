@@ -2,7 +2,7 @@
 //! `ferrowarden-exec` wrapper (docs/design/ssh-v0.5.0.md, "Getting secrets to
 //! the far side" and "Output"; the wire protocol is [`super::frame`]).
 //!
-//! `POST /v1/ssh/exec` calls [`run`] once the rules, the key's policy and the
+//! `POST /v1/ssh/exec` calls [`run_guarded`] once the rules, the key's policy and the
 //! approval gate have let a request through ([`crate::api::ssh_exec`]), with
 //! the request that [`super::run_request::build`] makes. It is tested against
 //! an in-process SSH server that plays the wrapper.
@@ -441,25 +441,6 @@ fn git_key_texts(key: Option<&[u8]>) -> Vec<Zeroizing<String>> {
     out
 }
 
-/// Run `request` on `target` as the user of `key`.
-///
-/// `secrets` is every value that was substituted into the request: it is
-/// removed from the output in every form the HTTP scrubber knows, together
-/// with the general credential patterns, before the output is cut to
-/// `opts.cap`.
-pub async fn run(
-    target: &Target,
-    key: &SshKeyMaterial,
-    request: ExecRequest,
-    secrets: &[Secret<'_>],
-    opts: &Options,
-) -> Result<ExecOutcome, ExecError> {
-    run_guarded(target, key, request, secrets, opts, &|| {
-        Box::pin(async { Ok(()) })
-    })
-    .await
-}
-
 /// What a caller checks once the connection is made and the wrapper has
 /// started, and before the first byte of the request (its credentials) is
 /// sent. An error ends the run: [`ExecError::Guard`].
@@ -470,9 +451,14 @@ pub type Guard<'a> = &'a (dyn Fn() -> GuardFuture<'a> + Sync);
 pub type GuardFuture<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), FerroError>> + Send + 'a>>;
 
-/// [`run`], with `guard` called at the last moment before the request is
-/// sent: after the connection, the channel and the wrapper's acknowledgement,
-/// which are the steps that can take time.
+/// Run `request` on `target` as the user of `key`, with `guard` called at the
+/// last moment before the request is sent: after the connection, the channel
+/// and the wrapper's acknowledgement, which are the steps that can take time.
+///
+/// `secrets` is every value that was substituted into the request: it is
+/// removed from the output in every form the HTTP scrubber knows, together
+/// with the general credential patterns, before the output is cut to
+/// `opts.cap`.
 pub async fn run_guarded(
     target: &Target,
     key: &SshKeyMaterial,
@@ -625,9 +611,10 @@ fn run_is_send(
     request: ExecRequest,
     secrets: &[Secret<'_>],
     opts: &Options,
+    guard: Guard<'_>,
 ) {
     fn assert_send<T: Send>(_: T) {}
-    assert_send(run(target, key, request, secrets, opts));
+    assert_send(run_guarded(target, key, request, secrets, opts, guard));
 }
 
 /// Open the channel, send the request and read the answer, within the

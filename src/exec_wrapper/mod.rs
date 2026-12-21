@@ -134,6 +134,8 @@ const MSG_PROTECTED_OPEN: &str = "the run user can open a protected path: make i
 #[cfg(target_os = "linux")]
 const MSG_PROTECTED_OWNED: &str = "the run user owns a protected path, or a directory above one that it cannot search now: an owner can change the mode, so make it owned by another user";
 #[cfg(target_os = "linux")]
+const MSG_PROTECTED_ABOVE: &str = "the run user owns or can write to a directory above a protected path, and could rename the protected file out of its name: chown every directory above it to root, writable by root alone";
+#[cfg(target_os = "linux")]
 const MSG_CONFINE_KERNEL: &str = "the kernel does not give ferrowarden-exec the Landlock scopes every run needs (Linux 6.12 or later, with Landlock enabled)";
 #[cfg(target_os = "linux")]
 const MSG_CONFINE_INCOMPLETE: &str =
@@ -179,9 +181,9 @@ mod linux {
         MSG_BAD_REQUEST, MSG_BIND_FILE_ARGV, MSG_BIND_FILE_CHANGED, MSG_BUSY, MSG_CHECK_INCOMPLETE,
         MSG_COMPOSE_UNAVAILABLE, MSG_CONFINE_INCOMPLETE, MSG_CONFINE_KERNEL, MSG_DAEMON_HOSTS,
         MSG_GIT_KEY, MSG_GIT_KEY_TIME, MSG_INSTALL_UNAVAILABLE, MSG_NOT_FOUND, MSG_NOT_LOGIN_SHELL,
-        MSG_NOT_PREPARED, MSG_NOT_PROTECTED, MSG_PROTECTED_OPEN, MSG_PROTECTED_OWNED,
-        MSG_PROTECTED_SUBIDS, MSG_READS_CHANGEABLE, MSG_READS_INCOMPLETE, MSG_READ_UNAVAILABLE,
-        MSG_RUNTIME_PROTECTED, MSG_RUNTIME_PROTECTED_HOST, MSG_RUNTIME_READ,
+        MSG_NOT_PREPARED, MSG_NOT_PROTECTED, MSG_PROTECTED_ABOVE, MSG_PROTECTED_OPEN,
+        MSG_PROTECTED_OWNED, MSG_PROTECTED_SUBIDS, MSG_READS_CHANGEABLE, MSG_READS_INCOMPLETE,
+        MSG_READ_UNAVAILABLE, MSG_RUNTIME_PROTECTED, MSG_RUNTIME_PROTECTED_HOST, MSG_RUNTIME_READ,
         MSG_RUNTIME_UNLISTABLE, MSG_RUN_DIR, MSG_STARTED_READABLE, MSG_SYSTEM_RC, MSG_UID0,
         MSG_UNSETTLED, MSG_USER_MANAGER,
     };
@@ -239,8 +241,9 @@ mod linux {
         pub output_ceiling: u64,
         /// For tests only: when set, the sweep touches only processes whose
         /// environment holds exactly this `NAME=value` entry, so a test can
-        /// never kill another process of the user running the tests. `main`
-        /// leaves it unset.
+        /// never kill another process of the user running the tests. The
+        /// binary has no such field.
+        #[cfg(test)]
         pub sweep_scope: Option<Vec<u8>>,
         /// The time allowed to read the request from stdin (see
         /// [`stdin_reader`]). Tests set a short one.
@@ -299,6 +302,7 @@ mod linux {
                 manager_proc_root: PathBuf::from("/proc"),
                 system_rc: PathBuf::from("/etc/ssh/sshrc"),
                 output_ceiling: DEFAULT_OUTPUT_CEILING,
+                #[cfg(test)]
                 sweep_scope: None,
                 request_read_limit: REQUEST_READ_LIMIT,
                 runtime_sockets: None,
@@ -558,6 +562,14 @@ mod linux {
             || owns(&found.blocked).map_err(|_| incomplete())?
         {
             return Err(refuse(MSG_PROTECTED_OWNED));
+        }
+        // Whether or not a runtime is reachable: a directory above a
+        // protected path that the run user owns or can write lets it rename
+        // the file out of its protected name, and a root read then shows it.
+        if protected::patterns_movable_by(patterns, &paths, &found.blocked, Path::new("/"), uid)
+            .map_err(|_| incomplete())?
+        {
+            return Err(refuse(MSG_PROTECTED_ABOVE));
         }
         if !runtimes.is_empty() {
             // Only the run user's own rootless runtime is left: its
@@ -1163,9 +1175,9 @@ mod linux {
         cwd: &'a [u8],
         program: &'a [u8],
         prepare_programs: &'a [Vec<u8>],
-        /// The main command's arguments, with a bind file's path replaced
-        /// (the request's own, when there is none).
-        /// The bind file fields as they came to before anything ran.
+        /// The main command's arguments (with a bind file's path replaced;
+        /// the request's own when there is none) and the bind file fields,
+        /// as they came to before anything ran.
         bound: &'a Bound,
         /// The target is a read target: the run is confined and has its home
         /// in the private directory.
@@ -1419,10 +1431,25 @@ mod linux {
         // Before any sweep, so that the sweep does not find it as a leftover
         // of the run. An agent that could not be reaped makes the run not
         // clean, as a program that could not be reaped does.
+        let had_agent = agent.is_some();
         let agent_gone = agent.is_none_or(|a| a.stop(cfg));
         let outcome = match result {
             Ok(o) => o,
-            Err(refusal) if !started_any => return Err(refusal),
+            Err(refusal) if !started_any && !had_agent => return Err(refusal),
+            // Nothing of the request ran, but the agent did: swept as after
+            // any run. The refusal stands when that leaves nothing behind;
+            // otherwise the run did not end cleanly, and is marked so.
+            Err(refusal) if !started_any => {
+                let clean = sweep::sweep(cfg, plan.uid, std::process::id());
+                if clean && agent_gone {
+                    return Err(refusal);
+                }
+                return Ok(Executed {
+                    outcome: not_started(),
+                    clean: false,
+                    failed_prepare: None,
+                });
+            }
             Err(_) => {
                 let clean = sweep::sweep(cfg, plan.uid, std::process::id());
                 return Ok(Executed {
