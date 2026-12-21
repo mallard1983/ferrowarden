@@ -837,6 +837,10 @@ docker compose down
 # "Importing a bundle of two CAs" in docs/tls.md).
 # A backup made with this page before v0.6.0 has all three in /backup: each is
 # taken from /backup-keys when it is there, and from /backup when it isn't.
+# The audit journal's place in the keys volume: `audit` (beside keys_file) unless you
+# set audit.journal_dir to another directory in it; then its path there. One outside
+# the volume is not in the backup: move it apart yourself before the start below.
+journal=audit
 for vol in vaultwarden-data ferrowarden-keys internal-pki; do
   from=/backup-keys
   if [ "$vol" = vaultwarden-data ] || sudo test ! -e "$from/${vol}.tar.gz"; then
@@ -847,12 +851,14 @@ for vol in vaultwarden-data ferrowarden-keys internal-pki; do
     continue
   fi
   docker volume create "ferrowarden_${vol}"
-  # Into a volume that is still there, the backup's journal would overwrite segments
-  # of the current one, of which the newest may not be archived yet: move it apart.
+  # A volume that is still there: its journal's newest segments may not be archived yet,
+  # so it is moved apart first; then the volume is emptied, so that nothing made after
+  # the backup (an SSH target, say) is left beside what the backup holds.
   if [ "$vol" = ferrowarden-keys ]; then
-    docker run --rm -v "ferrowarden_${vol}:/data" -v /backup-keys:/out alpine \
-      sh -c 'if [ -d /data/audit ]; then mv /data/audit "/out/audit-current-$(date +%Y%m%d%H%M%S)"; fi'
+    docker run --rm -e j="$journal" -v "ferrowarden_${vol}:/data" -v /backup-keys:/out alpine \
+      sh -c 'if [ -d "/data/$j" ]; then mv "/data/$j" "/out/audit-current-$(date +%Y%m%d%H%M%S)"; fi'
   fi
+  docker run --rm -v "ferrowarden_${vol}:/data" alpine find /data -mindepth 1 -delete
   docker run --rm -v "ferrowarden_${vol}:/data" -v "$from:/backup" alpine \
     tar xzpf "/backup/${vol}.tar.gz" --numeric-owner -C /data
 done
@@ -877,11 +883,9 @@ fi
 
 # The restored journal would give numbers again that the archive already has: keep it
 # apart, with the keys' backup, and let the next start make a new one (audit-archive.md,
-# "After a restore"). This is the default place, `audit` beside keys_file: if you set
-# audit.journal_dir, move that directory instead, wherever it is. Nothing is started
-# here: see below first.
-docker run --rm -v ferrowarden_ferrowarden-keys:/data -v /backup-keys:/out alpine \
-  sh -c 'if [ -d /data/audit ]; then mv /data/audit "/out/audit-restored-$(date +%Y%m%d%H%M%S)"; fi'
+# "After a restore"). Nothing is started here: see below first.
+docker run --rm -e j="$journal" -v ferrowarden_ferrowarden-keys:/data -v /backup-keys:/out alpine \
+  sh -c 'if [ -d "/data/$j" ]; then mv "/data/$j" "/out/audit-restored-$(date +%Y%m%d%H%M%S)"; fi'
 )
 ```
 
@@ -897,7 +901,7 @@ Start the stack under the same Compose project name as the backup. A different n
 
 - **Agent keys revoked since the backup work again**, and policies narrowed since then are wide again. Compare the keys with the `key_revoke` and `key_policy_change` records since the backup (the audit archive has them, or your event log), and revoke and narrow them again. If you can't tell, revoke every key and issue new ones.
 - **Approvers and local accounts removed since the backup are back**, with the authenticator secrets they had. Remove them again. An approver enrolled since then is gone.
-- **SSH targets** deleted or narrowed since then are back as they were, and the paths `write-file` has written since then are forgotten, so a command that reads one is no longer refused. Add them to the targets' `protected_paths`.
+- **SSH targets** deleted or narrowed since then are back as they were, with their rules: delete them again, and narrow them and their rules again. The paths `write-file` has written since then are forgotten, so a command that reads one is no longer refused: add them to the targets' `protected_paths`.
 - **`install_key.pk8`** replaced since the backup is the old one again: hosts that trust only the new key refuse its tickets. If you replaced it because somebody had a copy, don't use it again: delete it and let the next start make another (if you set `ssh.install_key_file`, Ferrowarden makes none: put a new key there yourself before you start), and put the new public key on the hosts.
 - **The audit journal** was moved to `/backup-keys` by the commands above, so the start made a new one ([why](audit-archive.md#after-a-restore)): `audit-restored-…` is the backup's, and `audit-current-…` the one the volume held, if it was still there. Keep both: segments that weren't archived yet are only there.
 
