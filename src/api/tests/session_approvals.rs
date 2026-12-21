@@ -368,11 +368,11 @@ async fn a_session_replaced_during_the_check_is_not_dropped_with_the_old_one() {
 }
 
 #[tokio::test]
-async fn a_new_session_records_the_item_ids_of_the_plan_that_was_sent() {
+async fn an_item_replaced_while_the_login_waited_is_not_sent_on_the_old_items_approval() {
     // The login waits for approval; meanwhile the item is replaced by another
-    // under the same name. The request is sent with the new item, so the
-    // session it captures is bound to the new item, not to the one that was
-    // approved.
+    // under the same name. The approval was for the item that was asked
+    // about: the new one is not sent on it, and no session is captured. A
+    // new request asks about the new item.
     let s = Arc::new(setup(|c| c.approval.wait_secs = 10).await);
     let waiting = {
         let s = s.clone();
@@ -393,8 +393,36 @@ async fn a_new_session_records_the_item_ids_of_the_plan_that_was_sent() {
     let (st, body) = s.approve(&open[0].id, Some(r#"{"minutes":15}"#)).await;
     assert_eq!(st, StatusCode::OK, "{body}");
     let (st, body) = waiting.await.unwrap();
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("is another vault item"),
+        "{body}"
+    );
+    assert_eq!(s.up.hits(), 0, "nothing was sent");
+    assert!(s.sessions().await.is_empty(), "no session was captured");
+    // The grant is for the old item: the request again is asked about anew.
+    let again = {
+        let s = s.clone();
+        tokio::spawn(async move { s.send(s.login("write_login")).await })
+    };
+    let mut open = Vec::new();
+    for _ in 0..100 {
+        open = s.pending();
+        if !open.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(open.len(), 1, "the new item is asked about");
+    let (st, body) = s.approve(&open[0].id, Some(r#"{"minutes":15}"#)).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let (st, body) = again.await.unwrap();
     assert_eq!(st, StatusCode::OK, "{body}");
     assert_eq!(body["captures"][0]["status"], "captured", "{body}");
+    // The session it captured is bound to the item that was approved and sent.
     let origin = crate::sessions::Origin::of(&reqwest::Url::parse(&s.up.base()).unwrap()).unwrap();
     let names: std::collections::BTreeSet<String> = ["pve_ticket".to_string()].into();
     let (_, sources) = s

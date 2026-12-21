@@ -68,6 +68,31 @@ fn line_endings_and_padding_do_not_matter() {
     assert!(parse("k", &t).is_ok());
 }
 
+/// The normalised copy of a key is written into one buffer of the original's
+/// length and never moves: a reallocation would leave an unwiped copy of the
+/// key in freed memory.
+#[test]
+fn the_normalised_key_is_one_buffer_that_never_grows() {
+    for text in [
+        "",
+        "a",
+        "\r\n",
+        "a\r\nb\r\n",
+        "\r\r\n\n",
+        "no line endings",
+        "x\ny\r\n",
+    ] {
+        let normal = normalized(text);
+        assert_eq!(*normal, text.replace("\r\n", "\n"));
+        assert_eq!(normal.capacity(), text.len(), "sized once, up front");
+    }
+    let key = generate(Algorithm::Ed25519);
+    let crlf = openssh(&key).replace('\n', "\r\n");
+    let normal = normalized(&crlf);
+    assert_eq!(*normal, openssh(&key));
+    assert_eq!(normal.capacity(), crlf.len());
+}
+
 #[test]
 fn a_passphrase_protected_key_is_refused_by_name() {
     let key = generate(Algorithm::Ed25519);

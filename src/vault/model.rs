@@ -97,8 +97,25 @@ impl ApprovalCap {
 
 /// Name of the reserved custom field that records which agent key created an
 /// item (docs/managed-credentials.md). A plain text field, written when
-/// Ferrowarden creates an item; shown like any other field.
+/// Ferrowarden creates an item. Not offered as a field (nor read as one):
+/// people see it in the vault.
 pub const CREATED_BY_FIELD: &str = "ferrowarden_created_by";
+
+/// Is a field (native) or data key (KV) named `name` one of Ferrowarden's own:
+/// a rotation's pending value and its record, the approval, reminder, window
+/// and redaction settings, the bindings or who created the item? Never offered
+/// as a `field:` placeholder, never read as one. One list for both backends.
+pub fn is_reserved_field_name(name: &str) -> bool {
+    is_next_field_name(name)
+        || is_rotation_field_name(name)
+        || is_approval_field_name(name)
+        || is_approval_max_field_name(name)
+        || crate::windows::is_windows_field_name(name)
+        || crate::redact::is_redact_field_name(name)
+        || super::rotation::is_rotation_reminder_field_name(name)
+        || name == BINDINGS_FIELD
+        || name == CREATED_BY_FIELD
+}
 
 /// Name of the reserved **hidden** custom field that holds the pending new
 /// password of a rotation that has started and not yet been committed or

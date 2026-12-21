@@ -382,10 +382,10 @@ fn the_built_in_keys_are_not_fields_and_neither_are_ferrowardens_own() {
         "ferrowarden_uris",
         "ferrowarden_created_by",
     ] {
-        assert!(is_reserved_key(key), "key {key:?}");
+        assert!(is_reserved_field_name(key), "key {key:?}");
     }
     for key in ["password", "api", "ferrowarden", "ferrowarden_other"] {
-        assert!(!is_reserved_key(key), "key {key:?}");
+        assert!(!is_reserved_field_name(key), "key {key:?}");
     }
 }
 
@@ -640,8 +640,8 @@ fn the_grant_cap_is_a_whole_number_and_anything_else_is_invalid() {
     assert!(!r.approval_required && !r.approval_invalid);
     // It is Ferrowarden's own key: never a field to offer, and the entry
     // carries it.
-    assert!(is_reserved_key("ferrowarden_approval_max_minutes"));
-    assert!(is_reserved_key(" Ferrowarden_Approval_Max_Minutes "));
+    assert!(is_reserved_field_name("ferrowarden_approval_max_minutes"));
+    assert!(is_reserved_field_name(" Ferrowarden_Approval_Max_Minutes "));
     let m = mapping_of(json!({"password": "p", "ferrowarden_approval_max_minutes": "5", "a": "1"}));
     assert_eq!(m.fields, ["a"]);
     let e = build_entry("kv_1", &r, &m, Utc::now());
@@ -683,8 +683,8 @@ fn the_windows_field_is_read_strictly_and_is_not_a_field() {
     // Ferrowarden's own: never one to offer, and the entry carries it.
     let r = reserved(&[("ferrowarden_windows", "02:00-05:00")]);
     assert!(!r.approval_required && !r.approval_invalid);
-    assert!(is_reserved_key("ferrowarden_windows"));
-    assert!(is_reserved_key(" Ferrowarden_Windows "));
+    assert!(is_reserved_field_name("ferrowarden_windows"));
+    assert!(is_reserved_field_name(" Ferrowarden_Windows "));
     let m = mapping_of(json!({"password": "p", "ferrowarden_windows": "02:00-05:00", "a": "1"}));
     assert_eq!(m.fields, ["a"]);
     let e = build_entry("kv_1", &r, &m, Utc::now());

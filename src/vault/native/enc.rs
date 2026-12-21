@@ -311,8 +311,9 @@ pub fn encrypt_str(key: &SymKey, plain: &str) -> Result<String, EncError> {
     encrypt(key, plain.as_bytes())
 }
 
-/// [`encrypt`] with the IV given: for known-answer tests. An IV must never be
-/// reused with a key, so nothing outside the tests calls this.
+/// [`encrypt`] with the IV given. [`encrypt`] calls it with a fresh random
+/// IV; the known-answer tests call it with fixed ones. An IV must never be
+/// reused with a key, so nothing else calls this.
 pub(crate) fn encrypt_with_iv(
     key: &SymKey,
     iv: [u8; IV_LEN],

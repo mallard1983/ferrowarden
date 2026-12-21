@@ -8,7 +8,7 @@ Ferrowarden starts locked regardless of mode. The vault must be unlocked before 
 
 ### File mode (`unlock_mode = "file"`)
 
-Ferrowarden reads the master password from the path specified in `unlock_file`, uses it to unlock the vault (Ferrowarden logs in with the API key, syncs, and derives the vault keys from it), zeroes the value from memory, and then begins serving.
+Ferrowarden reads the master password from the path specified in `unlock_file` (the password alone, on one line; line endings after it are removed, and a file with a second line of text stops the unlock with an error that says so), uses it to unlock the vault (Ferrowarden logs in with the API key, syncs, and derives the vault keys from it), zeroes the value from memory, and then begins serving.
 
 This all happens before the HTTP server starts accepting connections. If the unlock fails (wrong password, Vaultwarden unreachable, the API key rejected), Ferrowarden exits with an error. No requests are possible until the issue is corrected and the process is restarted.
 

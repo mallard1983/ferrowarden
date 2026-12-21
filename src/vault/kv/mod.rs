@@ -9,7 +9,8 @@
 //!   means Ferrowarden holds a token the server accepts ([`auth`]). It is
 //!   renewed by a background timer, replaced by a new AppRole login when it
 //!   cannot be renewed, and dropped by `lock()` (which revokes nothing). A graceful
-//!   stop revokes an AppRole token (`Vault::shutdown`).
+//!   stop revokes an AppRole token (`Vault::shutdown`), and so does a new login
+//!   for the token it replaces and for a new token it does not keep.
 //! - **Metadata, never values, between requests.** A sync lists the prefix
 //!   recursively and reads each secret's metadata and the names of its data
 //!   keys ([`map`] says why the keys are read and the values are not kept).
@@ -512,6 +513,27 @@ impl Inner {
         }
     }
 
+    /// Revoke an AppRole token this backend made and no longer uses: one a
+    /// new login made that the checks refused or that came too late, and one
+    /// a new login replaced. Best effort, in a task of its own with the
+    /// shutdown's time limit: nothing waits for it and no lock is held, and a
+    /// token that cannot be revoked runs out at the end of its lease.
+    fn revoke_unused(&self, token: Zeroizing<String>) {
+        let api = self.api.clone();
+        tokio::spawn(async move {
+            match tokio::time::timeout(SHUTDOWN_REVOKE_TIMEOUT, api.revoke_self(&token)).await {
+                Ok(Ok(())) => tracing::debug!("A KV token that is no longer used was revoked"),
+                Ok(Err(e)) => tracing::debug!(
+                    reason = ?e,
+                    "A KV token that is no longer used could not be revoked; it runs out at the end of its lease"
+                ),
+                Err(_) => tracing::debug!(
+                    "Revoking a KV token that is no longer used took too long; it runs out at the end of its lease"
+                ),
+            }
+        });
+    }
+
     /// Drop the token and the metadata. The caller holds the gate.
     async fn lock_inner(&self, cause: &'static str) {
         self.set_cause(cause);
@@ -539,32 +561,53 @@ impl Inner {
         // that is no longer KV 2, is not carried over by signing in again. A
         // check that failed for a reason that may pass (the server is busy)
         // can be tried again.
+        // A token that is not kept is revoked: it was made for nothing.
         match self.preflight(&session.token).await {
             Ok(()) => {}
             Err(FerroError::Config(why)) => {
                 tracing::warn!("A new KV token was refused: {why}");
+                self.revoke_unused(session.token);
                 return Err(LoginError::Rejected);
             }
-            Err(_) => return Err(LoginError::Unavailable),
+            Err(_) => {
+                self.revoke_unused(session.token);
+                return Err(LoginError::Unavailable);
+            }
         }
         // Install it only if nothing was locked or unlocked while it was
         // being made: a token that arrives after `lock()`, or after a newer
         // unlock, must not bring a locked backend back.
         let token = session.token.clone();
-        {
+        let replaced = {
             let mut current = lock(&self.session);
             match &*current {
                 Some(s)
                     if s.token.as_str() == failed
                         && self.generation.load(Ordering::SeqCst) == generation =>
                 {
-                    *current = Some(session);
+                    let old = current.replace(session).map(|s| s.token);
                     self.generation.fetch_add(1, Ordering::SeqCst);
+                    old
                 }
-                // A newer session is in place: it is the answer.
-                Some(s) => return Ok(s.token.clone()),
-                None => return Err(LoginError::Rejected),
+                // A newer session is in place: it is the answer, and the
+                // token made here is not used.
+                Some(s) => {
+                    let newer = s.token.clone();
+                    drop(current);
+                    self.revoke_unused(session.token);
+                    return Ok(newer);
+                }
+                None => {
+                    drop(current);
+                    self.revoke_unused(session.token);
+                    return Err(LoginError::Rejected);
+                }
             }
+        };
+        // The token it replaces is not used again: revoked too (the server may
+        // have ended it already, and then the revocation fails, which is fine).
+        if let Some(old) = replaced {
+            self.revoke_unused(old);
         }
         self.wake.notify_one();
         tracing::info!("Signed in to the KV store again");
@@ -1038,7 +1081,7 @@ impl Inner {
         id: &str,
         label: &str,
         ssh_key: bool,
-    ) -> FerroResult<(BTreeMap<String, Value>, Settings)> {
+    ) -> FerroResult<(BTreeMap<String, Value>, ItemAccess)> {
         let (name, served_ssh) = match &*self.state.read().await {
             State::Locked => return Err(FerroError::VaultLocked),
             State::Unlocked(u) => (
@@ -1104,7 +1147,7 @@ impl Inner {
         match values.remove(&key) {
             Some(Value::Text(text)) if !text.trim().is_empty() => Ok(ValueRead {
                 value: text,
-                access: item_access(access),
+                access,
             }),
             _ => Err(not_found()),
         }
@@ -1132,7 +1175,7 @@ impl Inner {
         path: &str,
         live: Option<BTreeMap<String, String>>,
         ssh_key: bool,
-    ) -> FerroResult<Settings> {
+    ) -> FerroResult<ItemAccess> {
         let live = match live {
             Some(live) => live,
             None => {
@@ -1190,16 +1233,6 @@ impl Inner {
         }
     }
 }
-
-/// The approval setting [`Inner::read_values_live`] found, as a value read
-/// carries it.
-fn item_access(access: Settings) -> ItemAccess {
-    access
-}
-
-/// What a read of a secret's metadata says about using it: whether a person
-/// has to approve it, the longest grant, and the windows it may be used in.
-type Settings = ItemAccess;
 
 /// Why one secret could not be turned into a credential.
 enum Skip {
@@ -1492,7 +1525,6 @@ impl Vault for KvVault {
             Builtin::Card(_) | Builtin::Next => return Err(not_found()),
         };
         let (mut values, access) = self.inner.read_values_live(id, label, false).await?;
-        let access = item_access(access);
         let shape: BTreeMap<String, Shape> =
             values.iter().map(|(k, v)| (k.clone(), v.shape())).collect();
         let mapping = map::resolve_mapping(&shape);
@@ -1529,7 +1561,7 @@ impl Vault for KvVault {
         let not_found = || FerroError::CredentialNotFound(label.to_string());
         // Ferrowarden's own keys are never a field to read: the same answer as
         // for a key the secret does not have, before anything is read.
-        if map::is_reserved_key(field) {
+        if crate::vault::model::is_reserved_field_name(field) {
             return Err(not_found());
         }
         let (mut values, access) = self.inner.read_values_live(id, label, false).await?;
@@ -1545,7 +1577,7 @@ impl Vault for KvVault {
         match values.remove(field) {
             Some(Value::Text(text)) => Ok(ValueRead {
                 value: text,
-                access: item_access(access),
+                access,
             }),
             _ => Err(not_found()),
         }

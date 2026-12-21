@@ -5,8 +5,8 @@
 //!
 //! The HTTP client is locked down: no proxy (vault traffic must never go
 //! through `HTTP(S)_PROXY`), no redirects, timeouts, a cap on every response
-//! body, the public roots plus the operator's CA, and certificate
-//! verification that is never switched off. Response bodies are never
+//! body, the public roots or, when `vault.ca_file` is set, that CA alone, and
+//! certificate verification that is never switched off. Response bodies are never
 //! logged; an error carries a fixed category and nothing from the server.
 
 use std::time::{Duration, Instant};

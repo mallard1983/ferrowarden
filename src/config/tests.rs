@@ -330,6 +330,45 @@ fn isolated_base_vars() -> Vec<(&'static str, String)> {
     ]
 }
 
+/// A metrics token with the listener off is refused, as a notifier's token
+/// without its URL is: somebody meant the metrics to be on. The message names
+/// the variable, never the token.
+#[test]
+fn a_metrics_token_without_metrics_bind_stops_the_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vars = isolated_base_vars();
+    vars.push(("FERROWARDEN_ADMIN_KEY", crate::test_values::random_secret()));
+    for name in [
+        "FERROWARDEN_METRICS_TOKEN",
+        "FERROWARDEN_METRICS_TOKEN_FILE",
+    ] {
+        let mut with = vars.clone();
+        with.push((name, crate::test_values::random_secret()));
+        let err = load_isolated(dir.path(), &with).unwrap_err().to_string();
+        assert!(
+            err.contains(&format!("{name} is set but metrics.bind is not")),
+            "the message names the variable and the setting"
+        );
+        assert!(
+            !err.contains(&with.last().unwrap().1),
+            "no token in the message"
+        );
+    }
+    // With the listener on it is the listener's token.
+    let mut on = vars.clone();
+    on.push(("FERROWARDEN_METRICS__BIND", "127.0.0.1:9095".to_string()));
+    on.push((
+        "FERROWARDEN_METRICS_TOKEN",
+        crate::test_values::random_secret(),
+    ));
+    assert_eq!(
+        load_isolated(dir.path(), &on).unwrap().metrics.auth(),
+        MetricsAuth::Token
+    );
+    // Neither: the listener is off, and that is all.
+    assert!(load_isolated(dir.path(), &vars).is_ok());
+}
+
 #[test]
 fn the_admin_key_file_is_read_without_touching_the_environment() {
     let key = crate::test_values::random_secret();

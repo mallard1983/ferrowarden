@@ -512,7 +512,7 @@ impl UiState {
     ) -> Reply {
         let now = self.now();
         let Some(pending_id) = cookie_value(headers, PENDING_COOKIE) else {
-            return self.pending_gone(&PendingCheck::Missing);
+            return self.pending_gone();
         };
         let (providers, hint) = {
             let mut slot = lock(&self.pending);
@@ -520,7 +520,7 @@ impl UiState {
                 // A KV sign-in has one second factor: the authenticator app.
                 Ok(p) if p.is_kv() => (vec![Provider::Authenticator], None),
                 Ok(p) => (p.providers().to_vec(), p.email_hint().map(str::to_string)),
-                Err(check) => return self.pending_gone(&check),
+                Err(_) => return self.pending_gone(),
             }
         };
         let selected = selected
@@ -566,7 +566,7 @@ impl UiState {
     /// The pending login is gone, expired or belongs to another address: back
     /// to the password form with a fixed message. (The slot itself is left
     /// alone for a wrong-address request.)
-    fn pending_gone(&self, _check: &PendingCheck) -> Reply {
+    fn pending_gone(&self) -> Reply {
         Reply::redirect("/ui/login?m=expired").clear(PENDING_COOKIE)
     }
 
@@ -1381,7 +1381,7 @@ pub async fn twofa_post(
         Ok(false) => {
             return ui.back_to_login(StatusCode::BAD_REQUEST, "Bad request", MSG_BAD_REQUEST)
         }
-        Err(check) => return ui.pending_gone(&check),
+        Err(_) => return ui.pending_gone(),
     }
 
     match action.as_ref().map(|a| a.as_str()) {
@@ -1415,7 +1415,7 @@ async fn send_email(
     let begun = lock(&ui.pending).begin_email_send(pending_id, ip, ui.now());
     let (hash, email) =
         match begun {
-            Err(check) => return ui.pending_gone(&check),
+            Err(_) => return ui.pending_gone(),
             Ok(None) => return ui.twofa_page(
                 ctx,
                 headers,
@@ -1514,7 +1514,7 @@ async fn verify_code(
     let begun = lock(&ui.pending).begin_code_attempt(pending_id, ip, ui.now());
     let (hash, email) = match begun {
         Ok(pair) => pair,
-        Err(check) => return ui.pending_gone(&check),
+        Err(_) => return ui.pending_gone(),
     };
 
     let result = ui.vw.token(&email, &hash, Some((provider, &code))).await;
@@ -2007,7 +2007,7 @@ async fn kv_verify_code(
                 None,
             );
         }
-        Err(check) => return ui.pending_gone(&check),
+        Err(_) => return ui.pending_gone(),
     };
     // The in-flight mark ends with every outcome, and also when this request
     // is dropped before one.

@@ -78,7 +78,7 @@
 {% for g in grants %}
 <tr class="card-row">
 <th scope="row">{{ g.key_name }}</th>
-<td data-label="Credentials">{% for c in g.credentials %}<code>{{ c }}</code> {% endfor %}</td>
+<td data-label="Credentials">{% for c in g.credentials %}<code>{{ c.name }}</code> <span class="muted">(item <code>{{ c.item_id }}</code>)</span> {% endfor %}</td>
 <td data-label="Target">{{ g.target }}</td>
 <td data-label="Approved by">{{ g.approver }}</td>
 <td data-label="Starts">{% if g.not_before.is_empty() %}<span class="muted">at once</span>{% else %}{{ g.not_before }}{% endif %}</td>

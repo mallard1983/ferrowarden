@@ -42,6 +42,15 @@ fn req(items: &[&str]) -> Required {
         .collect()
 }
 
+/// The vault item ids the tests give their item names: `id-NAME`, the same
+/// item for the same name unless a test says otherwise.
+fn ids_of(items: &[&str]) -> BTreeMap<String, String> {
+    items
+        .iter()
+        .map(|i| ((*i).to_string(), format!("id-{i}")))
+        .collect()
+}
+
 struct Ask {
     key_id: String,
     origin: Origin,
@@ -62,6 +71,19 @@ impl Ask {
         cfg: &ApprovalConfig,
         now: DateTime<Utc>,
     ) -> Check {
+        self.check_items(store, &ids_of(items), cfg, now)
+    }
+
+    /// [`check`](Self::check) of the items `ids` names, each the vault item
+    /// it is mapped to.
+    fn check_items(
+        &self,
+        store: &Arc<ApprovalStore>,
+        ids: &BTreeMap<String, String>,
+        cfg: &ApprovalConfig,
+        now: DateTime<Utc>,
+    ) -> Check {
+        let items: Vec<&str> = ids.keys().map(String::as_str).collect();
         let ask = AskFor {
             key_id: &self.key_id,
             // A request that authenticated just now.
@@ -71,10 +93,13 @@ impl Ask {
             method: "GET",
             url: "https://pve.example.com:8006/api2/json/nodes?secret=1",
             request_id: "req-1",
-            limits: &Limits::default(),
+            limits: &Limits {
+                ids: ids.clone(),
+                ..Limits::default()
+            },
         };
         store
-            .check(&ask, &req(items), cfg, now, &crate::approvals::quiet)
+            .check(&ask, &req(&items), cfg, now, &crate::approvals::quiet)
             .unwrap()
     }
 }
@@ -83,15 +108,28 @@ fn store() -> Arc<ApprovalStore> {
     Arc::new(ApprovalStore::default())
 }
 
+/// Did the check that answered `view` open it just now? It did if it
+/// announced it ([`quiet`] notes that): every approval is announced once.
+fn created(view: &PendingView) -> bool {
+    take_opened(&view.id).is_some()
+}
+
+/// Is `c` a hold on an approval, and did the check open it just now (`new`)
+/// or find it open?
+fn waits<G>(c: Check<G>, new: bool) -> bool {
+    matches!(&c, Check::Wait { view, .. } if created(view) == new)
+}
+
 fn pending_id<G>(c: Check<G>) -> (String, bool, Option<WaiterGuard>) {
     match c {
-        Check::Wait {
-            view,
-            created,
-            guard,
-            ..
-        } => (view.id, created, Some(guard)),
-        Check::Pending { view, created, .. } => (view.id, created, None),
+        Check::Wait { view, guard, .. } => {
+            let created = created(&view);
+            (view.id, created, Some(guard))
+        }
+        Check::Pending { view } => {
+            let created = created(&view);
+            (view.id, created, None)
+        }
         Check::Granted(_) => panic!("granted"),
         Check::NotYet { .. } => panic!("not yet"),
         Check::Denied => panic!("denied"),
@@ -216,6 +254,88 @@ fn ids_are_long_random_and_url_safe() {
 
 // ── Grants, denials and reuse ─────────────────────────────────────────────────
 
+/// A grant covers the vault item it was given for, under its name: the item
+/// deleted and another one made under the same name is not covered, and is
+/// asked about anew (on an approval of its own: the open one for the old item
+/// is not reused). The same item still is, and the grant says which it is.
+#[test]
+fn a_grant_covers_the_vault_item_and_not_another_item_of_the_same_name() {
+    let s = store();
+    let a = Ask::new("k1", "https://pve.example.com:8006/x");
+    let old: BTreeMap<String, String> = [("deploy".to_string(), "item-old".to_string())].into();
+    let new: BTreeMap<String, String> = [("deploy".to_string(), "item-new".to_string())].into();
+    let (id, created, _g) = pending_id(a.check_items(&s, &old, &cfg(), t0()));
+    assert!(created);
+    let grant = approve(&s, &id, 480, t0());
+    assert_eq!(grant.items, ["deploy"]);
+    assert_eq!(grant.item_ids, ["item-old"]);
+    assert_eq!(grant.to_json()["item_ids"], serde_json::json!(["item-old"]));
+
+    // The same item: covered.
+    assert!(matches!(
+        a.check_items(&s, &old, &cfg(), t0() + secs(60)),
+        Check::Granted(_)
+    ));
+    let required = req(&["deploy"]);
+    assert!(s
+        .grants_covering(
+            "k1",
+            &Scope::Http(a.origin.clone()),
+            (&required, &old),
+            t0() + secs(60)
+        )
+        .is_some());
+    // Another item under the name: not covered, a new approval is opened.
+    let (other, created, _g2) = pending_id(a.check_items(&s, &new, &cfg(), t0() + secs(60)));
+    assert!(created, "a new prompt goes out for the new item");
+    assert_ne!(other, id);
+    assert!(s
+        .grants_covering(
+            "k1",
+            &Scope::Http(a.origin.clone()),
+            (&required, &new),
+            t0() + secs(60)
+        )
+        .is_none());
+    // The same new item again reuses its own approval, and the old item is
+    // still covered.
+    let (again, created, _g3) = pending_id(a.check_items(&s, &new, &cfg(), t0() + secs(61)));
+    assert_eq!(again, other);
+    assert!(!created);
+    assert!(matches!(
+        a.check_items(&s, &old, &cfg(), t0() + secs(62)),
+        Check::Granted(_)
+    ));
+    // Approving the new one covers the new item.
+    let second = approve(&s, &other, 30, t0() + secs(63));
+    assert_eq!(second.item_ids, ["item-new"]);
+    assert!(matches!(
+        a.check_items(&s, &new, &cfg(), t0() + secs(64)),
+        Check::Granted(_)
+    ));
+}
+
+/// A request whose item has no known vault item is refused, not asked about:
+/// nothing could be approved for it.
+#[test]
+fn an_item_without_a_vault_item_id_is_not_checked_against_any_grant() {
+    let s = store();
+    let o = origin("https://pve.example.com:8006/x");
+    let ask = AskFor {
+        key_id: "k1",
+        gens: s.generations("k1"),
+        key_name: "agent",
+        origin: &o,
+        method: "GET",
+        url: "https://pve.example.com:8006/x",
+        request_id: "req-1",
+        limits: &Limits::default(),
+    };
+    let checked = s.check(&ask, &req(&["pve"]), &cfg(), t0(), &crate::approvals::quiet);
+    assert!(matches!(checked, Err(FerroError::Internal(_))));
+    assert_eq!(s.counts(t0()), (0, 0), "nothing was opened");
+}
+
 #[test]
 fn a_grant_covers_the_key_the_items_and_the_origin_of_the_approval() {
     let s = store();
@@ -250,14 +370,11 @@ fn a_grant_covers_the_key_the_items_and_the_origin_of_the_approval() {
         Ask::new("k1", "https://other.example.com:8006/x"),
         Ask::new("k2", "https://pve.example.com:8006/x"),
     ] {
-        assert!(matches!(
-            other.check(&s, &["pve"], &c, t0() + secs(60)),
-            Check::Wait { created: true, .. }
-        ));
+        assert!(waits(other.check(&s, &["pve"], &c, t0() + secs(60)), true));
     }
-    assert!(matches!(
+    assert!(waits(
         a.check(&s, &["pve", "third"], &c, t0() + secs(60)),
-        Check::Wait { created: true, .. }
+        true
     ));
     // The grant ends at its time.
     assert!(matches!(
@@ -311,19 +428,19 @@ fn a_denial_stands_for_its_time_and_a_later_approval_replaces_it() {
         "no new approval was opened"
     );
     // Another key or origin is not affected.
-    assert!(matches!(
+    assert!(waits(
         Ask::new("k2", "https://pve.example.com:8006/x").check(
             &s,
             &["pve"],
             &cfg(),
             t0() + secs(11)
         ),
-        Check::Wait { created: true, .. }
+        true
     ));
     // It ends after the window.
-    assert!(matches!(
+    assert!(waits(
         a.check(&s, &["pve"], &cfg(), t0() + secs(10 + 600)),
-        Check::Wait { created: true, .. }
+        true
     ));
 
     // A newer approval (made before the denial, still pending) wins over it.
@@ -390,10 +507,7 @@ fn a_grant_can_be_revoked_early_and_then_the_next_request_asks_again() {
     ));
     let revoked = s.revoke_grant(&grant.id, t0() + secs(1)).unwrap();
     assert_eq!(revoked.id, grant.id);
-    assert!(matches!(
-        a.check(&s, &["pve"], &cfg(), t0() + secs(2)),
-        Check::Wait { created: true, .. }
-    ));
+    assert!(waits(a.check(&s, &["pve"], &cfg(), t0() + secs(2)), true));
     // Twice, unknown and expired ids are all "not live".
     assert_eq!(s.revoke_grant(&grant.id, t0()).unwrap_err(), NotPending);
     assert_eq!(s.revoke_grant("nope", t0()).unwrap_err(), NotPending);
@@ -423,21 +537,15 @@ fn a_key_may_have_only_so_many_approvals_open() {
         a.check(&s, &["item_extra"], &c, t0()),
         Check::LimitReached
     ));
-    assert!(matches!(
-        a.check(&s, &["item0"], &c, t0()),
-        Check::Wait { created: false, .. }
-    ));
+    assert!(waits(a.check(&s, &["item0"], &c, t0()), false));
     // Another key is not affected.
-    assert!(matches!(
+    assert!(waits(
         Ask::new("k2", "https://pve.example.com:8006/x").check(&s, &["item_extra"], &c, t0()),
-        Check::Wait { created: true, .. }
+        true
     ));
     // When one of them expires, there is room again.
     let later = t0() + secs(c.pending_ttl_secs as i64);
-    assert!(matches!(
-        a.check(&s, &["item_extra"], &c, later),
-        Check::Wait { created: true, .. }
-    ));
+    assert!(waits(a.check(&s, &["item_extra"], &c, later), true));
 }
 
 #[test]
@@ -455,10 +563,7 @@ fn new_prompts_per_key_are_limited_in_a_sliding_hour() {
         assert!(created);
     }
     // Reusing an open one does not count; a fourth new one does.
-    assert!(matches!(
-        a.check(&s, &["i0"], &c, t0() + secs(200)),
-        Check::Wait { created: false, .. }
-    ));
+    assert!(waits(a.check(&s, &["i0"], &c, t0() + secs(200)), false));
     assert!(matches!(
         a.check(&s, &["i3"], &c, t0() + secs(200)),
         Check::LimitReached
@@ -485,9 +590,9 @@ fn held_requests_per_key_are_limited_and_counted_until_they_end() {
     assert!(g1.is_some() && g2.is_some());
     // The third is not held: it is told to retry at once.
     match a.check(&s, &["pve"], &c, t0()) {
-        Check::Pending { view, created, .. } => {
+        Check::Pending { view } => {
             assert_eq!(view.id, id);
-            assert!(!created);
+            assert!(!created(&view));
         }
         _ => panic!("expected an immediate pending"),
     }
@@ -563,14 +668,8 @@ fn clearing_a_key_drops_its_approvals_grants_and_denials_only() {
     assert_eq!(cleared.pending[0].id, open);
     assert_eq!(cleared.grants.len(), 1);
     // Nothing of the key is left: it asks again, and the denial is gone.
-    assert!(matches!(
-        k1.check(&s, &["a"], &cfg(), t0()),
-        Check::Wait { created: true, .. }
-    ));
-    assert!(matches!(
-        k1.check(&s, &["b"], &cfg(), t0()),
-        Check::Wait { created: true, .. }
-    ));
+    assert!(waits(k1.check(&s, &["a"], &cfg(), t0()), true));
+    assert!(waits(k1.check(&s, &["b"], &cfg(), t0()), true));
     // The other key keeps its grant.
     assert!(matches!(
         k2.check(&s, &["a"], &cfg(), t0()),
@@ -922,11 +1021,12 @@ fn waiters_are_limited_per_key_for_creates_too() {
     let s = store();
     let mut c = cfg();
     c.max_waiters_per_key = 1;
+    // Held (its guard is kept to the end), and opened by this check.
     let first = check_create(&s, "k1", "fp-a", &c, t0());
-    assert!(matches!(first, Check::Wait { .. }));
+    assert!(matches!(&first, Check::Wait { view, .. } if created(view)));
     // The same operation again: reused, but not held (over the waiter limit).
     match check_create(&s, "k1", "fp-a", &c, t0()) {
-        Check::Pending { created, .. } => assert!(!created),
+        Check::Pending { view } => assert!(!created(&view)),
         _ => panic!("expected pending"),
     }
 }
@@ -989,9 +1089,14 @@ fn the_views_say_what_a_create_asks_for_and_never_a_value() {
 
 // ── The link token ────────────────────────────────────────────────────────────
 
+/// The approval a check answered with, and the link token of its prompt when
+/// the check opened it (as [`quiet`] noted it): `None` for one it reused.
 fn link_of<G>(c: Check<G>) -> (String, Option<LinkToken>) {
     match c {
-        Check::Wait { view, link, .. } | Check::Pending { view, link, .. } => (view.id, link),
+        Check::Wait { view, .. } | Check::Pending { view } => {
+            let link = take_opened(&view.id);
+            (view.id, link)
+        }
         _ => panic!("not opened"),
     }
 }
@@ -1276,7 +1381,7 @@ fn an_approved_card_use_is_used_up_by_the_first_matching_request_and_is_never_a_
         .grants_covering(
             "k1",
             &Scope::Http(o.clone()),
-            &req(&["Visa"]),
+            (&req(&["Visa"]), &ids_of(&["Visa"])),
             t0() + secs(5)
         )
         .is_none());
@@ -1409,7 +1514,7 @@ fn needs_with_cards_adds_every_use_to_card_items_and_keeps_the_rest() {
 fn limits(caps: &[(&str, u32)]) -> Limits {
     Limits {
         caps: caps.iter().map(|(i, c)| ((*i).to_string(), *c)).collect(),
-        via: Vec::new(),
+        ..Limits::default()
     }
 }
 
@@ -1422,6 +1527,11 @@ fn check_capped(
 ) -> Check {
     let key = "k1".to_string();
     let origin = origin("https://pve.example.com:8006/x");
+    // The items' ids, unless the test gave its own.
+    let mut limits = limits.clone();
+    for (item, id) in ids_of(items) {
+        limits.ids.entry(item).or_insert(id);
+    }
     let ask = AskFor {
         key_id: &key,
         gens: Gens::default(),
@@ -1430,7 +1540,7 @@ fn check_capped(
         method: "GET",
         url: "https://pve.example.com:8006/api2/json",
         request_id: "req-1",
-        limits,
+        limits: &limits,
     };
     s.check(&ask, &req(items), cfg, now, &crate::approvals::quiet)
         .unwrap()
@@ -1649,6 +1759,7 @@ fn a_grant_prompt_shows_the_sessions_its_request_came_in_through() {
             session: "pve_ticket".into(),
             item: "pve".into(),
         }],
+        ids: BTreeMap::new(),
     };
     let (id, _, _g) = pending_id(check_capped(&s, &["pve"], &l, &cfg(), t0()));
     let view = s.get(&id, t0()).unwrap();
@@ -1690,7 +1801,7 @@ fn a_grant_names_its_approval_its_approver_and_the_door_while_it_lives() {
         s.grants_covering(
             "k1",
             &Scope::Http(k.origin.clone()),
-            &req(&["a"]),
+            (&req(&["a"]), &ids_of(&["a"])),
             t0() + secs(2)
         ),
         Some(vec![want.clone()])
@@ -1700,7 +1811,7 @@ fn a_grant_names_its_approval_its_approver_and_the_door_while_it_lives() {
         s.grants_covering(
             "k1",
             &Scope::Http(k.origin.clone()),
-            &req(&["a", "b"]),
+            (&req(&["a", "b"]), &ids_of(&["a", "b"])),
             t0() + secs(2)
         ),
         None
@@ -1710,7 +1821,7 @@ fn a_grant_names_its_approval_its_approver_and_the_door_while_it_lives() {
         s.grants_covering(
             "k2",
             &Scope::Http(k.origin.clone()),
-            &req(&["a"]),
+            (&req(&["a"]), &ids_of(&["a"])),
             t0() + secs(2)
         ),
         None
@@ -1728,7 +1839,7 @@ fn two_items_on_one_grant_are_named_once_and_on_two_grants_twice() {
         .grants_covering(
             "k1",
             &Scope::Http(k.origin.clone()),
-            &req(&["a", "b"]),
+            (&req(&["a", "b"]), &ids_of(&["a", "b"])),
             t0() + secs(2),
         )
         .unwrap();
@@ -1741,7 +1852,7 @@ fn two_items_on_one_grant_are_named_once_and_on_two_grants_twice() {
         .grants_covering(
             "k1",
             &Scope::Http(k.origin.clone()),
-            &req(&["a", "b", "c"]),
+            (&req(&["a", "b", "c"]), &ids_of(&["a", "b", "c"])),
             t0() + secs(5),
         )
         .unwrap();
@@ -1865,11 +1976,13 @@ fn a_reused_approval_collects_the_sessions_its_requests_came_in_through_once_eac
     let first = Limits {
         caps: BTreeMap::new(),
         via: vec![via("one")],
+        ids: BTreeMap::new(),
     };
     let (id, _, _g1) = pending_id(check_capped(&s, &["pve"], &first, &cfg(), t0()));
     let second = Limits {
         caps: BTreeMap::new(),
         via: vec![via("one"), via("two")],
+        ids: BTreeMap::new(),
     };
     let (again, created, _g2) = pending_id(check_capped(&s, &["pve"], &second, &cfg(), t0()));
     assert_eq!((again.as_str(), created), (id.as_str(), false));
@@ -2069,7 +2182,10 @@ fn ssh_check_gens(
     items: &[&str],
     now: DateTime<Utc>,
 ) -> Check {
-    let l = Limits::default();
+    let l = Limits {
+        ids: ids_of(items),
+        ..Limits::default()
+    };
     let ask = SshAsk {
         key_id: key,
         gens,
@@ -2236,16 +2352,26 @@ fn an_http_grant_never_covers_ssh_and_an_ssh_grant_never_covers_http() {
     // `covering_grants` agrees, scope by scope.
     let ssh_scope = d.scope();
     assert!(s
-        .grants_covering("k1", &ssh_scope, &req(&["pve2"]), t0() + secs(1))
+        .grants_covering(
+            "k1",
+            &ssh_scope,
+            (&req(&["pve2"]), &ids_of(&["pve2"])),
+            t0() + secs(1)
+        )
         .is_some());
     assert!(s
-        .grants_covering("k1", &ssh_scope, &req(&["pve"]), t0() + secs(1))
+        .grants_covering(
+            "k1",
+            &ssh_scope,
+            (&req(&["pve"]), &ids_of(&["pve"])),
+            t0() + secs(1)
+        )
         .is_none());
     assert!(s
         .grants_covering(
             "k1",
             &Scope::Http(http.origin.clone()),
-            &req(&["pve2"]),
+            (&req(&["pve2"]), &ids_of(&["pve2"])),
             t0() + secs(1)
         )
         .is_none());
@@ -2925,7 +3051,10 @@ fn a_stale_request_gets_no_grant_that_a_newer_request_made() {
     s.clear_key("k1");
     // A request that authenticated after the clearing opens and is approved.
     let fresh = s.generations("k1");
-    let l = Limits::default();
+    let l = Limits {
+        ids: ids_of(&["a"]),
+        ..Limits::default()
+    };
     let ask = SshAsk {
         key_id: "k1",
         gens: fresh,
@@ -2980,12 +3109,24 @@ fn a_woken_request_is_told_the_target_changed_when_the_change_removed_its_approv
     let (id, _, _g) = pending_id(ssh_check(&s, "k1", &scope_d, &["a"], t0()));
     approve(&s, &id, 30, t0());
     assert!(matches!(
-        s.covering_grants("k1", s.generations("k1"), &scope, &required, t0() + secs(1)),
+        s.covering_grants(
+            "k1",
+            s.generations("k1"),
+            &scope,
+            (&required, &ids_of(&["a"])),
+            t0() + secs(1)
+        ),
         Ok(Use::Ready(_))
     ));
     s.ssh_target_changed("docker1", Some("v1"), Some("v2"));
     assert_eq!(
-        s.covering_grants("k1", s.generations("k1"), &scope, &required, t0() + secs(1)),
+        s.covering_grants(
+            "k1",
+            s.generations("k1"),
+            &scope,
+            (&required, &ids_of(&["a"])),
+            t0() + secs(1)
+        ),
         Err(Stale::Target)
     );
 }
@@ -3041,18 +3182,24 @@ fn a_woken_request_never_uses_a_grant_given_after_a_clear_it_did_not_see() {
     approve(&s, &id, 30, t0() + secs(1));
     let at = t0() + secs(2);
     assert!(matches!(
-        s.covering_grants("k1", s.generations("k1"), &scope, &required, at),
+        s.covering_grants(
+            "k1",
+            s.generations("k1"),
+            &scope,
+            (&required, &ids_of(&["a"])),
+            at
+        ),
         Ok(Use::Ready(_))
     ));
     assert_eq!(
-        s.covering_grants("k1", stale, &scope, &required, at),
+        s.covering_grants("k1", stale, &scope, (&required, &ids_of(&["a"])), at),
         Err(Stale::Key)
     );
     // The vault locked (and unlocked) meanwhile: the same.
     let before_lock = s.generations("k1");
     s.clear_all();
     assert_eq!(
-        s.covering_grants("k1", before_lock, &scope, &required, at),
+        s.covering_grants("k1", before_lock, &scope, (&required, &ids_of(&["a"])), at),
         Err(Stale::Vault)
     );
 }
@@ -3194,7 +3341,10 @@ fn a_clear_racing_the_announcement_of_a_forward_approval_comes_after_it() {
             method: "GET",
             url: "https://pve.example.com:8006/x",
             request_id: "req-1",
-            limits: &Limits::default(),
+            limits: &Limits {
+                ids: ids_of(&["pve"]),
+                ..Limits::default()
+            },
         };
         let check = s
             .check(&ask, &req(&["pve"]), &cfg(), t0(), announce)
@@ -3241,7 +3391,10 @@ fn a_reused_approval_is_not_announced_again_and_a_refused_check_announces_nothin
         method: "GET",
         url: "https://pve.example.com:8006/x",
         request_id: "req-1",
-        limits: &Limits::default(),
+        limits: &Limits {
+            ids: ids_of(&["pve"]),
+            ..Limits::default()
+        },
     };
     let _first = s
         .check(&ask, &req(&["pve"]), &cfg(), t0(), &announce)
@@ -3319,13 +3472,14 @@ fn a_zero_cap_is_named_by_the_label_of_the_row_that_owns_it() {
 
 fn pending_id_view<G>(c: Check<G>) -> (PendingView, bool, Option<WaiterGuard>) {
     match c {
-        Check::Wait {
-            view,
-            created,
-            guard,
-            ..
-        } => (view, created, Some(guard)),
-        Check::Pending { view, created, .. } => (view, created, None),
+        Check::Wait { view, guard, .. } => {
+            let created = created(&view);
+            (view, created, Some(guard))
+        }
+        Check::Pending { view } => {
+            let created = created(&view);
+            (view, created, None)
+        }
         _ => panic!("not opened"),
     }
 }
@@ -3397,7 +3551,13 @@ fn a_target_in_transition_refuses_every_version_until_it_is_settled() {
     let gens = s.generations("k1");
     let scope = v1.scope();
     assert!(matches!(
-        s.covering_grants("k1", gens, &scope, &req(&["a"]), t0() + secs(1)),
+        s.covering_grants(
+            "k1",
+            gens,
+            &scope,
+            (&req(&["a"]), &ids_of(&["a"])),
+            t0() + secs(1)
+        ),
         Err(Stale::Target)
     ));
     assert!(matches!(
@@ -3556,8 +3716,14 @@ fn a_woken_request_with_a_denied_item_is_missing_not_waiting() {
     let scope = Scope::Http(k.origin.clone());
     let at = t0() + secs(3);
     let covering = |items: &[&str]| {
-        s.covering_grants("k1", s.generations("k1"), &scope, &req(items), at)
-            .unwrap()
+        s.covering_grants(
+            "k1",
+            s.generations("k1"),
+            &scope,
+            (&req(items), &ids_of(items)),
+            at,
+        )
+        .unwrap()
     };
     // `b` is denied: the fallback must see it, so this is not "not yet".
     assert!(matches!(covering(&["a", "b"]), Use::Missing));

@@ -575,6 +575,12 @@ async fn no_grant_covers_a_card_even_one_for_the_same_name() {
         },
     ))
     .collect();
+    // The vault item the name is, as a forward that names it is checked with.
+    let visa_id = s.state.credentials.read().await["Visa"][0].id.clone();
+    let limits = crate::approvals::Limits {
+        ids: std::iter::once(("Visa".to_string(), visa_id)).collect(),
+        ..Default::default()
+    };
     let ask = crate::approvals::AskFor {
         key_id: &key_id,
         gens: crate::approvals::Gens::default(),
@@ -583,7 +589,7 @@ async fn no_grant_covers_a_card_even_one_for_the_same_name() {
         method: "GET",
         url: "http://x/",
         request_id: "r",
-        limits: &crate::approvals::Limits::default(),
+        limits: &limits,
     };
     let check = s
         .state
@@ -618,7 +624,7 @@ async fn no_grant_covers_a_card_even_one_for_the_same_name() {
         .grants_covering(
             &key_id,
             &crate::approvals::Scope::Http(origin.clone()),
-            &required,
+            (&required, &limits.ids),
             chrono::Utc::now()
         )
         .is_some());

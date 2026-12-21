@@ -517,7 +517,8 @@ struct Approved {
     /// The fingerprint of a request approved for this one time because an item
     /// needs approval for every use.
     once: Option<String>,
-    items: BTreeSet<String>,
+    /// Item name -> the vault item it was approved as.
+    items: BTreeMap<String, String>,
 }
 
 /// What the approval of a request is bound to besides the request's text: the
@@ -646,9 +647,17 @@ async fn recheck_after_approval(
         let global = state.config.approval.max_grant_minutes;
         let (required, approval_limits) =
             approvals::requirements(&live.policy, &plan, &inherited, global);
-        if required.keys().any(|n| !approved.items.contains(n)) {
+        // By the vault item too: an item that took the name while the request
+        // waited was never approved.
+        if required.keys().any(|n| {
+            approved
+                .items
+                .get(n)
+                .is_none_or(|id| approval_limits.ids.get(n) != Some(id))
+        }) {
             return Err(FerroError::InvalidRequest(
-                "a credential came to need approval while the request waited: send it again"
+                "a credential came to need approval, or is another vault item, while the request \
+                 waited: send it again"
                     .to_string(),
             ));
         }
@@ -773,7 +782,10 @@ async fn run_forward(
         gate.by = vec![by];
         approved.card_use = Some(fingerprint);
     } else {
-        approved.items = required.keys().cloned().collect();
+        approved.items = required
+            .keys()
+            .filter_map(|n| Some((n.clone(), approval_limits.ids.get(n)?.clone())))
+            .collect();
         if !required.is_empty() && approval_limits.every_use(&required, global) {
             // An item (or a session's source) that needs approval for every
             // use: a human approves this exact request, once, as for a card.

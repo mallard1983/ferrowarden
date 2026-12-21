@@ -189,11 +189,11 @@ fn pending_is_found_by_its_cookie_and_bound_to_the_ip() {
     assert!(slot.peek(&id, ip(1), t0 + secs(1)).is_ok());
     assert!(matches!(
         slot.peek(&id, ip(2), t0 + secs(1)),
-        Err(PendingCheck::WrongIp)
+        Err(PendingCheck::Gone)
     ));
     assert!(matches!(
         slot.peek("other", ip(1), t0 + secs(1)),
-        Err(PendingCheck::Missing)
+        Err(PendingCheck::Gone)
     ));
     // A wrong IP does not destroy the legitimate pending login.
     assert!(slot.peek(&id, ip(1), t0 + secs(2)).is_ok());
@@ -207,12 +207,12 @@ fn pending_expires_after_three_minutes() {
     assert!(slot.peek(&id, ip(1), t0 + PENDING_TTL - secs(1)).is_ok());
     assert!(matches!(
         slot.peek(&id, ip(1), t0 + PENDING_TTL),
-        Err(PendingCheck::Expired)
+        Err(PendingCheck::Gone)
     ));
     assert!(slot.is_empty());
     assert!(matches!(
         slot.peek(&id, ip(1), t0 + PENDING_TTL),
-        Err(PendingCheck::Missing)
+        Err(PendingCheck::Gone)
     ));
 }
 
@@ -225,13 +225,10 @@ fn take_validates_and_consumes_in_one_step() {
         .unwrap();
 
     // Another address, or another id: refused, and the login is kept.
-    assert!(matches!(
-        slot.take(&id, ip(9), t0),
-        Err(PendingCheck::WrongIp)
-    ));
+    assert!(matches!(slot.take(&id, ip(9), t0), Err(PendingCheck::Gone)));
     assert!(matches!(
         slot.take("not-the-id", ip(1), t0),
-        Err(PendingCheck::Missing)
+        Err(PendingCheck::Gone)
     ));
     assert!(!slot.is_empty());
 
@@ -239,10 +236,7 @@ fn take_validates_and_consumes_in_one_step() {
     let login = slot.take(&id, ip(1), t0).unwrap();
     assert_eq!(login.next.as_deref(), Some("/ui/keys"));
     assert!(slot.is_empty());
-    assert!(matches!(
-        slot.take(&id, ip(1), t0),
-        Err(PendingCheck::Missing)
-    ));
+    assert!(matches!(slot.take(&id, ip(1), t0), Err(PendingCheck::Gone)));
 }
 
 #[test]
@@ -252,7 +246,7 @@ fn take_refuses_an_expired_login_and_never_takes_a_replacement() {
     let old = slot.set(pending(t0)).unwrap();
     assert!(matches!(
         slot.take(&old, ip(1), t0 + secs(181)),
-        Err(PendingCheck::Expired)
+        Err(PendingCheck::Gone)
     ));
     assert!(slot.is_empty());
 
@@ -261,7 +255,7 @@ fn take_refuses_an_expired_login_and_never_takes_a_replacement() {
     let new = slot.set(pending(t0)).unwrap();
     assert!(matches!(
         slot.take(&old, ip(1), t0),
-        Err(PendingCheck::Missing)
+        Err(PendingCheck::Gone)
     ));
     assert!(!slot.is_empty(), "the newer login is untouched");
     assert!(slot.take(&new, ip(1), t0).is_ok());
@@ -275,7 +269,7 @@ fn a_new_password_step_replaces_the_older_pending_login() {
     let second = slot.set(pending(t0 + secs(5))).unwrap();
     assert!(matches!(
         slot.peek(&first, ip(1), t0 + secs(6)),
-        Err(PendingCheck::Missing)
+        Err(PendingCheck::Gone)
     ));
     assert!(slot.peek(&second, ip(1), t0 + secs(6)).is_ok());
 }
@@ -295,7 +289,7 @@ fn three_wrong_codes_remove_the_pending_login() {
     assert!(slot.is_empty());
     assert!(matches!(
         slot.begin_code_attempt(&id, ip(1), t0),
-        Err(PendingCheck::Missing)
+        Err(PendingCheck::Gone)
     ));
 }
 
@@ -477,10 +471,7 @@ fn a_kv_pending_login_is_taken_once_and_only_by_its_own_address() {
     let id = slot
         .set(kv_pending(t0).with_next(Some("/ui/keys".into())))
         .unwrap();
-    assert!(matches!(
-        slot.take(&id, ip(2), t0),
-        Err(PendingCheck::WrongIp)
-    ));
+    assert!(matches!(slot.take(&id, ip(2), t0), Err(PendingCheck::Gone)));
     let login = slot.take(&id, ip(1), t0).unwrap();
     assert_eq!(login.next.as_deref(), Some("/ui/keys"));
     assert!(slot.take(&id, ip(1), t0).is_err());
@@ -623,19 +614,19 @@ fn code_and_email_steps_refuse_an_unknown_or_foreign_login() {
     let id = slot.set(kv_pending(t0)).unwrap();
     assert!(matches!(
         slot.begin_kv_code_attempt("not-the-cookie", ip(1), t0),
-        Err(PendingCheck::Missing)
+        Err(PendingCheck::Gone)
     ));
     assert!(matches!(
         slot.begin_kv_code_attempt(&id, ip(2), t0),
-        Err(PendingCheck::WrongIp)
+        Err(PendingCheck::Gone)
     ));
     assert!(matches!(
         slot.begin_email_send("not-the-cookie", ip(1), t0),
-        Err(PendingCheck::Missing)
+        Err(PendingCheck::Gone)
     ));
     assert!(matches!(
         slot.begin_email_send(&id, ip(2), t0),
-        Err(PendingCheck::WrongIp)
+        Err(PendingCheck::Gone)
     ));
     // Neither refusal counted an attempt.
     assert_eq!(slot.peek(&id, ip(1), t0).unwrap().attempts(), 0);
@@ -695,7 +686,7 @@ fn a_second_password_step_replaces_only_the_same_users_login() {
     assert_eq!(slot.len(), 2);
     assert!(matches!(
         slot.peek(&a1, ip(1), t0 + secs(1)),
-        Err(PendingCheck::Missing)
+        Err(PendingCheck::Gone)
     ));
     assert!(slot.peek(&a2, ip(1), t0 + secs(1)).is_ok());
     assert!(slot.peek(&b, ip(1), t0 + secs(1)).is_ok());
@@ -735,7 +726,7 @@ fn the_map_is_bounded_and_a_full_map_refuses_a_new_user_without_evicting() {
     assert!(slot.peek(&again, ip(1), t0 + secs(2)).is_ok());
     assert!(matches!(
         slot.peek(&ids[3], ip(1), t0 + secs(2)),
-        Err(PendingCheck::Missing)
+        Err(PendingCheck::Gone)
     ));
 }
 
@@ -761,7 +752,7 @@ fn failure_and_expiry_remove_only_their_own_entry() {
     // Alice's TTL runs out; Bob's stays.
     assert!(matches!(
         slot.peek(&a, ip(1), t0 + PENDING_TTL),
-        Err(PendingCheck::Expired)
+        Err(PendingCheck::Gone)
     ));
     assert_eq!(slot.len(), 1);
     assert!(slot.peek(&b, ip(1), t0 + PENDING_TTL).is_ok());
@@ -774,7 +765,7 @@ fn failure_and_expiry_remove_only_their_own_entry() {
     }
     assert!(matches!(
         slot.peek(&b, ip(1), t0 + secs(101)),
-        Err(PendingCheck::Missing)
+        Err(PendingCheck::Gone)
     ));
     assert!(slot.peek(&c, ip(1), t0 + secs(101)).is_ok());
 }

@@ -383,6 +383,7 @@ async fn admit(
     let limits = approvals::Limits {
         caps: fields.caps.clone(),
         via: Vec::new(),
+        ids: fields.ids.clone(),
     };
     let labels: Vec<String> = audit.credentials.iter().skip(1).cloned().collect();
     let detail =

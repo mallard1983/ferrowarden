@@ -375,7 +375,6 @@ impl Inner {
         let record = RotationRecord::new(version + 1)
             .ok_or_else(|| FerroError::Internal("the system has no randomness".to_string()))?;
         let rotation_id = record.id.clone();
-        let room = 6 * next.len() + 4096 + snap.data.values().map(held_size).sum::<usize>();
         snap.data.insert(NEXT_FIELD.to_string(), Held::Text(next));
         snap.data.insert(
             ROTATION_FIELD.to_string(),
@@ -383,6 +382,7 @@ impl Inner {
                 FerroError::Internal("a rotation record could not be written".to_string())
             })?)),
         );
+        let room = data_room(&snap.data)?;
         let written = self.put_data(&path, version, &snap.data, room).await?;
         if written != version + 1 {
             // The record names a version that is not the one written: a
@@ -481,8 +481,8 @@ impl Inner {
             return Err(FerroError::VaultConflict);
         };
         snap.data.remove(ROTATION_FIELD);
-        let room = 6 * snap.data.values().map(held_size).sum::<usize>() + 4096 + held_size(&next);
         snap.data.insert(key, next);
+        let room = data_room(&snap.data)?;
         self.put_data(&path, version, &snap.data, room).await?;
         Ok(())
     }
@@ -501,18 +501,52 @@ impl Inner {
         }
         snap.data.remove(NEXT_FIELD);
         snap.data.remove(ROTATION_FIELD);
-        let room = 6 * snap.data.values().map(held_size).sum::<usize>() + 4096;
+        let room = data_room(&snap.data)?;
         self.put_data(&path, version, &snap.data, room).await?;
         Ok(())
     }
 }
 
-/// A rough size of a value, for the buffer a body is built in.
-fn held_size(h: &Held) -> usize {
-    match h {
-        Held::Text(t) => t.len(),
-        Held::Json(v) => v.to_string().len(),
+/// Room for what a data body adds around its entries: the options with the
+/// largest `cas`, the braces, and slack.
+const BODY_ROOM: usize = 256;
+
+/// Room for what one entry adds around its key and value: the quotes, the
+/// colon and the comma.
+const ENTRY_ROOM: usize = 8;
+
+/// The most the data body of `data` can take as JSON, for the buffer it is
+/// built in ([`body_of`]), so that the buffer never grows. Escaping makes a
+/// string up to six times as long (a control character is written `\u00XX`),
+/// so every key and every text value counts six times its length; a JSON value
+/// counts its written length, which is exactly what it takes again (it is
+/// measured without being written anywhere: it can hold a secret).
+fn data_room(data: &BTreeMap<String, Held>) -> FerroResult<usize> {
+    data.iter().try_fold(BODY_ROOM, |room, (key, value)| {
+        let value = match value {
+            Held::Text(t) => 6 * t.len() + 2,
+            Held::Json(v) => written_len(v).ok_or(FerroError::VaultWriteFailed)?,
+        };
+        Ok(room.saturating_add(6 * key.len() + value + ENTRY_ROOM))
+    })
+}
+
+/// How long `value` is as compact JSON, counted and not kept. `None` only if
+/// it cannot be written, and then it cannot be written into a body either.
+fn written_len(value: &serde_json::Value) -> Option<usize> {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(buf.len());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
     }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, value).ok()?;
+    Some(count.0)
 }
 
 /// A read that failed: the item is gone, or the store cannot be used.
@@ -530,4 +564,59 @@ fn parse_snapshot(body: &[u8]) -> FerroResult<Snapshot> {
         map::DataError::NoData => FerroError::VaultItemGone,
         map::DataError::Malformed => FerroError::VaultConflict,
     })
+}
+
+#[cfg(test)]
+mod room_tests {
+    use super::*;
+
+    /// Every key and value at its worst: control characters, each written as
+    /// `\u00XX` (six bytes for one), and JSON values with strings of them.
+    #[test]
+    fn the_body_buffer_is_big_enough_for_values_that_escape_the_most() {
+        let worst: String = (0u8..0x20).map(char::from).cycle().take(4000).collect();
+        let mut data = BTreeMap::new();
+        data.insert(
+            worst[..300].to_string(),
+            Held::Text(Zeroizing::new(worst.clone())),
+        );
+        data.insert(
+            "password".to_string(),
+            Held::Text(Zeroizing::new(worst.clone())),
+        );
+        data.insert(
+            "\u{1}".to_string(),
+            Held::Json(serde_json::json!({ "a": worst, "n": [1, 2.5, null, true] })),
+        );
+        data.insert(
+            "empty".to_string(),
+            Held::Text(Zeroizing::new(String::new())),
+        );
+        let room = data_room(&data).unwrap();
+        let body = body_of(
+            &DataBody {
+                options: Options { cas: u64::MAX },
+                data: &data,
+            },
+            room,
+        )
+        .unwrap();
+        assert!(body.len() <= room, "the body fits the room it was given");
+        assert_eq!(body.capacity(), Vec::<u8>::with_capacity(room).capacity());
+    }
+
+    #[test]
+    fn an_empty_body_fits_too() {
+        let data = BTreeMap::new();
+        let room = data_room(&data).unwrap();
+        let body = body_of(
+            &DataBody {
+                options: Options { cas: u64::MAX },
+                data: &data,
+            },
+            room,
+        )
+        .unwrap();
+        assert!(body.len() <= room);
+    }
 }

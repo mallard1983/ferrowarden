@@ -6,8 +6,9 @@
 //! - [`read_custom_metadata`] reads Ferrowarden's own settings of a secret
 //!   from its `custom_metadata`: plain strings, readable with access to the
 //!   metadata only.
-//! - [`parse_shape`] learns **which keys a secret's data has and whether each
-//!   holds text**, and keeps nothing else. The sync needs that to say which
+//! - [`parse_probe`] learns **which keys a secret's data has and whether each
+//!   holds text**, and keeps nothing else but the rotation record (an id and
+//!   a version number, no secret). The sync needs that to say which
 //!   values exist (`has_password`, `has_username`, `has_totp`, `has_notes`
 //!   and the custom fields): KV has no way to list a secret's keys without
 //!   reading it. The values pass through the parser and are dropped at once,
@@ -17,9 +18,9 @@
 //!   reserved `ferrowarden_keys` metadata key would work without reading
 //!   values, but it is one more thing every operator has to write and keep
 //!   in step with the data.
-//! - [`parse_values`] runs per request. It reads one secret's data into
-//!   `Zeroizing` strings, and the caller picks the one value it needs and
-//!   drops the rest.
+//! - [`parse_values_live`] runs per request. It reads one secret's data into
+//!   `Zeroizing` strings, with the `custom_metadata` of the version read, and
+//!   the caller picks the one value it needs and drops the rest.
 //!
 //! Fail closed, per secret: whatever cannot be read as the documented shape
 //! leaves the secret out, and the reason is counted ([`reason`]).
@@ -37,12 +38,11 @@ use super::api::{obj, Obj, SecretMetadata};
 use crate::error::{FerroError, FerroResult};
 use crate::vault::model::{
     approval_field_valid, is_approval_field_name, is_approval_max_field_name, is_next_field_name,
-    is_rotation_field_name, ApprovalCap, CredentialEntry, FieldInfo, FieldKind, ItemKind,
-    BINDINGS_FIELD, CREATED_BY_FIELD, NEXT_FIELD, ROTATION_FIELD,
+    is_reserved_field_name, is_rotation_field_name, ApprovalCap, CredentialEntry, FieldInfo,
+    FieldKind, ItemKind, BINDINGS_FIELD, NEXT_FIELD, ROTATION_FIELD,
 };
 use crate::vault::rotation::{
-    is_rotate_date_field_name, is_rotate_days_field_name, is_rotation_reminder_field_name, resolve,
-    FieldValue,
+    is_rotate_date_field_name, is_rotate_days_field_name, resolve, FieldValue,
 };
 
 /// Reason codes for secrets a sync leaves out. Events carry these and counts,
@@ -220,21 +220,6 @@ pub fn valid_segment(segment: &str) -> bool {
 /// credential name?
 pub fn valid_name(name: &str) -> bool {
     name.len() <= MAX_NAME_LEN && name.split('/').all(valid_segment)
-}
-
-/// A data key that is Ferrowarden's own (a rotation's pending value and its
-/// record, the reminder and approval settings, the bindings): never offered as
-/// a `field:` placeholder.
-pub fn is_reserved_key(key: &str) -> bool {
-    is_next_field_name(key)
-        || is_rotation_field_name(key)
-        || is_approval_field_name(key)
-        || is_approval_max_field_name(key)
-        || crate::windows::is_windows_field_name(key)
-        || crate::redact::is_redact_field_name(key)
-        || is_rotation_reminder_field_name(key)
-        || key == BINDINGS_FIELD
-        || key == CREATED_BY_FIELD
 }
 
 // ── custom_metadata ───────────────────────────────────────────────────────────
@@ -625,8 +610,8 @@ pub struct Probed {
     pub record: Option<String>,
 }
 
-/// The keys of a secret's data and what each holds, like [`parse_shape`], and
-/// the text of the rotation record (`ferrowarden_rotation`) when there is
+/// The keys of a secret's data and what each holds, without keeping any value
+/// (see the module documentation), and the text of the rotation record (`ferrowarden_rotation`) when there is
 /// one: it holds an id and a version number and no secret, and it is what
 /// lets a sync say which rotation is pending. No other value is kept.
 pub fn parse_probe(body: &[u8]) -> Result<Probed, DataError> {
@@ -683,8 +668,10 @@ pub fn parse_values(body: &[u8]) -> Result<BTreeMap<String, Value>, DataError> {
     parse_data::<Value>(body).map(|(data, _)| data)
 }
 
-/// [`parse_values`] with the `custom_metadata` of the version just read (the
-/// secret's live settings), when the answer carries it.
+/// The keys and the values of a secret's data, the text in `Zeroizing`
+/// strings, with the `custom_metadata` of the version just read (the secret's
+/// live settings), when the answer carries it. For one request: the caller
+/// takes what it needs and drops the rest.
 pub fn parse_values_live(body: &[u8]) -> Result<Parsed<Value>, DataError> {
     parse_data::<Value>(body)
 }
@@ -882,7 +869,7 @@ pub fn resolve_mapping(shape: &BTreeMap<String, Shape>) -> Mapping {
     let password = if shape.contains_key(KEY_PASSWORD) {
         is_text(shape.get(KEY_PASSWORD)).then(|| KEY_PASSWORD.to_string())
     } else {
-        let mut own = shape.iter().filter(|(k, _)| !is_reserved_key(k));
+        let mut own = shape.iter().filter(|(k, _)| !is_reserved_field_name(k));
         match (own.next(), own.next()) {
             (Some((key, s)), None) if !builtin(key) && is_text(Some(s)) => Some(key.clone()),
             _ => None,
@@ -896,7 +883,7 @@ pub fn resolve_mapping(shape: &BTreeMap<String, Shape>) -> Mapping {
         fields: shape
             .iter()
             .filter(|(k, s)| {
-                !builtin(k) && !is_reserved_key(k) && is_text(Some(s)) && !k.is_empty()
+                !builtin(k) && !is_reserved_field_name(k) && is_text(Some(s)) && !k.is_empty()
             })
             .map(|(k, _)| k.clone())
             .collect(),
