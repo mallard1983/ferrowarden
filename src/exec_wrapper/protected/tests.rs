@@ -1239,3 +1239,39 @@ fn a_sticky_leading_directory_with_an_entry_of_the_run_users_own_counts() {
     assert_eq!(owned, Ok(true));
     assert_eq!(none, Ok(false));
 }
+
+#[test]
+fn a_literal_pattern_that_is_a_link_to_a_name_not_there_counts_where_it_leads() {
+    if is_root() {
+        return;
+    }
+    let other = sys::getuid().wrapping_add(1);
+    let t = tempfile::tempdir().unwrap();
+    let a = t.path().join("a");
+    let b = t.path().join("b");
+    fs::create_dir(&a).unwrap();
+    fs::create_dir(&b).unwrap();
+    // `/a/.env` leads to `b/.env`, which is not there: the pattern matches
+    // nothing. `b` can be written, so the name could be made there.
+    symlink(b.join(".env"), a.join(".env")).unwrap();
+    let dangling = pats(&["/a/.env"]);
+    // An ordinary name that is not there, beside it.
+    let absent = pats(&["/a/none"]);
+    let check = |p: &[Pattern]| {
+        let found = expansion(p, t.path()).unwrap();
+        assert!(found.paths.is_empty(), "the pattern must match nothing");
+        patterns_movable_by(p, &found.paths, &found.blocked, t.path(), other)
+    };
+    mode(&a, 0o555);
+    mode(t.path(), 0o555);
+    let open_b = check(&dangling);
+    let none = check(&absent);
+    mode(&b, 0o555);
+    let shut_b = check(&dangling);
+    for d in [&a, &b, &t.path().to_path_buf()] {
+        mode(d, 0o755);
+    }
+    assert_eq!(open_b, Ok(true));
+    assert_eq!(none, Ok(false));
+    assert_eq!(shut_b, Ok(false));
+}

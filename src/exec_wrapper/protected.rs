@@ -402,6 +402,62 @@ pub(super) fn leading_dirs(pattern: &Pattern, root: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// The path a pattern with no wildcard names, when its last name is a link:
+/// the link may lead to a name that is not there, so the pattern matches
+/// nothing, and the directories that name would be in are not above
+/// anything the expansion found. The run user could make the name there,
+/// and a later root read of the protected path would show what it wrote.
+/// [`movable_by`] walks such a path like one that was found. A name that is
+/// not there, or not a link, gives `None`; a lookup that fails otherwise is
+/// [`Incomplete`].
+pub(super) fn literal_link(pattern: &Pattern, root: &Path) -> Result<Option<PathBuf>, Incomplete> {
+    let mut path = root.to_path_buf();
+    for c in pattern.comps() {
+        match c {
+            Comp::Lit(name) => path.push(name),
+            Comp::One | Comp::Any => return Ok(None),
+        }
+    }
+    match std::fs::symlink_metadata(&path) {
+        Ok(md) if md.file_type().is_symlink() => Ok(Some(path)),
+        Ok(_) => Ok(None),
+        Err(e)
+            if matches!(
+                errno(&e),
+                libc::ENOENT | libc::ENOTDIR | libc::EACCES | libc::ELOOP
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(_) => Err(Incomplete),
+    }
+}
+
+/// [`movable_by`] for `patterns` expanded from `root`: the ways to the
+/// paths found (`paths`) and to the directories the walk could not enter
+/// (`blocked`), to a literal pattern that is a link ([`literal_link`]), and
+/// to the directories each pattern names before its first wildcard
+/// ([`leading_dirs`]).
+pub(super) fn patterns_movable_by(
+    patterns: &[Pattern],
+    paths: &[PathBuf],
+    blocked: &[PathBuf],
+    root: &Path,
+    uid: u32,
+) -> Result<bool, Incomplete> {
+    let mut ways: Vec<PathBuf> = paths.iter().chain(blocked).cloned().collect();
+    for p in patterns {
+        if let Some(link) = literal_link(p, root)? {
+            ways.push(link);
+        }
+    }
+    let leading: Vec<PathBuf> = patterns
+        .iter()
+        .flat_map(|p| leading_dirs(p, root))
+        .collect();
+    movable_by(&ways, &leading, uid)
+}
+
 /// The most links a lookup follows, as the kernel does (`MAXSYMLINKS`).
 /// More, and the path leads nowhere (`ELOOP`).
 const MAX_LINKS: usize = 40;

@@ -566,13 +566,9 @@ mod linux {
         // Whether or not a runtime is reachable: a directory above a
         // protected path that the run user owns or can write lets it rename
         // the file out of its protected name, and a root read then shows it.
-        let leading: Vec<PathBuf> = patterns
-            .iter()
-            .flat_map(|p| protected::leading_dirs(p, Path::new("/")))
-            .collect();
-        let mut found_all = paths.clone();
-        found_all.extend(found.blocked.iter().cloned());
-        if protected::movable_by(&found_all, &leading, uid).map_err(|_| incomplete())? {
+        if protected::patterns_movable_by(patterns, &paths, &found.blocked, Path::new("/"), uid)
+            .map_err(|_| incomplete())?
+        {
             return Err(refuse(MSG_PROTECTED_ABOVE));
         }
         if !runtimes.is_empty() {
