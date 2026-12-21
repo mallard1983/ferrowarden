@@ -22,6 +22,12 @@
 //!   file is not touched.
 //! * `tcp://` and anything else that is not a unix socket cannot be asked
 //!   here, and neither can a configuration file that cannot be read: "unknown".
+//! * Whose daemons count is the caller's to say ([`Counts`]), by the uids of
+//!   the process. For a file only root can read, only root's do: another
+//!   user's containers cannot read it, as [`super::mounts`] passes over a
+//!   socket another user serves, so another user cannot make every such
+//!   write "unknown" with a process of that name. A run user's never count
+//!   for `ferrowarden-read`: what its containers can reach, it can reach.
 //!
 //! A rootless daemon's own `daemon.json` (in its user's home) is not read;
 //! its command line is.
@@ -89,16 +95,21 @@ fn args_of(cmdline: &[u8]) -> Vec<&[u8]> {
     args
 }
 
-/// Whether the process of the `/proc` directory `dir` is a daemon of the host
-/// itself (see the module comment). What cannot be read is an error: without
-/// root, another user's namespaces cannot.
-fn is_of_the_host(fs: &Fs, proc_root: &Path, dir: &Path) -> Result<bool, Incomplete> {
-    let status = fs
+/// Whether a daemon whose process has these uids (real, effective, saved and
+/// file system) counts.
+pub(super) type Counts<'a> = dyn Fn(&[u32; 4]) -> bool + 'a;
+
+/// The real, effective, saved and file system uid of the process of the
+/// `/proc` directory `dir`; `None` when it has ended. What cannot be read or
+/// understood is an error.
+pub(crate) fn uids_of(fs: &Fs, dir: &Path) -> Result<Option<[u32; 4]>, Incomplete> {
+    let Some(status) = fs
         .read_plain(&dir.join("status"), FILE_MAX)
         .map_err(|_| Incomplete)?
-        .ok_or(Incomplete)?;
-    // Real, effective, saved and file system uid. The line has only ASCII,
-    // whatever the name of the process is.
+    else {
+        return Ok(None);
+    };
+    // The line has only ASCII, whatever the name of the process is.
     let uids = status
         .split(|b| *b == b'\n')
         .find_map(|l| l.strip_prefix(b"Uid:"))
@@ -108,7 +119,15 @@ fn is_of_the_host(fs: &Fs, proc_root: &Path, dir: &Path) -> Result<bool, Incompl
         .split_whitespace()
         .map(|u| u.parse().map_err(|_| Incomplete))
         .collect::<Result<_, _>>()?;
-    if uids.len() != 4 || uids.iter().any(|u| *u != fs.trusted_uid()) {
+    uids.try_into().map(Some).map_err(|_| Incomplete)
+}
+
+/// Whether the process of the `/proc` directory `dir` is a daemon of the host
+/// itself (see the module comment). What cannot be read is an error: without
+/// root, another user's namespaces cannot.
+fn is_of_the_host(fs: &Fs, proc_root: &Path, dir: &Path) -> Result<bool, Incomplete> {
+    let uids = uids_of(fs, dir)?.ok_or(Incomplete)?;
+    if uids.iter().any(|u| *u != fs.trusted_uid()) {
         return Ok(false);
     }
     let namespace = |dir: &Path| {
@@ -119,7 +138,7 @@ fn is_of_the_host(fs: &Fs, proc_root: &Path, dir: &Path) -> Result<bool, Incompl
     Ok(namespace(dir)? == namespace(&proc_root.join("self"))?)
 }
 
-/// Every unix socket the daemons name. `net_unix` is the text of
+/// Every unix socket the daemons that count name. `net_unix` is the text of
 /// `/proc/net/unix`. Anything that cannot be read or judged is "unknown".
 pub(super) fn find(
     fs: &Fs,
@@ -127,6 +146,7 @@ pub(super) fn find(
     daemon_json: &Path,
     net_unix: &[u8],
     max_entries: usize,
+    counts: &Counts<'_>,
 ) -> Result<Vec<Declared>, &'static str> {
     let unknown = reason::MOUNTS_UNKNOWN;
     let mut out = Found::default();
@@ -161,6 +181,13 @@ pub(super) fn find(
         let comm = comm.strip_suffix(b"\n").unwrap_or(&comm);
         if comm != b"dockerd" && comm != b"podman" {
             continue;
+        }
+        // One whose uids cannot be read now (it has ended, most likely) is
+        // judged as one that counts: what is read of it next says.
+        match uids_of(fs, &dir) {
+            Ok(Some(uids)) if !counts(&uids) => continue,
+            Ok(_) => {}
+            Err(_) => return Err(unknown),
         }
         let cmdline = match fs.read_plain(&dir.join("cmdline"), FILE_MAX) {
             Ok(Some(c)) => c,
@@ -331,6 +358,7 @@ mod tests {
                 Path::new("/etc/docker/daemon.json"),
                 table.as_bytes(),
                 1000,
+                &|_| true,
             )
         }
     }
@@ -460,6 +488,39 @@ mod tests {
         assert_eq!(paths(t.find(HEADER)), [("/e/f.sock".to_owned(), true)]);
         std::fs::write(t.root.join("etc/other.json"), r#"{"hosts": ["tcp://x:1"]}"#).unwrap();
         assert_eq!(t.find(HEADER), Err(reason::MOUNTS_UNKNOWN));
+    }
+
+    /// Another user's process that calls itself `dockerd` and names a host
+    /// that cannot be asked does not count where the caller says that user's
+    /// do not: it cannot stop every write. Root's always counts.
+    #[test]
+    fn whose_daemons_count_is_the_callers_to_say() {
+        let t = tree();
+        let own = t.fs.trusted_uid();
+        let other = own + 1;
+        t.process("15", "dockerd", &["-H", "tcp://0.0.0.0:2375"]);
+        t.process("16", "podman", &["system", "service", "tcp:0.0.0.0:8080"]);
+        // Root's: any of its uids is root's.
+        let only_ours = |uids: &[u32; 4]| uids.contains(&own);
+        let find = |counts: &Counts<'_>| {
+            find(
+                &t.fs,
+                Path::new("/proc"),
+                Path::new("/etc/docker/daemon.json"),
+                HEADER.as_bytes(),
+                1000,
+                counts,
+            )
+        };
+        assert_eq!(find(&only_ours), Err(reason::MOUNTS_UNKNOWN));
+        t.identity("15", [other; 4], "mnt:[1]");
+        assert_eq!(find(&only_ours), Err(reason::MOUNTS_UNKNOWN));
+        t.identity("16", [other; 4], "mnt:[1]");
+        assert_eq!(find(&only_ours), Ok(Vec::new()));
+        assert_eq!(find(&|_| true), Err(reason::MOUNTS_UNKNOWN));
+        // Set-user-ID: one uid is root's, so it is not someone else's alone.
+        t.identity("16", [other, own, own, own], "mnt:[1]");
+        assert_eq!(find(&only_ours), Err(reason::MOUNTS_UNKNOWN));
     }
 
     /// The file would say where the daemon listens; that it is "unknown"

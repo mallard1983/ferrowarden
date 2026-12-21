@@ -322,9 +322,28 @@ impl HostFs<'_> {
     }
 
     /// Whether `path` is a protected file: one the operator lists or one the
-    /// installer wrote.
-    pub(crate) fn protected(&self, path: &str) -> bool {
-        self.listed(path) || self.written.iter().any(|w| w == path)
+    /// installer wrote, under any name the mount table gives it, or where a
+    /// link in a protected path leads (`/home` can be a link to `/srv/home`).
+    /// An input is read without following a link, and it has one link, so
+    /// these are all its names.
+    pub(crate) fn protected(&self, path: &str) -> Result<bool, Refusal> {
+        let unreadable = Refusal(reason::HOST_UNREADABLE);
+        let names = self.mounts.aliases(path).ok_or(unreadable)?;
+        if names.iter().any(|n| self.listed(n)) {
+            return Ok(true);
+        }
+        for w in self.written {
+            if self.mounts.holds(path, w).ok_or(unreadable)? {
+                return Ok(true);
+            }
+        }
+        self.shows_led(
+            path,
+            self.lists
+                .iter()
+                .flat_map(ProtectedList::literal_paths)
+                .chain(self.written.iter().cloned()),
+        )
     }
 
     /// Whether a bind of `source` shows where one of `paths` leads, when that

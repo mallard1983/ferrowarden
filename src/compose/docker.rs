@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use zeroize::Zeroizing;
 
-use super::landlock::Domain;
+use super::landlock::{start_of, Domain, Start};
 use super::Refusal;
 use crate::unix_http::{http, http_get};
 
@@ -300,10 +300,17 @@ impl Docker {
         cmd
     }
 
+    /// What the Compose program needs to start. One that is no ELF program
+    /// (a script, say) would need more than the domain gives it.
+    fn start(&self) -> Result<Start, Refusal> {
+        start_of(&self.compose).or(refuse(reason::COMPOSE_UNUSABLE))
+    }
+
     /// Whether the Compose that is there is new enough.
     pub(crate) fn check_version(&self) -> Result<(), Refusal> {
         let bad = Refusal(reason::COMPOSE_UNUSABLE);
-        let domain = Domain::reading(&[], &self.compose).or(refuse(reason::NO_LANDLOCK))?;
+        let domain =
+            Domain::reading(&[], &self.compose, self.start()?).or(refuse(reason::NO_LANDLOCK))?;
         let mut cmd = self.command();
         cmd.args(["version", "--short"]);
         let out = self.confined(cmd, domain).map_err(|_| bad)?;
@@ -325,7 +332,8 @@ impl Docker {
         files: &[&Path],
         resolve_env: bool,
     ) -> Result<Zeroizing<Vec<u8>>, Refusal> {
-        let domain = Domain::reading(files, &self.compose).or(refuse(reason::NO_LANDLOCK))?;
+        let domain =
+            Domain::reading(files, &self.compose, self.start()?).or(refuse(reason::NO_LANDLOCK))?;
         let mut cmd = self.command();
         cmd.arg("--project-name")
             .arg(project)

@@ -930,13 +930,8 @@ fn sample_t() -> T {
 fn a_real_render_with_every_allowed_key_is_accepted() {
     let t = sample_t();
     let v = t.run().unwrap();
-    assert_eq!(v.services, ["db", "web"]);
     assert!(v.holders.is_empty());
     assert_eq!(v.volumes, ["demo_v1"]);
-    assert_eq!(
-        v.handed,
-        BTreeSet::from(["/w/c.txt".to_string(), "/w/s.txt".to_string()])
-    );
     assert_eq!(v.binds.len(), 3);
 }
 
@@ -1035,7 +1030,6 @@ fn an_unknown_key_at_every_level_is_refused() {
 fn the_verdict_says_what_was_accepted() {
     let t = T::new();
     let v = t.run().unwrap();
-    assert_eq!(v.services, ["db", "web"]);
     assert!(v.holders.is_empty());
     assert_eq!(
         v.binds,
@@ -1045,7 +1039,6 @@ fn the_verdict_says_what_was_accepted() {
             read_only: true
         }]
     );
-    assert_eq!(v.handed, BTreeSet::from(["/srv/app/s.txt".to_string()]));
     assert_eq!(v.volumes, ["app_data"]);
 }
 
@@ -1438,4 +1431,20 @@ fn an_image_may_come_from_an_ipv6_registry() {
         let want = (!ok).then_some(Refusal(reason::IMAGE_NOT_PINNED));
         assert_eq!(t.run().err(), want, "{name}");
     }
+}
+
+/// A record of 0.5.0 has two more members in its verdict; it is still read.
+#[test]
+fn a_verdict_of_0_5_0_is_still_read() {
+    let old = serde_json::json!({
+        "services": ["db", "web"],
+        "holders": ["db"],
+        "binds": [],
+        "handed": ["/srv/app/s.txt"],
+        "volumes": ["app_data"],
+        "held_volumes": ["app_data"],
+    });
+    let v: Verdict = serde_json::from_value(old).unwrap();
+    assert_eq!(v.holders, BTreeSet::from(["db".to_string()]));
+    assert_eq!(v.volumes, ["app_data"]);
 }

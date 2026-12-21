@@ -717,6 +717,50 @@ fn e2e_what_a_protected_link_leads_to_is_protected() {
     }
 }
 
+/// The run user moves a protected file of a directory it owns away from its
+/// protected name. Nothing is at that name now, so neither the name nor the
+/// inode tells: what is refused is a file that is not the run user's in a
+/// directory it can change, at any depth.
+#[test]
+#[ignore = "needs the host of scripts/read-helper-test.sh"]
+fn e2e_what_the_run_user_could_have_moved_is_not_shown() {
+    let lab = Lab::new();
+    sh(&format!(
+        "mkdir -p /srv/drop/logs && chown -R {RUN_USER} /srv/drop"
+    ));
+    // Root's, as `write-file` makes it.
+    put("/srv/drop/secret.env", lab.secret.as_bytes(), 0o600);
+    let list = protecting(&["/srv/drop/secret.env"]);
+    sh(&format!(
+        "setpriv --reuid={RUN_USER} --regid={RUN_USER} --clear-groups \
+         mv /srv/drop/secret.env /srv/drop/logs/app.log"
+    ));
+    let moved = "/srv/drop/logs/app.log";
+    for allow in ["/srv/drop/logs", moved] {
+        lab.define(&format!(
+            "target host-a\nrun {ATTACK} cat {moved}\nallow {allow}\n"
+        ));
+        lab.refused_by(reason::FILE_MOVABLE, &[Layer::Movable], &list);
+    }
+    // A directory of root's in between does not help: the run user can
+    // move the whole of it.
+    sh("chown root /srv/drop/logs && chmod 0755 /srv/drop/logs");
+    lab.define(&format!(
+        "target host-a\nrun {ATTACK} cat {moved}\nallow /srv/drop/logs\n"
+    ));
+    lab.refused_by(reason::FILE_MOVABLE, &[Layer::Movable], &list);
+    // Where the run user can change no directory, another user's file is
+    // shown, and it is not as soon as the run user can change one above.
+    sh("chown -R root /srv/drop && chown fwapp /srv/drop/logs");
+    assert!(lab.without(&[]).ran(), "nothing the run user can change");
+    sh(&format!("chown {RUN_USER} /srv/drop"));
+    assert_eq!(lab.without(&[]).refused(), Some(reason::FILE_MOVABLE));
+
+    // The run user's own file is shown: it can read that without the helper.
+    sh(&format!("chown {RUN_USER} {moved}"));
+    assert!(lab.got(&lab.without(&[])));
+}
+
 #[test]
 #[ignore = "needs the host of scripts/read-helper-test.sh"]
 fn e2e_only_plain_files_of_the_directory_are_shown() {

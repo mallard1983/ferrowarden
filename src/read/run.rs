@@ -138,7 +138,7 @@ pub(crate) fn run(cfg: &Config, caller: &Caller) -> Result<Ended, Refusal> {
         return refuse(reason::NOT_ROOT);
     }
     let fs = fsx::Fs::new(PathBuf::from("/"), 0);
-    let user = run_user(&fs, caller.uid)?;
+    let (user, run_users) = run_user(&fs, caller.uid)?;
     let state = fs
         .open_private_dir(&cfg.state, false)
         .map_err(not_prepared)?;
@@ -197,6 +197,7 @@ pub(crate) fn run(cfg: &Config, caller: &Caller) -> Result<Ended, Refusal> {
         &fs,
         &host_reads,
         &served.via_docker,
+        &|uid| run_users.iter().any(|u| u.owns(uid)),
         &mounts(&fs)?,
         &cfg.layers,
     )?;
@@ -263,8 +264,8 @@ fn mounts(fs: &fsx::Fs) -> Result<Mounts, Refusal> {
         .ok_or(Refusal(reason::HOST_UNREADABLE))
 }
 
-/// The run user that called.
-fn run_user(fs: &fsx::Fs, uid: Option<u32>) -> Result<RunIds, Refusal> {
+/// The run user that called, and every run user of the host.
+fn run_user(fs: &fsx::Fs, uid: Option<u32>) -> Result<(RunIds, Vec<RunIds>), Refusal> {
     let text = |path: &str| -> Result<String, Refusal> {
         let bytes = fs
             .read_plain(Path::new(path), accounts::MAX_FILE)
@@ -279,11 +280,13 @@ fn run_user(fs: &fsx::Fs, uid: Option<u32>) -> Result<RunIds, Refusal> {
         crate::install::RUN_SHELL,
     )
     .map_err(not_prepared)?;
-    accounts
-        .run_ids()
-        .into_iter()
+    let all = accounts.run_ids();
+    let caller = all
+        .iter()
         .find(|u| Some(u.uid) == uid && u.uid != 0)
-        .ok_or(Refusal(reason::NOT_RUN_USER))
+        .cloned()
+        .ok_or(Refusal(reason::NOT_RUN_USER))?;
+    Ok((caller, all))
 }
 
 /// The definition of the read, and the hash of its text.

@@ -510,7 +510,24 @@ fn e2e_what_would_show_a_secret_is_refused() {
     );
     put("/srv/app/unlisted.labels", b"a=b\n", 0o644);
     put("/srv/app/unlisted.env", b"A=b\n", 0o644);
+    // A file of the system that is not a library: Compose cannot read it.
+    put(
+        "/usr/share/fw-unlisted.yml",
+        b"services: {x: {labels: {a: b}}}\n",
+        0o644,
+    );
     std::os::unix::fs::symlink("/srv/app/.env", "/srv/app/data/link").unwrap();
+    // A file of a library directory: a plugin that the loader starts can
+    // read it, and then it is the check on the inputs that refuses it.
+    let plugin = docker::PLUGINS
+        .iter()
+        .map(Path::new)
+        .find(|p| p.exists())
+        .expect("a compose plugin");
+    let library_file = match crate::compose::landlock::start_of(plugin) {
+        Ok(crate::compose::landlock::Start::Loader) => reason::FILE_NOT_REGISTERED,
+        _ => docker::reason::RENDER_FAILED,
+    };
     for (extra, why) in [
         // Another file of the host, by every way Compose can name one.
         (
@@ -525,15 +542,11 @@ fn e2e_what_would_show_a_secret_is_refused() {
             "    env_file: [./unlisted.env]\n",
             docker::reason::RENDER_FAILED,
         ),
-        // A file of the program directories can be opened, so it is the
-        // check on the inputs that refuses it.
+        ("    env_file: [/usr/lib/os-release]\n", library_file),
+        ("    label_file: [/usr/lib/os-release]\n", library_file),
         (
-            "    env_file: [/usr/lib/os-release]\n",
-            reason::FILE_NOT_REGISTERED,
-        ),
-        (
-            "    label_file: [/usr/lib/os-release]\n",
-            reason::FILE_NOT_REGISTERED,
+            "    extends: {file: /usr/share/fw-unlisted.yml, service: x}\n",
+            docker::reason::RENDER_FAILED,
         ),
         (
             "    extends: {file: ./unlisted.yml, service: x}\n",

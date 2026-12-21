@@ -172,17 +172,15 @@ pub(crate) struct Bind {
     pub read_only: bool,
 }
 
-/// What an accepted project turned out to be.
+/// What an accepted project turned out to be: what a recheck needs. A record
+/// of 0.5.0 also has `services` and `handed`, which nothing read; they are
+/// passed over, so such a record can still be read.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Verdict {
-    /// Service names, sorted.
-    pub services: Vec<String>,
     /// Services that hold a secret, or share a volume with one that does.
     pub holders: BTreeSet<String>,
     /// Every bind mount, in service order.
     pub binds: Vec<Bind>,
-    /// File sources that secrets and configs hand to services.
-    pub handed: BTreeSet<String>,
     /// The real names of the project's volumes.
     pub volumes: Vec<String>,
     /// Those that a service holding a secret mounts.
@@ -374,10 +372,8 @@ pub(crate) fn check(
     }
 
     let mut verdict = Verdict {
-        services: Vec::new(),
         holders: BTreeSet::new(),
         binds: Vec::new(),
-        handed: declared.handed.clone(),
         volumes: declared.volume_names(),
         held_volumes: BTreeSet::new(),
     };
@@ -390,7 +386,6 @@ pub(crate) fn check(
         if mounts > MAX_MOUNTS {
             return Err(refuse(reason::TOO_MANY_MOUNTS));
         }
-        verdict.services.push(name.clone());
         if found.holds {
             verdict.holders.insert(name.clone());
         }

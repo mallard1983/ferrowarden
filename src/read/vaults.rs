@@ -14,6 +14,14 @@
 //!   ([`HostReads`]). With fewer `service` lines than services that run, the
 //!   call is refused (`vault_not_named`).
 //!
+//! A process of a run user does not count, nor does the runtime of one: every
+//! one of its uids a run user's. What a run user's process holds, the run
+//! user can read without the helper, and a run user (the agent, through a
+//! run) could otherwise stop every read with a program called `vault`. A
+//! process of any other account counts, whoever it is: a vault can run as a
+//! service account or as a person's own login, and no rule tells those from
+//! a program that only has the name.
+//!
 //! A container that root's own runtimes do not list (a user's rootless one,
 //! or one in another container host such as LXC) counts as outside one. What
 //! a user's runtime says can add to what is protected, and takes nothing
@@ -504,8 +512,10 @@ fn proc_file(fs: &Fs, pid: &str, name: &str) -> Result<Option<String>, Refusal> 
 }
 
 /// Every process of one of [`PROGRAMS`], in a container or outside one: by
-/// the name of its file, or else the name the kernel shows for it.
-fn running(fs: &Fs) -> Result<Vec<Running>, Refusal> {
+/// the name of its file, or else the name the kernel shows for it. A process
+/// all of whose uids are a run user's (`run_user`) is passed over (see the
+/// module comment).
+fn running(fs: &Fs, run_user: &dyn Fn(u32) -> bool) -> Result<Vec<Running>, Refusal> {
     let known = |name: &OsStr| PROGRAMS.iter().copied().find(|p| name == *p);
     let mut out = Vec::new();
     for entry in fs
@@ -531,6 +541,13 @@ fn running(fs: &Fs) -> Result<Vec<Running>, Refusal> {
         let Some(program) = by_file.or(by_name) else {
             continue;
         };
+        let dir = Path::new("/proc").join(name);
+        match crate::install::uids_of(fs, &dir).map_err(unreadable)? {
+            Some(uids) if uids.iter().all(|u| run_user(*u)) => continue,
+            Some(_) => {}
+            // Ended since it was found.
+            None => continue,
+        }
         out.push(Running {
             pid: name.parse().map_err(unreadable)?,
             program,
@@ -596,27 +613,36 @@ fn is_time_zone(path: &str) -> bool {
 
 /// Every path nothing at or under which may be shown, on top of the protected
 /// files, or a refusal. `mounts` is the host's mount table.
+/// `run_user` says whether a uid is one of the host's run users' (or of
+/// their containers'): their processes and runtimes do not count.
 pub(crate) fn places(
     fs: &Fs,
     conf: &HostReads,
     via_docker: &[String],
+    run_user: &dyn Fn(u32) -> bool,
     mounts: &Mounts,
     layers: &Layers,
 ) -> Result<Vec<String>, Refusal> {
     let until = Instant::now() + ASK_TIME;
     let mut places = Vec::new();
     let mut runtimes = Vec::new();
-    crate::install::ask_runtimes(fs, via_docker, until, &mut |socket, uid, until| {
-        runtimes.push(Runtime::ask(socket, uid, until, &mut places)?);
-        Ok(())
-    })
+    crate::install::ask_runtimes(
+        fs,
+        via_docker,
+        run_user,
+        until,
+        &mut |socket, uid, until| {
+            runtimes.push(Runtime::ask(socket, uid, until, &mut places)?);
+            Ok(())
+        },
+    )
     // The search itself has the installer's word for the same thing.
     .map_err(|_| Refusal(UNKNOWN))?;
     // After the containers: a container that is started between the two is not
     // on the list, so what runs in it counts as outside one.
     let mut within = HashSet::new();
     let mut outside = Vec::new();
-    for r in running(fs)? {
+    for r in running(fs, run_user)? {
         let mut container = None;
         for rt in runtimes.iter().filter(|rt| rt.uid == 0) {
             container = container.or(rt.container_of(fs, &r, until)?);

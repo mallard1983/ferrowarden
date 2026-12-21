@@ -12,6 +12,7 @@ use crate::install::fsx::{cstring, errno};
 const SYS_OPEN_TREE: libc::c_long = 428;
 const SYS_MOVE_MOUNT: libc::c_long = 429;
 const SYS_OPENAT2: libc::c_long = 437;
+const SYS_FACCESSAT2: libc::c_long = 439;
 const SYS_MOUNT_SETATTR: libc::c_long = 442;
 
 const OPEN_TREE_CLONE: libc::c_int = 1;
@@ -78,6 +79,31 @@ pub(crate) fn openat2(dir: RawFd, name: &OsStr, flags: i32, resolve: u64) -> Res
             std::mem::size_of::<OpenHow>() as libc::c_long,
         )
     })
+}
+
+/// Whether the calling thread's effective ids may write to the file or
+/// directory `fd` is open on (`faccessat2` with `AT_EACCESS` and
+/// `AT_EMPTY_PATH`): the kernel's own answer, with access lists and
+/// read-only mounts in it.
+pub(crate) fn may_write(fd: &OwnedFd) -> Result<bool, i32> {
+    // SAFETY: the path is an empty NUL-terminated string; the rest are
+    // integers.
+    let rc = unsafe {
+        libc::syscall(
+            SYS_FACCESSAT2,
+            fd.as_raw_fd() as libc::c_long,
+            c"".as_ptr(),
+            libc::W_OK as libc::c_long,
+            (libc::AT_EACCESS | libc::AT_EMPTY_PATH) as libc::c_long,
+        )
+    };
+    if rc == 0 {
+        return Ok(true);
+    }
+    match errno() {
+        libc::EACCES | libc::EPERM | libc::EROFS => Ok(false),
+        e => Err(e),
+    }
 }
 
 /// Mounts the very file `file` is open on at `name` in `dir`, with `attrs`.

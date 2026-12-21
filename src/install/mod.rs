@@ -71,6 +71,10 @@ pub(crate) mod start;
 mod stores;
 pub(crate) mod written;
 
+// For `ferrowarden-read`, which asks whose a process is.
+#[allow(unused_imports)]
+pub(crate) use daemons::uids_of;
+
 /// Why a call was refused: one of the codes in [`reason`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Refusal(pub &'static str);
@@ -305,13 +309,15 @@ impl Config {
 }
 
 /// Asks every container runtime of this host, a user's rootless one too, the
-/// way a `write-file` with a group does ([`mounts`]). An error is a runtime
-/// that cannot be asked, or a refusal of `ask`. For `ferrowarden-read`,
-/// which shares this code.
+/// way a `write-file` with a group does ([`mounts`]), but not those of the
+/// users `never`: the run users, whose containers reach nothing they cannot
+/// reach themselves. An error is a runtime that cannot be asked, or a
+/// refusal of `ask`. For `ferrowarden-read`, which shares this code.
 #[allow(dead_code)]
 pub(crate) fn ask_runtimes(
     fs: &fsx::Fs,
     via_docker: &[String],
+    never: &dyn Fn(u32) -> bool,
     deadline: Instant,
     ask: &mut mounts::Ask<'_>,
 ) -> Result<(), &'static str> {
@@ -323,7 +329,7 @@ pub(crate) fn ask_runtimes(
         &cfg.sockets,
         ask,
         cfg.trusted_uid,
-        true,
+        mounts::Others { asked: true, never },
         deadline,
     )
 }

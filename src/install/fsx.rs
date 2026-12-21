@@ -8,7 +8,9 @@
 //! uid (root outside the tests), not writable by group or other, and with no
 //! access ACL that grants anyone else write. A symlink anywhere is refused,
 //! so nothing a run user can arrange changes where a name leads between the
-//! check and the use. The installer never creates a directory.
+//! check and the use. The installer creates no directory on the way to a
+//! file it writes; the only one it makes is its own record's,
+//! `/var/lib/ferrowarden-install/written`, under a directory root made.
 
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::File;

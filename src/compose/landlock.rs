@@ -1,5 +1,10 @@
 //! The domain Compose renders a project in: it can read the files it is
-//! given and the system's program directories, and nothing else.
+//! given, and nothing else but the libraries its program needs to start.
+//! Compose is a static program as Docker ships it, and then it can read no
+//! other file at all: an `include` or `extends` of a file under `/usr` fails
+//! as one of `/etc` does. A Compose that the loader starts can read the
+//! system's library directories too, since the loader needs them; nothing of
+//! the host's own is kept there.
 //!
 //! The helper is root, so a compose file that named any file of the host
 //! (`env_file: /proc/1/environ`, an `include` of somewhere else) would be
@@ -35,9 +40,21 @@ const SCOPE_ALL: u64 = 3;
 /// The version that added the scopes, as for the wrapper's runs.
 const ABI_MIN: libc::c_long = 6;
 
-/// Where programs and their libraries are. No secret of the host is kept
-/// there, and the loader needs them.
-const PROGRAM_DIRS: &[&str] = &["/bin", "/lib", "/lib64", "/usr"];
+/// Where the loader finds libraries. No secret of the host is kept there.
+const LIBRARY_DIRS: &[&str] = &[
+    "/lib",
+    "/lib32",
+    "/lib64",
+    "/libx32",
+    "/usr/lib",
+    "/usr/lib32",
+    "/usr/lib64",
+    "/usr/libx32",
+    "/usr/local/lib",
+];
+
+/// The most program headers read of a program.
+const MAX_PROGRAM_HEADERS: usize = 256;
 
 #[repr(C)]
 struct RulesetAttr {
@@ -88,6 +105,80 @@ fn add(ruleset: &OwnedFd, path: &Path, allowed: u64) -> Result<(), Unavailable> 
     }
 }
 
+/// What a program needs to start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Start {
+    /// Nothing: it is static.
+    Alone,
+    /// The loader it names, and the libraries.
+    Loader,
+}
+
+/// The program is not one this host can be sure of: not an ELF file, or one
+/// that cannot be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NotAProgram;
+
+/// What the program at `path` needs to start: whether it names a loader
+/// (`PT_INTERP`).
+// `ferrowarden-read`, which shares this file, does not ask.
+#[allow(dead_code)]
+pub(crate) fn start_of(path: &Path) -> Result<Start, NotAProgram> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path).map_err(|_| NotAProgram)?;
+    let mut head = Vec::new();
+    file.take(64 * 1024)
+        .read_to_end(&mut head)
+        .map_err(|_| NotAProgram)?;
+    start_in(&head)
+}
+
+/// [`start_of`] on the first bytes of the file.
+fn start_in(head: &[u8]) -> Result<Start, NotAProgram> {
+    if head.get(..4) != Some(b"\x7fELF") {
+        return Err(NotAProgram);
+    }
+    let wide = match head.get(4) {
+        Some(1) => false,
+        Some(2) => true,
+        _ => return Err(NotAProgram),
+    };
+    let little = match head.get(5) {
+        Some(1) => true,
+        Some(2) => false,
+        _ => return Err(NotAProgram),
+    };
+    let int = |at: usize, len: usize| -> Result<u64, NotAProgram> {
+        let bytes = head.get(at..at + len).ok_or(NotAProgram)?;
+        let mut v = 0u64;
+        for i in 0..len {
+            let b = if little { bytes[len - 1 - i] } else { bytes[i] };
+            v = (v << 8) | u64::from(b);
+        }
+        Ok(v)
+    };
+    let (phoff, phentsize, phnum) = if wide {
+        (int(0x20, 8)?, int(0x36, 2)?, int(0x38, 2)?)
+    } else {
+        (int(0x1c, 4)?, int(0x2a, 2)?, int(0x2c, 2)?)
+    };
+    let phoff = usize::try_from(phoff).map_err(|_| NotAProgram)?;
+    let (phentsize, phnum) = (phentsize as usize, phnum as usize);
+    if phnum > MAX_PROGRAM_HEADERS || phentsize < 4 {
+        return Err(NotAProgram);
+    }
+    const PT_INTERP: u64 = 3;
+    for i in 0..phnum {
+        let at = phoff
+            .checked_add(i.checked_mul(phentsize).ok_or(NotAProgram)?)
+            .ok_or(NotAProgram)?;
+        if int(at, 4)? == PT_INTERP {
+            return Ok(Start::Loader);
+        }
+    }
+    Ok(Start::Alone)
+}
+
 /// What a rule of [`Domain::of`] allows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Access {
@@ -119,26 +210,32 @@ impl Access {
 
 impl Domain {
     /// A domain that can read `files` (each a file, by its place now) and run
-    /// what is in the program directories or is `program`.
+    /// `program`, which needs `start` to start ([`start_of`]).
     // `ferrowarden-read`, which shares this file, makes its own list.
     #[allow(dead_code)]
-    pub(crate) fn reading(files: &[&Path], program: &Path) -> Result<Self, Unavailable> {
+    pub(crate) fn reading(
+        files: &[&Path],
+        program: &Path,
+        start: Start,
+    ) -> Result<Self, Unavailable> {
         let mut rules = Vec::new();
-        for dir in PROGRAM_DIRS {
-            let dir = Path::new(dir);
-            match openat(libc::AT_FDCWD, dir.as_os_str(), libc::O_PATH, 0) {
-                Ok(_) => rules.push((dir, Access::Programs)),
-                // Not every host has all of them.
-                Err(libc::ENOENT) => {}
-                Err(_) => return Err(Unavailable),
+        if start == Start::Loader {
+            for dir in LIBRARY_DIRS {
+                let dir = Path::new(dir);
+                match openat(libc::AT_FDCWD, dir.as_os_str(), libc::O_PATH, 0) {
+                    Ok(_) => rules.push((dir, Access::Programs)),
+                    // Not every host has all of them.
+                    Err(libc::ENOENT) => {}
+                    Err(_) => return Err(Unavailable),
+                }
+            }
+            let cache = Path::new("/etc/ld.so.cache");
+            if cache.exists() {
+                rules.push((cache, Access::File));
             }
         }
         rules.push((program, Access::Program));
         rules.push((Path::new("/dev/null"), Access::ReadWrite));
-        let cache = Path::new("/etc/ld.so.cache");
-        if cache.exists() {
-            rules.push((cache, Access::File));
-        }
         for file in files {
             debug_assert!(!file.as_os_str().as_bytes().is_empty());
             rules.push((file, Access::File));
@@ -209,5 +306,89 @@ impl Domain {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::CString;
+
+    use super::*;
+
+    /// An ELF header of 64 bits, little-endian, with program headers of the
+    /// types `types` right after it.
+    fn elf(types: &[u32]) -> Vec<u8> {
+        let mut h = vec![0u8; 64];
+        h[..4].copy_from_slice(b"\x7fELF");
+        h[4] = 2;
+        h[5] = 1;
+        h[0x20..0x28].copy_from_slice(&64u64.to_le_bytes());
+        h[0x36..0x38].copy_from_slice(&56u16.to_le_bytes());
+        h[0x38..0x3a].copy_from_slice(&(types.len() as u16).to_le_bytes());
+        for t in types {
+            let mut ph = vec![0u8; 56];
+            ph[..4].copy_from_slice(&t.to_le_bytes());
+            h.extend(ph);
+        }
+        h
+    }
+
+    #[test]
+    fn a_program_that_names_a_loader_needs_the_libraries() {
+        // PT_LOAD, PT_DYNAMIC, PT_INTERP.
+        assert_eq!(start_in(&elf(&[1, 2, 3])), Ok(Start::Loader));
+        // Static, and static-pie (with PT_DYNAMIC and no loader).
+        assert_eq!(start_in(&elf(&[1])), Ok(Start::Alone));
+        assert_eq!(start_in(&elf(&[1, 2])), Ok(Start::Alone));
+        // Cut short, or no ELF file at all.
+        let whole = elf(&[1, 3]);
+        assert_eq!(start_in(&whole[..100]), Err(NotAProgram));
+        assert_eq!(start_in(b"#!/bin/sh\n"), Err(NotAProgram));
+        let mut odd = elf(&[1]);
+        odd[4] = 3;
+        assert_eq!(start_in(&odd), Err(NotAProgram));
+        // This test program is the loader's.
+        let me = std::env::current_exe().unwrap();
+        assert_eq!(start_of(&me), Ok(Start::Loader));
+    }
+
+    /// Whether a child in the domain of `start` can open `path`.
+    fn opens(start: Start, path: &str) -> bool {
+        let me = std::env::current_exe().unwrap();
+        let domain = Domain::reading(&[], &me, start).unwrap();
+        let path = CString::new(path).unwrap();
+        // SAFETY: the child makes plain system calls and ends with `_exit`.
+        unsafe {
+            let pid = libc::fork();
+            assert!(pid >= 0, "fork");
+            if pid == 0 {
+                let ok = domain.enter().is_ok()
+                    && libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) >= 0;
+                libc::_exit(i32::from(!ok));
+            }
+            let mut status = 0;
+            assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0
+        }
+    }
+
+    /// A file under `/usr` that is not a library is out of reach, and a
+    /// static Compose reaches no library either.
+    #[test]
+    fn a_static_program_reads_nothing_of_the_system() {
+        let library = std::fs::read_dir("/usr/lib")
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| p.symlink_metadata().is_ok_and(|m| m.is_file()))
+            .expect("a file in /usr/lib");
+        let library = library.to_str().unwrap();
+        let other = "/usr/share/zoneinfo/UTC";
+        assert!(Path::new(other).exists(), "the test needs {other}");
+        assert!(opens(Start::Loader, library));
+        assert!(!opens(Start::Loader, other));
+        assert!(!opens(Start::Alone, library));
+        assert!(!opens(Start::Alone, other));
+        assert!(!opens(Start::Loader, "/etc/hostname"));
     }
 }

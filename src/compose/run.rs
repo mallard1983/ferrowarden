@@ -264,18 +264,21 @@ fn wrote_on(
 /// Whether every input of a generation that is protected now was protected
 /// when it was made and is one the installer wrote for the host the
 /// generation was checked against (the record's, not the calling ticket's).
-fn inputs_still_ours<'p>(
+fn inputs_still_ours<'p, E>(
     written: &[written::Written],
     record: &Record,
     inputs: impl Iterator<Item = &'p str>,
-    protected_now: &dyn Fn(&str) -> bool,
-) -> bool {
-    let mut inputs = inputs;
-    inputs.all(|path| {
-        !protected_now(path)
-            || (record.protected.contains(path)
+    protected_now: &dyn Fn(&str) -> Result<bool, E>,
+) -> Result<bool, E> {
+    for path in inputs {
+        if protected_now(path)?
+            && !(record.protected.contains(path)
                 && wrote_on(written, &record.host, record.port, path, None))
-    })
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 struct Helper<'a> {
@@ -729,13 +732,19 @@ impl<'a> Helper<'a> {
         // secret. And it must still be one that `write-file` wrote on the
         // host the generation's `up` named, not the host this call's ticket
         // names: one machine may be listed under two host names.
-        if !inputs_still_ours(
+        let ours = inputs_still_ours(
             &host.written,
             &record,
             then.inputs().map(|(_, path)| path),
             &|path| fs.protected(path),
-        ) {
-            return Ok(Some(Refusal(reason::INPUT_NOT_WRITTEN_HERE)));
+        );
+        match ours {
+            Ok(true) => {}
+            Ok(false) => return Ok(Some(Refusal(reason::INPUT_NOT_WRITTEN_HERE))),
+            Err(Refusal(hostfs::reason::HOST_UNREADABLE)) => {
+                return refuse(reason::RECHECK_INCOMPLETE)
+            }
+            Err(e) => return Err(e),
         }
         match policy::recheck(&record.verdict, &fs) {
             Ok(()) => Ok(None),
@@ -957,7 +966,7 @@ impl<'a> Helper<'a> {
         let mut files: BTreeMap<String, bool> = BTreeMap::new();
         let mut protected_env: BTreeSet<&str> = BTreeSet::new();
         for (path, (kind, captured)) in &before {
-            let protected = fs.protected(path);
+            let protected = fs.protected(path)?;
             if protected && !host.wrote(path, Some(&captured.sha384)) {
                 return refuse(reason::INPUT_NOT_WRITTEN_HERE);
             }
@@ -1147,6 +1156,11 @@ impl<'a> Helper<'a> {
                 label_network(network)?;
             }
         }
+        if let Some(Value::Object(volumes)) = found.rendered.get("volumes") {
+            for volume in volumes.values() {
+                no_reserved_label(volume)?;
+            }
+        }
         let run = Zeroizing::new(serde_json::to_vec(found.rendered).or(refuse(reason::INTERNAL))?);
         g.save(
             &run,
@@ -1158,9 +1172,12 @@ impl<'a> Helper<'a> {
                 protected: found
                     .before
                     .keys()
-                    .filter(|p| fs.protected(p))
-                    .map(|p| (*p).to_owned())
-                    .collect(),
+                    .filter_map(|p| match fs.protected(p) {
+                        Ok(true) => Some(Ok((*p).to_owned())),
+                        Ok(false) => None,
+                        Err(e) => Some(Err(e)),
+                    })
+                    .collect::<Result<_, _>>()?,
                 verdict: verdict.clone(),
             },
         )?;
@@ -1407,6 +1424,9 @@ fn service_files_are_inputs(named: &Value, env_inputs: &BTreeSet<&str>) -> Resul
 /// device files: a disk's device made in a bind mount, with a mode that lets
 /// everyone read it, would hand the whole disk to a run user of the host.
 fn harden(service: &mut Value, generation: &str) -> Result<(), Refusal> {
+    if let Some(deploy) = service.get("deploy") {
+        no_reserved_label(deploy)?;
+    }
     let service = service.as_object_mut().ok_or(Refusal(reason::INTERNAL))?;
     add_label(service, GENERATION_LABEL, generation)?;
     let drop = service.entry("cap_drop").or_insert(Value::Null);
@@ -1425,11 +1445,38 @@ fn label_network(network: &mut Value) -> Result<(), Refusal> {
     if network.is_null() {
         *network = serde_json::json!({});
     }
-    let network = network.as_object_mut().ok_or(Refusal(reason::INTERNAL))?;
     if network.get("external") == Some(&Value::Bool(true)) {
-        return Ok(());
+        return no_reserved_label(network);
     }
+    let network = network.as_object_mut().ok_or(Refusal(reason::INTERNAL))?;
     add_label(network, NETWORK_LABEL, "1")
+}
+
+/// Refuses a label of `of` (a service, its `deploy`, a network or a volume)
+/// that only the helper and Compose may set: these say which containers,
+/// networks and volumes are whose. Compose has turned every list of labels
+/// into a map.
+fn no_reserved_label(of: &Value) -> Result<(), Refusal> {
+    match of {
+        Value::Object(of) => reserved_labels(of),
+        Value::Null => Ok(()),
+        _ => refuse(reason::INTERNAL),
+    }
+}
+
+fn reserved_labels(of: &serde_json::Map<String, Value>) -> Result<(), Refusal> {
+    let labels = match of.get("labels") {
+        None | Some(Value::Null) => return Ok(()),
+        Some(Value::Object(labels)) => labels,
+        Some(_) => return refuse(reason::INTERNAL),
+    };
+    if labels
+        .keys()
+        .any(|k| k.starts_with("dev.ferrowarden.") || k.starts_with("com.docker.compose."))
+    {
+        return refuse(reason::LABEL_RESERVED);
+    }
+    Ok(())
 }
 
 fn add_label(
@@ -1437,18 +1484,12 @@ fn add_label(
     name: &str,
     value: &str,
 ) -> Result<(), Refusal> {
+    reserved_labels(of)?;
     let labels = of.entry("labels").or_insert(Value::Null);
     if labels.is_null() {
         *labels = serde_json::json!({});
     }
     let labels = labels.as_object_mut().ok_or(Refusal(reason::INTERNAL))?;
-    // These say which containers and networks are whose, so a project may not set them.
-    if labels
-        .keys()
-        .any(|k| k.starts_with("dev.ferrowarden.") || k.starts_with("com.docker.compose."))
-    {
-        return refuse(reason::LABEL_RESERVED);
-    }
     labels.insert(name.into(), value.into());
     Ok(())
 }
