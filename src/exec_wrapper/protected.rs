@@ -199,6 +199,14 @@ impl Walk {
                 };
             }
         };
+        // One that can be listed but not searched (`r--`) gives names that
+        // lead nowhere: it is where the walk stops, as for one that cannot be
+        // listed either, and not the entries below it, which cannot be looked
+        // at.
+        if !may(dir, libc::X_OK)? {
+            self.block(dir);
+            return Ok(None);
+        }
         let mut names = Vec::new();
         for entry in rd {
             self.tick()?;

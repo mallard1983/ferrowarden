@@ -876,6 +876,35 @@ fn a_directory_the_run_user_cannot_search_is_reported_for_the_subid_check() {
     mode(&app, 0o700);
 }
 
+/// A directory that can be listed but not searched is where the walk stops:
+/// it is reported, not the entries below it, whose owner cannot be looked at.
+#[test]
+fn a_directory_that_can_be_listed_but_not_searched_is_reported_itself() {
+    if is_root() {
+        return;
+    }
+    let t = tempfile::tempdir().unwrap();
+    put(t.path(), "secrets/team/token");
+    let secrets = t.path().join("secrets");
+    mode(&secrets, 0o444);
+    let got = expansion(&pats(&["/secrets/*/token", "/secrets/**/token"]), t.path());
+    let me = sys::getuid();
+    let owned = got
+        .as_ref()
+        .map(|g| {
+            (
+                first_owned_by(&g.blocked, me),
+                first_owned_by(&g.blocked, me + 1),
+            )
+        })
+        .map_err(|_| ());
+    mode(&secrets, 0o700);
+    let got = got.unwrap();
+    assert!(got.paths.is_empty());
+    assert_eq!(got.blocked, vec![secrets]);
+    assert_eq!(owned, Ok((Ok(Some(0)), Ok(None))));
+}
+
 // ---- the effective write of an access ACL ----
 
 /// An access ACL: owner rw, owning group `group`, `extra`, a mask of `mask`
