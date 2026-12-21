@@ -835,15 +835,33 @@ docker compose down
 # Then every client that imported the old ca.crt rejects the vault until it imports the
 # new bundle (docker compose cp ferrowarden:/ca-public/ca.crt ./vault-ca.crt; see
 # "Importing a bundle of two CAs" in docs/tls.md).
-# A backup made with this page before v0.6.0 has all three in /backup: each is
-# taken from /backup-keys when it is there, and from /backup when it isn't.
+# A backup made with this page before v0.6.0 has all three in /backup. Which of the
+# two a backup is goes by its keys archive, and the two are never mixed: with
+# /backup-keys/ferrowarden-keys.tar.gz the keys and the PKI come from /backup-keys,
+# without it (and with no PKI archive there either) both come from /backup, and a
+# backup with neither stops here.
 # The audit journal's place in the keys volume: `audit` (beside keys_file) unless you
 # set audit.journal_dir to another directory in it; then its path there. One outside
 # the volume is not in the backup: move it apart yourself before the start below.
 journal=audit
+keys_from=/backup-keys
+if sudo test ! -e "$keys_from/ferrowarden-keys.tar.gz"; then
+  if sudo test -e "$keys_from/internal-pki.tar.gz"; then
+    echo "$keys_from has a PKI archive and no keys archive: choose a backup that has both"
+    exit 1
+  fi
+  keys_from=/backup
+fi
+for vol in vaultwarden-data ferrowarden-keys; do
+  if [ "$vol" = vaultwarden-data ]; then from=/backup; else from=$keys_from; fi
+  if sudo test ! -e "$from/${vol}.tar.gz"; then
+    echo "No $from/${vol}.tar.gz: choose a backup that has it"
+    exit 1
+  fi
+done
 for vol in vaultwarden-data ferrowarden-keys internal-pki; do
-  from=/backup-keys
-  if [ "$vol" = vaultwarden-data ] || sudo test ! -e "$from/${vol}.tar.gz"; then
+  from=$keys_from
+  if [ "$vol" = vaultwarden-data ]; then
     from=/backup
   fi
   if [ "$vol" = internal-pki ] && sudo test ! -e "$from/${vol}.tar.gz"; then
@@ -867,16 +885,19 @@ for vol in vaultwarden-data ferrowarden-keys internal-pki; do
     docker run --rm -e j="$journal" -v "ferrowarden_${vol}:/data" -v /backup-keys:/out alpine \
       sh -c 'if [ -d "/data/$j" ]; then mv "/data/$j" "/out/audit-current-$(date +%Y%m%d%H%M%S)"; fi'
   fi
-  # What the volume holds now is kept in a volume of its own until the copy is done:
-  # a copy that fails leaves it to put back. Remove the -previous volumes once the
-  # stack runs as it should (docker volume rm).
+  # What the volume held before the restore is kept in a volume of its own: a copy
+  # that fails leaves it to put back. One that is there already is from a restore
+  # that stopped part way, and holds what the volume held before that one: it is
+  # kept as it is, so this can be run again. Remove the -previous volumes once the
+  # stack runs as it should (docker volume rm), and before the next restore.
   if docker volume inspect "ferrowarden_${vol}-previous" >/dev/null 2>&1; then
-    echo "ferrowarden_${vol}-previous is there from an earlier restore: look at it, remove it, run this again"
-    exit 1
+    echo "Keeping ferrowarden_${vol}-previous from the restore before"
+  else
+    docker volume create "ferrowarden_${vol}-previous"
+    docker run --rm -v "ferrowarden_${vol}:/data:ro" -v "ferrowarden_${vol}-previous:/keep" alpine \
+      cp -a /data/. /keep/ || {
+      docker volume rm "ferrowarden_${vol}-previous"; exit 1; }
   fi
-  docker volume create "ferrowarden_${vol}-previous"
-  docker run --rm -v "ferrowarden_${vol}:/data:ro" -v "ferrowarden_${vol}-previous:/keep" alpine \
-    cp -a /data/. /keep/
   docker run --rm -v "ferrowarden_${vol}:/data" -v "ferrowarden_${vol}-restore:/from:ro" alpine \
     sh -c 'find /data -mindepth 1 -delete && cp -a /from/. /data/'
   docker volume rm "ferrowarden_${vol}-restore"
