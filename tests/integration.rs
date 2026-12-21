@@ -14930,10 +14930,19 @@ async fn kv_ui_forget_failures(env: &TestEnv) {
 }
 
 /// No password, code or token of the sign-in in any event the instance holds.
+/// A code is digits, which times and counts of events hold by chance: it is
+/// looked for as a number of its own, with no digit beside it.
 async fn assert_kv_ui_not_in_events(env: &TestEnv, secrets: &[&str]) {
     let events = serde_json::to_string(&env.events(1000).await).unwrap();
     for s in secrets {
-        assert!(!events.contains(s), "a secret is in an event");
+        let digits = !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        let found = events.match_indices(*s).any(|(at, _)| {
+            let bytes = events.as_bytes();
+            let beside =
+                |i: Option<usize>| i.and_then(|i| bytes.get(i)).is_some_and(u8::is_ascii_digit);
+            !digits || !(beside(at.checked_sub(1)) || beside(Some(at + s.len())))
+        });
+        assert!(!found, "a secret is in an event");
     }
 }
 
