@@ -174,13 +174,14 @@ async fn one_address_cannot_take_every_connection() {
         let _ = again
             .write_all(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
             .await;
-        if until_closed(&mut again).await.contains("here") {
-            break;
-        }
+        let answered = until_closed(&mut again).await.contains("here");
         assert!(
             quiet.elapsed() < IDLE / 2,
             "no place came free while the other was open"
         );
+        if answered {
+            break;
+        }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
