@@ -366,6 +366,7 @@ The same placeholders as for a forward work (`{{vault:NAME}}`, `{{vault:NAME:use
 ```
 
 - `exit_code` is the program's; read it. It is `null` when a signal ended the program (`signal` has the number) or after a timeout (`timed_out: true`; the run was ended and the command may have done part of its work).
+- `failed_prepare` is there only when a command the operator's rule runs first (number 0, 1, ...) ended the run. `exit_code` is then that command's, and yours was never started: read the output, and tell the user.
 - `stdout` and `stderr` are separate. `*_encoding` is `base64` for output that is not text.
 - Output is scrubbed of the secrets the run used and of the values `write-file` wrote on that host, and of whatever the operator's redaction rules name; a hit shows as `[REDACTED]`. `truncated: true` means the output was cut to the size limit **or withheld whole** (the text then says `[WITHHELD: ...]`). Do not try to get a secret printed another way: do not run `cat`, `env`, `printenv` or `docker inspect` to find one, and do not ask a program to encode or split a value. Scrubbing has limits ([security.md](security.md)), and a command that does this is the attempt the operator is guarding against.
 - `ended_cleanly: false` means a process was left over; the next run on that host may be refused until it is settled (`409`, `ssh_refused`, reason `unsettled`; try again later).

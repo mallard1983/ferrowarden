@@ -43,6 +43,8 @@ mod run;
 #[cfg(target_os = "linux")]
 mod runtime;
 #[cfg(target_os = "linux")]
+mod seccomp;
+#[cfg(target_os = "linux")]
 mod sockets;
 #[cfg(target_os = "linux")]
 mod state;
@@ -130,6 +132,8 @@ const MSG_RUNTIME_PROTECTED_HOST: &str = "the run user can reach a container run
 #[cfg(target_os = "linux")]
 const MSG_PROTECTED_OPEN: &str = "the run user can open a protected path: make it owned by another user, mode 0600 (or 0640 with a group the run user is not in)";
 #[cfg(target_os = "linux")]
+const MSG_PROTECTED_OWNED: &str = "the run user owns a protected path, or a directory above one that it cannot search now: an owner can change the mode, so make it owned by another user";
+#[cfg(target_os = "linux")]
 const MSG_CONFINE_KERNEL: &str = "the kernel does not give ferrowarden-exec the Landlock scopes every run needs (Linux 6.12 or later, with Landlock enabled)";
 #[cfg(target_os = "linux")]
 const MSG_CONFINE_INCOMPLETE: &str =
@@ -175,10 +179,11 @@ mod linux {
         MSG_BAD_REQUEST, MSG_BIND_FILE_ARGV, MSG_BIND_FILE_CHANGED, MSG_BUSY, MSG_CHECK_INCOMPLETE,
         MSG_COMPOSE_UNAVAILABLE, MSG_CONFINE_INCOMPLETE, MSG_CONFINE_KERNEL, MSG_DAEMON_HOSTS,
         MSG_GIT_KEY, MSG_GIT_KEY_TIME, MSG_INSTALL_UNAVAILABLE, MSG_NOT_FOUND, MSG_NOT_LOGIN_SHELL,
-        MSG_NOT_PREPARED, MSG_NOT_PROTECTED, MSG_PROTECTED_OPEN, MSG_PROTECTED_SUBIDS,
-        MSG_READS_CHANGEABLE, MSG_READS_INCOMPLETE, MSG_READ_UNAVAILABLE, MSG_RUNTIME_PROTECTED,
-        MSG_RUNTIME_PROTECTED_HOST, MSG_RUNTIME_READ, MSG_RUNTIME_UNLISTABLE, MSG_RUN_DIR,
-        MSG_STARTED_READABLE, MSG_SYSTEM_RC, MSG_UID0, MSG_UNSETTLED, MSG_USER_MANAGER,
+        MSG_NOT_PREPARED, MSG_NOT_PROTECTED, MSG_PROTECTED_OPEN, MSG_PROTECTED_OWNED,
+        MSG_PROTECTED_SUBIDS, MSG_READS_CHANGEABLE, MSG_READS_INCOMPLETE, MSG_READ_UNAVAILABLE,
+        MSG_RUNTIME_PROTECTED, MSG_RUNTIME_PROTECTED_HOST, MSG_RUNTIME_READ,
+        MSG_RUNTIME_UNLISTABLE, MSG_RUN_DIR, MSG_STARTED_READABLE, MSG_SYSTEM_RC, MSG_UID0,
+        MSG_UNSETTLED, MSG_USER_MANAGER,
     };
     use crate::frame::{
         Compose, ExitStatus, ReasonCode, Request, RequestLimits, ResponseFrame, ResponseWriter,
@@ -469,7 +474,8 @@ mod linux {
     ///    user is root on the host, and could mount any of them: refused. The
     ///    run user's own rootless runtime is allowed if none of its
     ///    subordinate IDs can read them. And the run user itself must not be
-    ///    able to open any path a pattern matches.
+    ///    able to open any path a pattern matches, now or after changing the
+    ///    mode of one it owns.
     pub(super) fn host_checks(
         cfg: &Config,
         request: &Request,
@@ -546,6 +552,12 @@ mod linux {
             .is_some()
         {
             return Err(refuse(MSG_PROTECTED_OPEN));
+        }
+        let owns = |list: &[PathBuf]| protected::first_owned_by(list, uid).map(|i| i.is_some());
+        if owns(&paths).map_err(|_| incomplete())?
+            || owns(&found.blocked).map_err(|_| incomplete())?
+        {
+            return Err(refuse(MSG_PROTECTED_OWNED));
         }
         if !runtimes.is_empty() {
             // Only the run user's own rootless runtime is left: its

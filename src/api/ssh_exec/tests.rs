@@ -23,6 +23,7 @@ fn outcome() -> ExecOutcome {
         ended_cleanly: true,
         bind_file_sha384: None,
         definition_sha384: None,
+        failed_prepare: None,
         duration: Duration::from_millis(1234),
         bytes_in: 99,
         bytes_out: 7,
@@ -54,6 +55,11 @@ fn the_answer_has_the_documented_members() {
             "ended_cleanly": true,
         })
     );
+    // A `prepare` command that ended the run is named, the first as 0.
+    let mut prepare = outcome();
+    prepare.failed_prepare = Some(0);
+    let json = serde_json::to_value(ExecResponse::from(prepare)).unwrap();
+    assert_eq!(json["failed_prepare"], 0);
     let mut killed = outcome();
     killed.exit = Some(ExitStatus::Signal(9));
     let json = serde_json::to_value(ExecResponse::from(killed)).unwrap();

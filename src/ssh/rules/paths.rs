@@ -33,7 +33,13 @@
 //! Each argument after the program gives candidates: the argument itself; the
 //! text after each `=`, `:` and `,` (`--file=/x`, `host:/x`, `if=/x`,
 //! `a,b=/x`); the pieces between those characters (`/x,/y`); and, for an
-//! argument that starts with `-`, the text from its first `/` (`-f/x`). A
+//! argument that starts with `-`, the text from its first `/` (`-f/x`). Of
+//! each of these, the text after its first `@` or `<` too, which is how
+//! `curl` is told to read a file (`-d @/x`, `-F f=@/x`, `-F f=</x`), and each
+//! without a `"` in front and up to its first `;` or `"`
+//! (`-F 'f=@"/x";type=text/plain'`). A path that holds an `@` is still read
+//! whole as well, so what this adds is over-refusal: the `b/.env` of
+//! `/srv/a@b/.env` is taken for a relative path. A
 //! candidate longer than 4096 bytes, or an argument with more than 64 of
 //! `=`, `:` and `,`, **is refused** when the target has any pattern: the
 //! bounds keep the cost of a request in step with its size, and a protected
@@ -274,8 +280,10 @@ fn normalize(path: &str) -> Normalized<'_> {
 ///
 /// `None` when the argument cannot be read as paths within the limits (a
 /// candidate longer than [`MAX_CANDIDATE_BYTES`], or more than
-/// [`MAX_SUFFIXES`] separators): the caller refuses it, because padding a
-/// protected path past a limit must not get it unchecked.
+/// [`MAX_SUFFIXES`] separators), or holds a quoted name with an escape in it
+/// (`\"` or `\\`, which `curl` reads as one character of the name): the
+/// caller refuses it, because padding a protected path past a limit, or
+/// escaping it, must not get it unchecked.
 fn candidates(arg: &str) -> Option<Vec<&str>> {
     let seps: Vec<usize> = arg
         .char_indices()
@@ -306,6 +314,26 @@ fn candidates(arg: &str) -> Option<Vec<&str>> {
             }
         }
         all.push(c);
+    }
+    // `-d @/x`, `-F f=@/x;type=text/plain`: a file `curl` reads.
+    for i in 0..all.len() {
+        let c = all[i];
+        let file = c.find(['@', '<']).map(|at| &c[at + 1..]);
+        all.extend(file);
+        for c in [Some(c), file].into_iter().flatten() {
+            // A quoted name ends at its quote only: `;` is in it then. In
+            // one with an escape (`\"`, `\\`) `curl` reads a name that is not
+            // a part of the argument: it is not read.
+            let (bare, ends) = match c.strip_prefix('"') {
+                Some(quoted) if quoted.contains("\\\"") || quoted.contains("\\\\") => return None,
+                Some(quoted) => (quoted, &['"'][..]),
+                None => (c, &[';', '"'][..]),
+            };
+            let end = bare.find(ends).unwrap_or(bare.len());
+            if end != c.len() {
+                all.push(&bare[..end]);
+            }
+        }
     }
     if all.iter().any(|c| c.len() > MAX_CANDIDATE_BYTES) {
         return None;

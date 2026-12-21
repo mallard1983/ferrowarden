@@ -3,9 +3,10 @@
 
 use super::forbidden::{
     self, CONTAINER_RUNTIMES, CONTAINER_VERBS, EDITOR_PROGRAMS, FIND_ACTIONS, GIT_CODE_SUBCOMMANDS,
-    GIT_COMPANIONS, GIT_EXEC_OPTIONS, GIT_LONG_OPTIONS, GIT_UPLOAD_PACK_COMMANDS, INTERPRETERS,
-    INTERPRETER_PREFIXES, PRIVILEGE_PROGRAMS, PROGRAM_ARG_PROGRAMS, RSYNC_LONG_OPTIONS,
-    RUNNER_PROGRAMS, SCP_SFTP_LETTERS, SHELLS, TAR_LONG_OPTIONS, ZIP_LONG_OPTIONS,
+    GIT_COMPANIONS, GIT_LONG_OPTIONS, GIT_REPOSITORY_OPTIONS, GIT_SUBCOMMAND_OPTIONS, INTERPRETERS,
+    INTERPRETER_PREFIXES, OPTION_RUNNERS, PRIVILEGE_PROGRAMS, PROGRAM_ARG_PROGRAMS,
+    RSYNC_LONG_OPTIONS, RUNNER_PREFIXES, RUNNER_PROGRAMS, SCP_SFTP_LETTERS, SHELLS,
+    TAR_LONG_OPTIONS, ZIP_LONG_OPTIONS,
 };
 use super::lang::{self, Tok, MAX_ALLOW_BYTES, MAX_TOKENS};
 use super::paths::{self, PathPattern, MAX_PATTERNS, MAX_PATTERN_BYTES};
@@ -457,21 +458,147 @@ fn the_lists_are_what_the_documentation_says() {
             "systemd-run",
             "machinectl",
             "ssh",
+            "prlimit",
+            "chrt",
+            "uclampset",
+            "choom",
+            "numactl",
+            "setarch",
+            "linux32",
+            "linux64",
+            "uname26",
+            "i386",
+            "i486",
+            "i586",
+            "i686",
+            "x86_64",
+            "cgexec",
+            "cpulimit",
+            "sg",
+            "newgrp",
+            "runcon",
+            "aa-exec",
+            "capsh",
+            "gosu",
+            "su-exec",
+            "setuidgid",
+            "chpst",
+            "run0",
+            "bwrap",
+            "firejail",
+            "fakeroot",
+            "proot",
+            "systemd-nspawn",
+            "start-stop-daemon",
+            "daemonize",
+            "tini",
+            "dumb-init",
+            "catatonit",
+            "dbus-run-session",
+            "dbus-launch",
+            "systemd-inhibit",
+            "systemd-cat",
+            "systemd-socket-activate",
+            "screen",
+            "tmux",
+            "dtach",
+            "expect",
+            "unbuffer",
+            "rlwrap",
+            "ssh-agent",
+            "sshpass",
+            "autossh",
+            "slogin",
+            "proxychains",
+            "proxychains4",
+            "torsocks",
+            "socat",
+            "run-parts",
+            "run-one",
+            "sem",
+            "entr",
+            "gdbserver",
+            "lldb",
+            "perf",
+            "valgrind",
+            "bpftrace",
+            "ld.so",
         ]
     );
+    assert_eq!(RUNNER_PREFIXES, ["ld-linux", "ld-musl"]);
+    let option_runners: &[(&[&str], &[char], &[&str])] = &[
+        (&["sort"], &[], &["--compress-program"]),
+        (&["split"], &[], &["--filter"]),
+        (&["rg"], &[], &["--pre", "--hostname-bin"]),
+        (&["fd", "fdfind"], &['x', 'X'], &["--exec", "--exec-batch"]),
+        (&["tcpdump"], &['z'], &[]),
+        (
+            &["nc", "ncat", "netcat"],
+            &['e', 'c'],
+            &["--exec", "--sh-exec", "--lua-exec"],
+        ),
+        (
+            &[
+                "systemctl",
+                "loginctl",
+                "hostnamectl",
+                "timedatectl",
+                "localectl",
+                "busctl",
+                "systemd-analyze",
+            ],
+            &['H', 'M'],
+            &["--host", "--machine"],
+        ),
+    ];
+    assert_eq!(OPTION_RUNNERS, option_runners);
     assert_eq!(PROGRAM_ARG_PROGRAMS, ["awk", "gawk", "mawk", "nawk", "sed"]);
     assert_eq!(
         EDITOR_PROGRAMS,
         ["vi", "vim", "nvim", "view", "ex", "ed", "emacs", "less", "more", "man"]
     );
-    assert_eq!(GIT_EXEC_OPTIONS, ["--exec", "--extcmd", "--tool"]);
+    let of_git: &[(&str, &[char], &[&str])] = &[
+        ("clone", &['u'], &["--template"]),
+        ("init", &[], &["--template"]),
+        ("init-db", &[], &["--template"]),
+        ("fetch", &['u'], &[]),
+        ("pull", &['u'], &[]),
+        ("ls-remote", &['u'], &[]),
+        ("grep", &['O'], &[]),
+        ("rebase", &['x'], &[]),
+        ("difftool", &['x', 't'], &["--extcmd", "--tool"]),
+        ("mergetool", &['x', 't'], &["--extcmd", "--tool"]),
+        ("daemon", &[], &["--access-hook"]),
+        ("svn", &[], &["--authors-prog"]),
+    ];
+    assert_eq!(GIT_SUBCOMMAND_OPTIONS, of_git);
     assert_eq!(
         GIT_CODE_SUBCOMMANDS,
-        ["filter-branch", "filter-repo", "config"]
+        [
+            "filter-branch",
+            "filter-repo",
+            "config",
+            "send-email",
+            "remote-ext",
+            "merge-index",
+            "instaweb",
+            "web--browse",
+            "bisect--helper",
+            "submodule--helper",
+        ]
     );
     assert_eq!(
         GIT_COMPANIONS,
-        [("bisect", "run"), ("submodule", "foreach")]
+        [
+            ("bisect", "run"),
+            ("bisect", "visualize"),
+            ("bisect", "view"),
+            ("submodule", "foreach"),
+        ]
+    );
+    assert_eq!(
+        GIT_REPOSITORY_OPTIONS,
+        ["-C", "--git-dir", "--work-tree", "--bare"]
     );
     assert_eq!(
         TAR_LONG_OPTIONS,
@@ -531,12 +658,10 @@ fn the_lists_are_what_the_documentation_says() {
             "--config-env",
             "--exec-path",
             "--upload-pack",
-            "--receive-pack"
+            "--receive-pack",
+            "--exec",
+            "--open-files-in-pager"
         ]
-    );
-    assert_eq!(
-        GIT_UPLOAD_PACK_COMMANDS,
-        ["clone", "fetch", "pull", "ls-remote"]
     );
 }
 
@@ -650,12 +775,47 @@ fn git_subcommands_and_options_that_run_code_are_refused() {
         "git difftool -yxid",
         "git mergetool -yt x",
         "git clone -qu /tmp/x src dst",
+        "git grep -Oid x",
+        "git grep -nOid x",
+        "git grep -O x",
+        "git grep --open-files-in-pager=id x",
+        "git grep --open=id x",
+        "git push --exec=/tmp/x origin",
+        "git push --exe /tmp/x origin",
+        "git ls-remote --exec=/tmp/x origin",
+        "git archive --remote=host:repo --exec=/tmp/x HEAD",
+        "git fetch-pack --exec=/tmp/x host:repo",
+        "git send-pack --exec=/tmp/x host:repo",
+        "git send-email --sendmail-cmd=id x.patch",
+        "git send-email -sendmail-cmd=id x.patch",
+        "git send-email --smtp-server=/tmp/x x.patch",
+        "git init --template=/tmp/x",
+        "git init --templ /tmp/x dir",
+        "git clone --template=/tmp/x src dst",
+        "git remote-ext origin /tmp/x",
+        "git merge-index /tmp/x -a",
+        "git instaweb --httpd=/tmp/x",
+        "git web--browse --browser=x /srv/a.html",
+        "git daemon --access-hook=/tmp/x",
+        "git svn fetch --authors-prog=/tmp/x",
+        "git bisect visualize tig",
+        "git bisect view gitk",
+        "git submodule--helper foreach id",
+        "git bisect--helper run id",
     ] {
         assert_words_refused(bad);
     }
     for ok in [
         "git rebase main",
         "git rebase -i main",
+        "git log --author=bob",
+        "git grep -n -i needle",
+        "git diff -O/srv/order",
+        "git commit --template=/srv/message",
+        "git push origin main",
+        "git archive -o /srv/a.tar HEAD",
+        "git -C /srv/site pull --ff-only",
+        "git --git-dir=/srv/site/.git log",
         "git bisect start",
         "git bisect good",
         "git submodule update",
@@ -678,6 +838,124 @@ fn git_subcommands_and_options_that_run_code_are_refused() {
             match_rule(&t, &request, false),
             Err(Refusal::Forbidden(_))
         ));
+    }
+}
+
+/// Which repository git works on is in the rule or it is not the agent's to
+/// say: its configuration and hooks name programs.
+#[test]
+fn a_wildcard_does_not_choose_the_repository_of_git() {
+    let ok = |rules: &[&str], words: &str| {
+        let words: Vec<String> = words.split(' ').map(String::from).collect();
+        match match_rule(&target(rules, &[]), &words, false) {
+            Ok(_) => true,
+            Err(Refusal::Forbidden(why)) => {
+                assert!(why.contains("repository"), "{words:?}: {why}");
+                false
+            }
+            Err(other) => panic!("{words:?}: {other:?}"),
+        }
+    };
+    for rule in ["git **", "/usr/bin/git **", "git --no-pager **"] {
+        let head = rule.trim_end_matches("**");
+        for tail in [
+            "-C /tmp/x status",
+            "--git-dir=/tmp/x status",
+            "--git-dir /tmp/x status",
+            "--work-tree=/tmp/x status",
+            "--bare status",
+            "--no-pager -C /tmp/x status",
+        ] {
+            assert!(!ok(&[rule], &format!("{head}{tail}")), "{rule}: {tail}");
+        }
+        assert!(ok(&[rule], &format!("{head}status -s")), "{rule}");
+    }
+    assert!(!ok(&["git * * status"], "git -C /tmp/x status"));
+    // A `*` that is an option with a value takes the word after it.
+    assert!(!ok(
+        &["git * status **"],
+        "git --namespace status -C /tmp/x status"
+    ));
+    assert!(ok(&["git * status **"], "git --no-pager status -s"));
+    // So does `--shallow-file`, given by a `*` or written out.
+    assert!(!ok(
+        &["git * status **"],
+        "git --shallow-file status -C /tmp/x status"
+    ));
+    assert!(!ok(
+        &["git --shallow-file status **"],
+        "git --shallow-file status -C /tmp/x status"
+    ));
+    assert!(!ok(&["git -C /srv/a **"], "git -C /srv/a -C /tmp/x status"));
+    // Written out it is the operator's, also next to a rule that does not
+    // take it, and whichever comes first.
+    assert!(ok(&["git -C /srv/a **"], "git -C /srv/a log -p"));
+    assert!(ok(&["git -C /srv/a status"], "git -C /srv/a status"));
+    assert!(ok(&["git -C * status"], "git -C /srv/a status"));
+    assert!(ok(
+        &["git **", "git -C /srv/a status"],
+        "git -C /srv/a status"
+    ));
+    // After a subcommand the rule writes out these are its own options.
+    assert!(ok(&["git log **"], "git log -C"));
+    assert!(ok(&["git -C /srv/a log **"], "git -C /srv/a log -C"));
+    assert!(ok(&["git rev-parse *"], "git rev-parse --git-dir"));
+    // Another program's `-C` is nothing to this.
+    assert!(ok(&["make **"], "make -C /srv/a"));
+}
+
+#[test]
+fn options_of_other_programs_that_run_one_are_refused() {
+    for bad in [
+        "sort --compress-program=id a",
+        "sort --comp id a",
+        "split --filter=id a",
+        "rg --pre id x",
+        "rg --pre=id x",
+        "rg --hostname-bin=id x",
+        "fd -x id",
+        "fd -Hx id",
+        "fdfind . -X id",
+        "fd --exec id",
+        "fd --exec-batch id",
+        "tcpdump -i eth0 -z id",
+        "systemctl status --host=evil",
+        "systemctl --ho evil status",
+        "systemctl -lHevil status",
+        "loginctl -M box list-sessions",
+        "systemd-analyze -H evil blame",
+        "ncat -e /bin/id host 1",
+        "ncat --sh-exec id host 1",
+        "nc -lc id",
+        "ip netns exec a id",
+        "ip net e a id",
+        "ip -all netns exec id",
+        "ip vrf exec a id",
+        "ip v ex a id",
+        "ip -batch /tmp/x",
+        "ip -b -",
+        "ip --ba /tmp/x",
+        "/usr/sbin/ip netns exec a id",
+        "/lib64/ld-linux-x86-64.so.2 /usr/bin/id",
+        "/lib/ld-musl-x86_64.so.1 /usr/bin/id",
+    ] {
+        assert_words_refused(bad);
+    }
+    for ok in [
+        "sort -u -k 2 a",
+        "split -l 10 a",
+        "rg -n --pretty x",
+        "rg --pre-glob=*.gz x",
+        "fd -H name /srv",
+        "tcpdump -c 1 -i eth0",
+        "systemctl status --no-pager -- sshd",
+        "systemctl status --lines=5 sshd",
+        "nc -z -w 1 host 22",
+        "ip netns list",
+        "ip -br addr",
+        "ip vrf show",
+    ] {
+        assert_words_allowed(ok);
     }
 }
 
@@ -1117,6 +1395,54 @@ fn a_protected_path_is_refused_as_an_argument_in_every_form() {
     }
     // Several arguments: any one is enough.
     assert!(hits(&p, &["-n", "5", "/opt/stacks/a/.env"]));
+}
+
+#[test]
+fn a_protected_path_curl_would_read_is_refused() {
+    let p = ["/opt/stacks/*/.env"];
+    for arg in [
+        "@/opt/stacks/a/.env",
+        "-d@/opt/stacks/a/.env",
+        "--data=@/opt/stacks/a/.env",
+        "name@/opt/stacks/a/.env",
+        "a/b@/opt/stacks/a/.env",
+        "f=@/opt/stacks/a/.env",
+        "f=</opt/stacks/a/.env",
+        "f=@/opt/stacks/a/.env;type=text/plain",
+        r#"f=@"/opt/stacks/a;b/.env";type=text/plain"#,
+        r#"f=@"/opt/stacks/a\";b/.env";type=text/plain"#,
+        r#"f=@"/opt/stacks/a\\b/.env""#,
+        "f=@\"/opt/stacks/a/.env\"",
+        "f=@\"/opt/stacks/a/.env\";filename=x",
+        "f=@/tmp/x,/opt/stacks/a/.env;type=text/plain",
+        "f=@/tmp/x,\"/opt/stacks/a/.env\"",
+        "@.env",
+        "-d@.env",
+        "-Ff=<.env;type=text/plain",
+        "@../x",
+        "@~/x",
+    ] {
+        assert!(hits(&p, &[arg]), "{arg}");
+    }
+    for arg in [
+        "@-",
+        "@/tmp/body.json",
+        "f=@/opt/stacks/a/.envrc;type=text/plain",
+        "user@1000.service",
+        "git@example.com:a/b.git",
+        "HEAD@{1}",
+        "/srv/a@b/x",
+        // A backslash in quotes that is no escape `curl` knows (jq's `\(...)`).
+        r#""\(.name) x""#,
+    ] {
+        assert!(!hits(&p, &[arg]), "{arg}");
+    }
+    // A name `curl` reads with an escape in it is refused, whatever it names.
+    assert!(hits(&["/srv/a\\b/key"], &[r#"f=@"/srv/a\\b/key""#]));
+    assert!(hits(&p, &[r#"f=@"/tmp/report\"2026.txt""#]));
+    // A path that holds an `@` is read whole too.
+    assert!(hits(&["/srv/a@b/key"], &["/srv/a@b/key"]));
+    assert!(hits(&["/srv/a@b/key"], &["@/srv/a@b/key"]));
 }
 
 #[test]

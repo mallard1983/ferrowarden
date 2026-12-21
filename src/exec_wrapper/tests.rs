@@ -3441,6 +3441,21 @@ mod ssh_session {
 
     #[test]
     #[ignore = "needs sshd: scripts/wrapper-ssh-test.sh"]
+    fn a_run_cannot_change_its_wrapper_or_sshd_over_ssh() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let t = target();
+        // The same script as the test stack's host has.
+        let script = include_str!("../../docker/ssh-target/fw-limits");
+        let reply = ssh_run(&t, &sh(script, 20_000));
+        ended_ok(&reply);
+        assert_eq!(
+            reply.stdout_text(),
+            "wrapper=refused\nsshd=refused\nown=changed\n"
+        );
+    }
+
+    #[test]
+    #[ignore = "needs sshd: scripts/wrapper-ssh-test.sh"]
     fn a_leftover_is_swept_before_and_after_a_run_over_ssh() {
         let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let t = target();
@@ -3797,8 +3812,8 @@ fn nothing_in_a_run_can_gain_privileges() {
 // ── The host checks (#98, part 2a) ───────────────────────────────────────────
 
 use super::{
-    MSG_CHECK_INCOMPLETE, MSG_DAEMON_HOSTS, MSG_PROTECTED_OPEN, MSG_PROTECTED_SUBIDS,
-    MSG_RUNTIME_PROTECTED, MSG_RUNTIME_READ, MSG_RUNTIME_UNLISTABLE,
+    MSG_CHECK_INCOMPLETE, MSG_DAEMON_HOSTS, MSG_PROTECTED_OPEN, MSG_PROTECTED_OWNED,
+    MSG_PROTECTED_SUBIDS, MSG_RUNTIME_PROTECTED, MSG_RUNTIME_READ, MSG_RUNTIME_UNLISTABLE,
 };
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::PathBuf;
@@ -3921,13 +3936,56 @@ fn a_protected_path_the_run_user_can_open_refuses_the_run() {
     // refused.
     let (_, message) = refused_checked(&h, TargetKind::Read, &[secret.parent().unwrap()]);
     assert_eq!(message, MSG_PROTECTED_OPEN);
-    // Made unreadable (as a file another user owns is), the run goes ahead;
+    // A file of another user that this one can't read lets the run go ahead;
     // so does a pattern that matches nothing.
-    fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
+    if !roots_is_foreign() {
+        return;
+    }
     let nothing = h._tmp.path().join("nothing/**/.env");
-    let (reply, ran) = run_checked(&h, TargetKind::Write, &[&secret, &nothing]);
+    let (reply, ran) = run_checked(&h, TargetKind::Write, &[Path::new(ROOTS), &nothing]);
     ended_ok(&reply);
     assert!(ran);
+}
+
+/// A file of root's that no other user can read, on every Linux.
+const ROOTS: &str = "/etc/shadow";
+
+/// Whether [`ROOTS`] is root's and this user can't open it, as the tests
+/// that use it need (a member of Debian's `shadow` group can read it).
+fn roots_is_foreign() -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let foreign = std::fs::metadata(ROOTS).is_ok_and(|m| m.uid() == 0)
+        && std::fs::File::open(ROOTS)
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
+    if !foreign {
+        eprintln!("{ROOTS} is not root's or this user can open it: that part is skipped");
+    }
+    foreign
+}
+
+#[test]
+fn a_protected_path_the_run_user_owns_refuses_the_run_whatever_its_mode() {
+    let h = host();
+    let stack = h._tmp.path().join("stack");
+    let secret = stack.join(".env");
+    fs::create_dir_all(&stack).unwrap();
+    fs::write(&secret, "PASSWORD=x").unwrap();
+    let shut = |path: &Path, mode| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    for kind in [TargetKind::Read, TargetKind::Write] {
+        // Nobody can open the file, and the run could `chmod` it.
+        shut(&secret, 0o000);
+        let (reason, message) = refused_checked(&h, kind, &[&secret]);
+        assert_eq!(reason, ReasonCode::HostNotPrepared);
+        assert_eq!(message, MSG_PROTECTED_OWNED);
+        // The same for a directory on the way to it.
+        shut(&stack, 0o000);
+        let (reason, message) = refused_checked(&h, kind, &[&secret]);
+        shut(&stack, 0o700);
+        assert_eq!(reason, ReasonCode::HostNotPrepared);
+        assert_eq!(message, MSG_PROTECTED_OWNED);
+    }
 }
 
 #[test]
@@ -4016,16 +4074,18 @@ fn a_runtime_that_cannot_be_listed_or_does_not_answer_refuses_the_run() {
 #[test]
 fn on_a_target_with_protected_paths_the_own_runtime_is_held_to_the_subordinate_ids() {
     // The fake runtime is served by this process, so it is the run user's
-    // own (rootless). A protected file the run user owns is reachable by
-    // its rootless containers even at mode 0, which the run user alone could
-    // not open.
+    // own (rootless). A protected file that one of its subordinate IDs owns
+    // is reachable by its rootless containers, though the run user alone
+    // can't open it.
+    if !roots_is_foreign() {
+        return;
+    }
     let mut h = host();
     let sock = fake_docker(h._tmp.path(), NO_CONTAINERS, NO_VOLUMES);
     h.cfg.runtime_sockets = Some(vec![sock]);
-    let secret = h._tmp.path().join("acme.json");
-    fs::write(&secret, "{}").unwrap();
-    fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
-    let (reason, message) = refused_checked(&h, TargetKind::Write, &[&secret]);
+    h.cfg.subuid = h._tmp.path().join("subuid");
+    fs::write(&h.cfg.subuid, format!("{}:0:1\n", uid())).unwrap();
+    let (reason, message) = refused_checked(&h, TargetKind::Write, &[Path::new(ROOTS)]);
     assert_eq!(reason, ReasonCode::HostNotPrepared);
     assert_eq!(message, MSG_PROTECTED_SUBIDS);
     // A pattern that matches nothing leaves nothing to reach.
@@ -4986,6 +5046,99 @@ mod bind_and_git {
             assert!(!run_dir(&h).exists());
             // Nothing of the key is in what came back.
             assert!(reply.stderr.is_empty());
+        }
+    }
+
+    /// The filters on the process `pid`, as its `status` counts them.
+    fn filters(pid: &str) -> u32 {
+        let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix("Seccomp_filters:"))
+            .and_then(|n| n.trim().parse().ok())
+            .expect("the number of filters")
+    }
+
+    #[test]
+    fn every_process_of_a_run_has_the_filter() {
+        // The machine running the tests may be a container with one already.
+        let one_more = format!("{}\n", filters("self") + 1);
+        let count = "/proc/self/status | while read -r name n; do \
+            [ \"$name\" != Seccomp_filters: ] || echo \"$n\"; done";
+        for kind in kinds() {
+            let h = host();
+            let mut req = h.sh(&format!("cat {count}"));
+            req.prepare = vec![prepare(&[SH, "-c", &format!("cat {count}")], false)];
+            let reply = run(&h, &as_kind(req, kind));
+            ended_ok(&reply);
+            assert_eq!(reply.stdout_text(), one_more.repeat(2), "{kind:?}");
+        }
+        if !have_tools() {
+            return;
+        }
+        // The agent is looked at from here: it is not a process of the run.
+        // It lives as long as the command, which waits until it was seen.
+        let h = host();
+        let (key, _) = new_key(&h);
+        let seen_it = h._tmp.path().join("seen");
+        let mut req = h.sh(&format!(
+            "i=0; while [ ! -e '{}' ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done",
+            seen_it.display()
+        ));
+        req.git_key = Some(key);
+        let state = h.cfg.state_dir.as_os_str().as_bytes().to_vec();
+        let (seen, reply) = std::thread::scope(|scope| {
+            let running = scope.spawn(|| run(&h, &req));
+            let mut seen = None;
+            while seen.is_none() && !running.is_finished() {
+                for e in fs::read_dir("/proc").unwrap().flatten() {
+                    let cmd = fs::read(e.path().join("cmdline")).unwrap_or_default();
+                    // Both words: a child before its `exec` has the command
+                    // line of the tests.
+                    if cmd.starts_with(b"/usr/bin/ssh-agent\0")
+                        && cmd.windows(state.len()).any(|w| w == state)
+                    {
+                        seen = Some(filters(&e.file_name().to_string_lossy()));
+                    }
+                }
+            }
+            fs::write(&seen_it, "").unwrap();
+            (seen, running.join().unwrap())
+        });
+        ended_ok(&reply);
+        assert_eq!(seen.map(|n| format!("{n}\n")), Some(one_more));
+    }
+
+    /// What a run may do to another process of its user, with the programs an
+    /// administrator has for it (util-linux).
+    #[test]
+    fn a_run_cannot_change_the_limits_or_the_scheduling_of_a_process_outside_it() {
+        for kind in kinds() {
+            let h = host();
+            let mut outside = std::process::Command::new("sleep")
+                .arg("60")
+                .spawn()
+                .unwrap();
+            let pid = outside.id();
+            let script = format!(
+                "t() {{ if \"$@\" >/dev/null 2>&1; then echo \"$1=changed\"; else echo \"$1=refused\"; fi; }}
+                 t prlimit --pid {pid} --core=0:0
+                 t chrt --batch --pid 0 {pid}
+                 t taskset -p -c 0 {pid}
+                 t ionice -c 3 -p {pid}
+                 t renice -n 5 -p {pid}
+                 prlimit --pid {pid} --nofile >/dev/null && echo read
+                 ulimit -S -c 0 && nice -n 5 true && prlimit --core=0:0 true && echo own"
+            );
+            let reply = run(&h, &as_kind(h.request(&["/bin/bash", "-c", &script]), kind));
+            outside.kill().unwrap();
+            outside.wait().unwrap();
+            ended_ok(&reply);
+            assert_eq!(
+                reply.stdout_text(),
+                "prlimit=refused\nchrt=refused\ntaskset=refused\nionice=refused\nrenice=refused\nread\nown\n",
+                "{kind:?}"
+            );
         }
     }
 

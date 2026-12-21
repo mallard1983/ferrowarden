@@ -67,6 +67,7 @@ fn outcome(stdout: Stream, hash: Option<u8>) -> ExecOutcome {
         ended_cleanly: true,
         bind_file_sha384: hash.map(|b| [b; SHA384_LEN]),
         definition_sha384: None,
+        failed_prepare: None,
         duration: std::time::Duration::ZERO,
         bytes_in: 0,
         bytes_out: 0,

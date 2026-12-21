@@ -407,6 +407,8 @@ fn first_open_files() {
     fs::write(&shut, b"x").unwrap();
     mode(&open, 0o600);
     mode(&shut, 0o000);
+    // As the modes are now. That this user could change them is for
+    // `first_owned_by`.
     assert_eq!(first_open(std::slice::from_ref(&shut)), Ok(None));
     assert_eq!(first_open(&[shut.clone(), open.clone()]), Ok(Some(1)));
     assert_eq!(first_open(&[open, shut]), Ok(Some(0)));
@@ -441,6 +443,38 @@ fn first_open_directories() {
     assert_eq!(b, Ok(Some(0)));
     assert_eq!(c, Ok(Some(0)));
     assert_eq!(d, Ok(None));
+}
+
+#[test]
+fn what_the_run_user_owns_is_found_whatever_its_mode() {
+    if is_root() {
+        return;
+    }
+    let me = sys::getuid();
+    let t = tempfile::tempdir().unwrap();
+    put(t.path(), "shut");
+    put(t.path(), "sealed/deep/.env");
+    let shut = t.path().join("shut");
+    let sealed = t.path().join("sealed");
+    let gone = t.path().join("gone");
+    mode(&shut, 0o000);
+    mode(&sealed, 0o000);
+    // Root's, and one that is not there.
+    let other = PathBuf::from("/etc/shadow");
+    let owned = |paths: &[PathBuf]| first_owned_by(paths, me);
+    let file = owned(&[other.clone(), gone.clone(), shut]);
+    // The walk stops at the directory, and that is what is owned.
+    let walk = expansion(&pats(&["/sealed/deep/.env"]), t.path()).unwrap();
+    let blocked = owned(&walk.blocked);
+    let behind = owned(&[sealed.join("deep")]);
+    mode(&sealed, 0o700);
+    assert_eq!(file, Ok(Some(2)));
+    assert!(walk.paths.is_empty());
+    assert_eq!(blocked, Ok(Some(0)));
+    // What is behind it can't be looked at, so there is no answer.
+    assert_eq!(behind, Err(Incomplete));
+    assert_eq!(owned(&[other, gone]), Ok(None));
+    assert_eq!(owned(&[]), Ok(None));
 }
 
 #[test]
@@ -840,6 +874,35 @@ fn a_directory_the_run_user_cannot_search_is_reported_for_the_subid_check() {
     let got = expansion(&pats(&["/other/.env"]), t.path()).unwrap();
     assert!(got.blocked.is_empty());
     mode(&app, 0o700);
+}
+
+/// A directory that can be listed but not searched is where the walk stops:
+/// it is reported, not the entries below it, whose owner cannot be looked at.
+#[test]
+fn a_directory_that_can_be_listed_but_not_searched_is_reported_itself() {
+    if is_root() {
+        return;
+    }
+    let t = tempfile::tempdir().unwrap();
+    put(t.path(), "secrets/team/token");
+    let secrets = t.path().join("secrets");
+    mode(&secrets, 0o444);
+    let got = expansion(&pats(&["/secrets/*/token", "/secrets/**/token"]), t.path());
+    let me = sys::getuid();
+    let owned = got
+        .as_ref()
+        .map(|g| {
+            (
+                first_owned_by(&g.blocked, me),
+                first_owned_by(&g.blocked, me + 1),
+            )
+        })
+        .map_err(|_| ());
+    mode(&secrets, 0o700);
+    let got = got.unwrap();
+    assert!(got.paths.is_empty());
+    assert_eq!(got.blocked, vec![secrets]);
+    assert_eq!(owned, Ok((Ok(Some(0)), Ok(None))));
 }
 
 // ---- the effective write of an access ACL ----
