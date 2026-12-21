@@ -282,8 +282,8 @@ mod tests {
         assert!(permits(None, &ip("10.0.0.1")));
         // Only subtrees of the name's own form apply.
         let nc = NameConstraints {
-            permitted: vec![Subtree::Other(0x81), Subtree::Dns("example.lan".into())],
-            excluded: vec![Subtree::Other(0xa4)],
+            permitted: vec![Subtree::Other, Subtree::Dns("example.lan".into())],
+            excluded: vec![Subtree::Other],
         };
         assert!(
             permits(Some(&nc), &ip("10.0.0.1")),
