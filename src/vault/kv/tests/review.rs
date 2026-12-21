@@ -263,6 +263,66 @@ async fn a_replacement_token_that_can_write_is_refused_and_locks() {
     );
 }
 
+/// The tokens the mock has seen revoked, once the detached revocations have
+/// had a moment to run.
+async fn revoked_soon(r: &Rig, want: usize) -> Vec<String> {
+    for _ in 0..200 {
+        let revoked = r.mock.with(|s| s.revoked.clone());
+        if revoked.len() >= want {
+            return revoked;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    r.mock.with(|s| s.revoked.clone())
+}
+
+#[tokio::test]
+async fn a_replacement_token_that_is_refused_is_revoked() {
+    let r = rig().await.synced_with_one_item().await;
+    r.mock
+        .with(|s| s.default_caps = vec!["read".into(), "list".into(), "delete".into()]);
+    r.mock.revoke_all();
+    assert!(r.value("a", Builtin::Password).await.is_err());
+    let refused = r.mock.with(|s| s.issued.last().cloned()).unwrap();
+    assert!(
+        revoked_soon(&r, 1).await.contains(&refused),
+        "the refused token is revoked, not left to run out"
+    );
+}
+
+#[tokio::test]
+async fn a_replacement_token_that_could_not_be_checked_is_revoked() {
+    let r = rig().await.synced_with_one_item().await;
+    r.mock.revoke_all();
+    r.mock.with(|s| {
+        s.overrides.push(Override {
+            prefix: "sys/capabilities-self".into(),
+            status: 500,
+            body: String::new(),
+            location: None,
+        })
+    });
+    assert!(r.value("a", Builtin::Password).await.is_err());
+    let unused = r.mock.with(|s| s.issued.last().cloned()).unwrap();
+    assert!(revoked_soon(&r, 1).await.contains(&unused));
+}
+
+#[tokio::test]
+async fn a_token_that_a_new_login_replaced_is_revoked() {
+    let r = rig().await.synced_with_one_item().await;
+    let old = r.vault.current_token().unwrap();
+    let new = r.vault.inner.relogin(&old).await.unwrap();
+    assert_ne!(new.as_str(), old);
+    assert_eq!(r.vault.current_token().as_deref(), Some(new.as_str()));
+    assert_eq!(
+        revoked_soon(&r, 1).await,
+        [old],
+        "the replaced token, and not the new one"
+    );
+    // The new one is the one in use, and it works.
+    assert!(r.value("a", Builtin::Password).await.is_ok());
+}
+
 #[tokio::test]
 async fn a_replacement_token_is_let_through_when_extra_privilege_is_allowed() {
     let r = rig_with(|_, kv| kv.allow_extra_privilege = true).await;

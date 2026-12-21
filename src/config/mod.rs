@@ -2199,10 +2199,14 @@ impl Config {
         cfg.notify.tokens = NotifyTokens::load(get, &read)?;
         cfg.audit.s3.load_credentials(get, &read)?;
 
-        // Only when metrics are on: a stale variable must not stop a start
-        // that does not use it.
+        // A token for a listener that is off is refused, as a notifier's token
+        // without its URL is: somebody meant the metrics to be on.
         if cfg.metrics.enabled() {
             cfg.metrics.token = MetricsToken::load(get, &read)?;
+        } else if let Some(given) = secrets::given(ENV_METRICS_TOKEN, get) {
+            return Err(FerroError::Config(format!(
+                "{given} is set but metrics.bind is not, so the metrics listener is off: set metrics.bind, or remove {given}"
+            )));
         }
 
         let notes = cfg.vault.resolve_aliases(&mut cfg.ui, vault_url_set);

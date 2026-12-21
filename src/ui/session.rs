@@ -484,11 +484,10 @@ pub enum PendingSetError {
 /// What a request learns about the pending login it presented.
 #[derive(Debug)]
 pub enum PendingCheck {
-    Missing,
-    /// Presented from another IP than the password step: refused, kept.
-    WrongIp,
-    /// The TTL ran out; it was removed.
-    Expired,
+    /// There is none it may use, and the request is not told why: no login
+    /// has the id (or not of this kind), it ran out (and was removed), or it
+    /// was presented from another IP than the password step (refused, kept).
+    Gone,
     /// A code check of this login is still running: refused, kept, not counted.
     Busy,
 }
@@ -556,15 +555,14 @@ impl PendingSlot {
     /// Match the presented cookie value against the entries; returns the
     /// index of the one it names.
     fn locate(&mut self, id: &str, ip: IpAddr, now: Instant) -> Result<usize, PendingCheck> {
+        // An expired login is removed; one presented from another IP is kept.
+        // Either way the request learns only that nothing is pending.
         if self.expire(id, now) {
-            // Whoever asks next learns only that nothing is pending, unless
-            // it was their cookie.
-            return Err(PendingCheck::Expired);
+            return Err(PendingCheck::Gone);
         }
         match self.find(id) {
             Some(i) if self.entries[i].1.client_ip == ip => Ok(i),
-            Some(_) => Err(PendingCheck::WrongIp),
-            None => Err(PendingCheck::Missing),
+            _ => Err(PendingCheck::Gone),
         }
     }
 
@@ -606,7 +604,7 @@ impl PendingSlot {
         match &p.kind {
             PendingKind::Vaultwarden { email, .. } => Ok((p.secret.clone(), email.clone())),
             // Not this kind of login: nothing is sent.
-            PendingKind::Kv { .. } => Err(PendingCheck::Missing),
+            PendingKind::Kv { .. } => Err(PendingCheck::Gone),
         }
     }
 
@@ -635,7 +633,7 @@ impl PendingSlot {
                 p.checking = true;
                 Ok(parts)
             }
-            PendingKind::Vaultwarden { .. } => Err(PendingCheck::Missing),
+            PendingKind::Vaultwarden { .. } => Err(PendingCheck::Gone),
         }
     }
 
@@ -659,7 +657,7 @@ impl PendingSlot {
         let i = self.locate(id, ip, now)?;
         if self.entries[i].1.attempts >= MAX_CODE_ATTEMPTS {
             self.entries.swap_remove(i);
-            return Err(PendingCheck::Missing);
+            return Err(PendingCheck::Gone);
         }
         let p = &mut self.entries[i].1;
         p.attempts += 1;

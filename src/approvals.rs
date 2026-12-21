@@ -25,6 +25,8 @@
 //!
 //! * `forward`: a request that uses a credential that needs approval. Approving
 //!   it gives a **grant** for a chosen number of minutes (key, items, origin).
+//!   An item is a vault item under its name ([`Limits::ids`]): another item
+//!   that gets the name is not covered.
 //! * `create`: a request to **create** a credential (`POST /v1/credentials`).
 //!   It is approved for **exactly one operation**, identified by a fingerprint
 //!   of the key, the name, the username, the URIs, the generation options and
@@ -298,8 +300,9 @@ impl SessionVia {
     }
 }
 
-/// What limits and explains the approval of one request, besides the reasons:
-/// each item's cap, and the sessions the request uses.
+/// What limits, explains and identifies the approval of one request, besides
+/// the reasons: each item's cap, the sessions the request uses, and the vault
+/// item behind each name.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Limits {
     /// Item -> the longest grant it allows, in minutes (`0`: every use needs
@@ -307,6 +310,10 @@ pub struct Limits {
     pub caps: BTreeMap<String, u32>,
     /// The sessions the request uses whose source items need approval.
     pub via: Vec<SessionVia>,
+    /// Item name -> the id of the vault item behind it when the request was
+    /// checked. A grant covers that item under that name: another item given
+    /// the same name (the first deleted, say) needs an approval of its own.
+    pub ids: BTreeMap<String, String>,
 }
 
 impl Limits {
@@ -358,7 +365,9 @@ pub fn requirements(
 ) -> (Required, Limits) {
     let mut required = required_items(policy, &plan.approval_fields());
     let mut caps = plan.approval_caps(global_max);
+    let mut ids = plan.item_ids();
     for (item, inh) in &inherited.items {
+        ids.entry(item.clone()).or_insert_with(|| inh.id.clone());
         let reasons = required.entry(item.clone()).or_default();
         reasons.vault_field |= inh.reasons.vault_field;
         reasons.key_policy |= inh.reasons.key_policy;
@@ -372,6 +381,7 @@ pub fn requirements(
         Limits {
             caps,
             via: inherited.via.clone(),
+            ids,
         },
     )
 }
@@ -976,6 +986,9 @@ pub struct GrantView {
     pub key_id: String,
     pub key_name: String,
     pub items: Vec<String>,
+    /// The id of the vault item behind each of `items`, in the same order: the
+    /// grant covers these items, not any item that has the name later.
+    pub item_ids: Vec<String>,
     /// `ssh` for an SSH grant.
     pub scheme: String,
     /// For an SSH grant: the target's name.
@@ -1001,6 +1014,7 @@ impl GrantView {
             "approval_id": self.approval_id,
             "key": { "id": self.key_id, "name": self.key_name },
             "credentials": self.items,
+            "item_ids": self.item_ids,
             "approver": self.approver,
             "created_at": rfc3339(self.created),
             "expires_at": rfc3339(self.expires),
@@ -1139,6 +1153,11 @@ struct Pending {
     /// The fingerprint of the one operation a create, rotate or card-use
     /// approval covers.
     fingerprint: Option<String>,
+    /// For an approval that gives a grant: item name -> the id of the vault
+    /// item the request was checked with. The grant covers these items, and a
+    /// request for another item under one of the names does not reuse this
+    /// approval. Empty for a one-shot (its fingerprint names the ids).
+    item_ids: BTreeMap<String, String>,
     /// SHA-384 of the token in the link of the prompt (never the token). The
     /// page behind the link needs the token as well as the id.
     link_digest: crate::digest::Digest,
@@ -1147,10 +1166,11 @@ struct Pending {
 
 struct Grant {
     view: GrantView,
-    /// The names in `view.items`, for a membership test that does not scan
-    /// them (a request can name thousands of credentials, and each is looked
-    /// up under the store's lock).
-    covers: HashSet<String>,
+    /// The names in `view.items`, each with the id of the vault item behind
+    /// it, for a lookup that does not scan them (a request can name thousands
+    /// of credentials, and each is looked up under the store's lock). A grant
+    /// covers a name only while the name is that item.
+    covers: HashMap<String, String>,
     scope: Scope,
     /// `api`, `ui` or `link`: the door the approval came through.
     via: String,
@@ -1418,9 +1438,37 @@ pub struct CardAsk<'a> {
 /// the store's lock again.
 pub type Announce<'a> = &'a (dyn Fn(&PendingView, &LinkToken) + 'a);
 
-/// An announcement that does nothing (tests of the store itself).
+/// An announcement that tells nobody (tests of the store itself). It notes
+/// the link token of every approval it is called for, which is how a test
+/// learns that a check opened a new approval and what its link is
+/// ([`take_opened`]): the check itself returns neither.
 #[cfg(test)]
-pub(crate) fn quiet(_: &PendingView, _: &LinkToken) {}
+pub(crate) fn quiet(view: &PendingView, link: &LinkToken) {
+    opened_links()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(view.id.clone(), LinkToken(link.0.clone()));
+}
+
+/// The link tokens [`quiet`] noted, by approval id (ids are random, so the
+/// tests that run at the same time never mix them up).
+#[cfg(test)]
+fn opened_links() -> &'static Mutex<HashMap<String, LinkToken>> {
+    static OPENED: std::sync::OnceLock<Mutex<HashMap<String, LinkToken>>> =
+        std::sync::OnceLock::new();
+    OPENED.get_or_init(Mutex::default)
+}
+
+/// The link token of approval `id` if [`quiet`] announced it and no earlier
+/// call took it: `Some` once for every approval a check opened, `None` for
+/// one it reused.
+#[cfg(test)]
+pub(crate) fn take_opened(id: &str) -> Option<LinkToken> {
+    opened_links()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(id)
+}
 
 /// What a one-shot kind (create, rotate, card use) is asked for.
 struct OneShot<'a> {
@@ -1531,19 +1579,9 @@ pub enum Check<G = Vec<ApprovedBy>> {
     /// Too many open approvals, or too many prompts this hour.
     LimitReached,
     /// An approval is open, but this request is not held (the key has too
-    /// many held requests). `created`: a new prompt went out for it.
-    ///
-    /// `link` is the token for the link of the new prompt: `Some` exactly
-    /// when `created`, and only here.
-    Pending {
-        view: PendingView,
-        // The prompt was announced inside the check ([`Announce`]); the gates
-        // do not need these two, the tests do.
-        #[cfg_attr(not(test), allow(dead_code))]
-        created: bool,
-        #[cfg_attr(not(test), allow(dead_code))]
-        link: Option<LinkToken>,
-    },
+    /// many held requests). A new prompt for it was announced inside the
+    /// check ([`Announce`]), with its link: the check returns neither.
+    Pending { view: PendingView },
     /// The SSH target version the request was checked against is no longer
     /// the target's (it changed or was deleted): nothing was opened, counted
     /// or asked, and the request must be sent again.
@@ -1565,10 +1603,6 @@ pub enum Check<G = Vec<ApprovedBy>> {
     /// An approval is open; hold the request until it is decided.
     Wait {
         view: PendingView,
-        #[cfg_attr(not(test), allow(dead_code))]
-        created: bool,
-        #[cfg_attr(not(test), allow(dead_code))]
-        link: Option<LinkToken>,
         rx: watch::Receiver<Decision>,
         guard: WaiterGuard,
     },
@@ -1764,11 +1798,23 @@ impl ApprovalStore {
             }
         }
 
+        // Every item is known by its vault item: a grant covers an item, not
+        // a name. One without an id cannot be covered or asked about.
+        if let Some(item) = required
+            .keys()
+            .find(|item| !ask.limits.ids.contains_key(*item))
+        {
+            return Err(FerroError::Internal(format!(
+                "no vault item id for credential {item}, which needs approval"
+            )));
+        }
+        let id_of = |item: &str| ask.limits.ids.get(item).map_or("", String::as_str);
+
         // 1. Items without a live grant. None: the request may go on.
         let mut covered = Vec::new();
         let mut needed: Vec<&String> = Vec::new();
         for item in required.keys() {
-            match inner.grant_for(ask.key_id, ask.scope, item, now) {
+            match inner.grant_for(ask.key_id, ask.scope, item, id_of(item), now) {
                 Some(grant) => covered.push(grant.approved_by()),
                 None => needed.push(item),
             }
@@ -1791,7 +1837,7 @@ impl ApprovalStore {
         // again (the approval was given). Several: the latest of their starts.
         if let Some((approval_id, runs_after)) = needed
             .iter()
-            .filter_map(|item| inner.waiting_grant(ask.key_id, ask.scope, item, now))
+            .filter_map(|item| inner.waiting_grant(ask.key_id, ask.scope, item, id_of(item), now))
             .max_by_key(|(_, start)| *start)
         {
             return Ok(Check::NotYet {
@@ -1806,7 +1852,12 @@ impl ApprovalStore {
             cfg.max_grant_minutes,
         );
 
-        // 3. An open approval for exactly this key, scope and item set.
+        // 3. An open approval for exactly this key, scope and item set (the
+        // same vault items under the same names).
+        let ids: BTreeMap<String, String> = needed
+            .iter()
+            .map(|item| ((*item).clone(), id_of(item).to_string()))
+            .collect();
         let found = inner
             .pending
             .values_mut()
@@ -1822,6 +1873,7 @@ impl ApprovalStore {
                         .iter()
                         .zip(&needed)
                         .all(|(n, item)| n.item == **item)
+                    && p.item_ids == ids
             })
             .map(|p| {
                 // A cap that came down since the prompt opened applies to it
@@ -1838,8 +1890,8 @@ impl ApprovalStore {
                 }
                 (p.view.clone(), p.tx.subscribe())
             });
-        let (view, rx, link) = match found {
-            Some((view, rx)) => (view, rx, None),
+        let (view, rx) = match found {
+            Some((view, rx)) => (view, rx),
             None => {
                 // 4. A new one, within the limits.
                 if !inner.within_limits(ask.key_id, cfg, now) {
@@ -1905,16 +1957,17 @@ impl ApprovalStore {
                         view: view.clone(),
                         scope: Some(ask.scope.clone()),
                         fingerprint: None,
+                        item_ids: ids,
                         link_digest,
                         tx,
                     },
                 );
                 // Announced under the lock the approval was inserted under.
                 announce(&view, &link);
-                (view, rx, Some(link))
+                (view, rx)
             }
         };
-        Ok(self.hold(inner, ask.key_id, view, rx, link, cfg))
+        Ok(self.hold(inner, ask.key_id, view, rx, cfg))
     }
 
     /// The same for a **create**: an approved operation that matches is used
@@ -2165,8 +2218,8 @@ impl ApprovalStore {
                     && p.view.expires > now
             })
             .map(|p| (p.view.clone(), p.tx.subscribe()));
-        let (view, rx, link) = match found {
-            Some((view, rx)) => (view, rx, None),
+        let (view, rx) = match found {
+            Some((view, rx)) => (view, rx),
             None => {
                 // 4. A new one, within the limits.
                 if !inner.within_limits(ask.key_id, cfg, now) {
@@ -2234,16 +2287,17 @@ impl ApprovalStore {
                         view: view.clone(),
                         scope: None,
                         fingerprint: Some(ask.fingerprint.to_string()),
+                        item_ids: BTreeMap::new(),
                         link_digest,
                         tx,
                     },
                 );
                 // Announced under the lock the approval was inserted under.
                 announce(&view, &link);
-                (view, rx, Some(link))
+                (view, rx)
             }
         };
-        Ok(self.hold(inner, ask.key_id, view, rx, link, cfg))
+        Ok(self.hold(inner, ask.key_id, view, rx, cfg))
     }
 
     /// Hold the request, unless the key already has too many held.
@@ -2253,23 +2307,15 @@ impl ApprovalStore {
         key_id: &str,
         view: PendingView,
         rx: watch::Receiver<Decision>,
-        link: Option<LinkToken>,
         cfg: &ApprovalConfig,
     ) -> Check<G> {
-        let created = link.is_some();
         let held = inner.waiters.get(key_id).copied().unwrap_or(0);
         if held >= cfg.max_waiters_per_key {
-            return Check::Pending {
-                view,
-                created,
-                link,
-            };
+            return Check::Pending { view };
         }
         *inner.waiters.entry(key_id.to_string()).or_default() += 1;
         Check::Wait {
             view,
-            created,
-            link,
             rx,
             guard: WaiterGuard {
                 store: self.clone(),
@@ -2312,12 +2358,15 @@ impl ApprovalStore {
     /// woken by an approval is never let through by a grant given after a
     /// clear it did not see, and one whose approval a target change removed
     /// is told the target changed, not that the approval is still pending.
+    ///
+    /// `ids` names the vault item behind each of `required`: a grant covers
+    /// that item under that name, and an item without an id is not covered.
     pub fn covering_grants(
         &self,
         key_id: &str,
         gens: Gens,
         scope: &Scope,
-        required: &Required,
+        (required, ids): (&Required, &BTreeMap<String, String>),
         now: DateTime<Utc>,
     ) -> Result<Use<Vec<ApprovedBy>>, Stale> {
         let inner = self.lock();
@@ -2325,7 +2374,10 @@ impl ApprovalStore {
         let mut by = Vec::new();
         let mut uncovered = Vec::new();
         for item in required.keys() {
-            match inner.grant_for(key_id, scope, item, now) {
+            let found = ids
+                .get(item)
+                .and_then(|id| inner.grant_for(key_id, scope, item, id, now));
+            match found {
                 Some(grant) => by.push(grant.approved_by()),
                 None => uncovered.push(item),
             }
@@ -2346,7 +2398,10 @@ impl ApprovalStore {
         // item that is covered already is of no use to this request.
         Ok(uncovered
             .into_iter()
-            .filter_map(|item| inner.waiting_grant(key_id, scope, item, now))
+            .filter_map(|item| {
+                let id = ids.get(item)?;
+                inner.waiting_grant(key_id, scope, item, id, now)
+            })
             .max_by_key(|(_, start)| *start)
             .map_or(Use::Missing, |(approval_id, runs_after)| Use::NotYet {
                 approval_id,
@@ -2361,11 +2416,11 @@ impl ApprovalStore {
         &self,
         key_id: &str,
         scope: &Scope,
-        required: &Required,
+        (required, ids): (&Required, &BTreeMap<String, String>),
         now: DateTime<Utc>,
     ) -> Option<Vec<ApprovedBy>> {
         let gens = self.generations(key_id);
-        match self.covering_grants(key_id, gens, scope, required, now) {
+        match self.covering_grants(key_id, gens, scope, (required, ids), now) {
             Ok(Use::Ready(by)) => Some(by),
             _ => None,
         }
@@ -2458,6 +2513,11 @@ impl ApprovalStore {
             key_id: view.key_id.clone(),
             key_name: view.key_name.clone(),
             items: view.items.iter().map(|n| n.item.clone()).collect(),
+            item_ids: view
+                .items
+                .iter()
+                .map(|n| pending.item_ids.get(&n.item).cloned().unwrap_or_default())
+                .collect(),
             scheme: view.scheme.clone(),
             host: view.host.clone(),
             port: view.port,
@@ -2473,7 +2533,12 @@ impl ApprovalStore {
         inner.grants.insert(
             grant.id.clone(),
             Grant {
-                covers: grant.items.iter().cloned().collect(),
+                covers: grant
+                    .items
+                    .iter()
+                    .cloned()
+                    .zip(grant.item_ids.iter().cloned())
+                    .collect(),
                 view: grant.clone(),
                 scope,
                 via: by.via.to_string(),
@@ -2979,14 +3044,16 @@ struct Owner<'a> {
 }
 
 impl Inner {
-    /// The live grant that covers `item` for the key in `scope`: when
-    /// several do, the one that lasts longest (then the smaller id), so that
-    /// the same request always names the same grant.
+    /// The live grant that covers `item`, while the name is the vault item
+    /// `item_id`, for the key in `scope`: when several do, the one that lasts
+    /// longest (then the smaller id), so that the same request always names
+    /// the same grant.
     fn grant_for(
         &self,
         key_id: &str,
         scope: &Scope,
         item: &str,
+        item_id: &str,
         now: DateTime<Utc>,
     ) -> Option<&Grant> {
         self.grants
@@ -2996,7 +3063,7 @@ impl Inner {
                     && g.scope == *scope
                     && g.view.expires > now
                     && g.view.not_before.is_none_or(|nb| nb <= now)
-                    && g.covers.contains(item)
+                    && g.covers.get(item).is_some_and(|id| id == item_id)
             })
             .max_by(|a, b| {
                 (a.view.expires, std::cmp::Reverse(&a.view.id))
@@ -3004,14 +3071,15 @@ impl Inner {
             })
     }
 
-    /// The grant that covers `item` for the key in `scope` but does not start
-    /// until later ("not before"): its approval and its start. When several,
-    /// the one that starts first.
+    /// The grant that covers `item` (the vault item `item_id`) for the key in
+    /// `scope` but does not start until later ("not before"): its approval and
+    /// its start. When several, the one that starts first.
     fn waiting_grant(
         &self,
         key_id: &str,
         scope: &Scope,
         item: &str,
+        item_id: &str,
         now: DateTime<Utc>,
     ) -> Option<(String, DateTime<Utc>)> {
         self.grants
@@ -3020,7 +3088,7 @@ impl Inner {
                 g.view.key_id == key_id
                     && g.scope == *scope
                     && g.view.expires > now
-                    && g.covers.contains(item)
+                    && g.covers.get(item).is_some_and(|id| id == item_id)
             })
             .filter_map(|g| {
                 g.view
@@ -3290,7 +3358,14 @@ pub async fn gate(
                 .check(&ask, required, &state.config.approval, Utc::now(), &opened)
         })
     };
-    gate_grant(state, agent, &Scope::Http(origin.clone()), required, run).await
+    gate_grant(
+        state,
+        agent,
+        &Scope::Http(origin.clone()),
+        (required, &limits.ids),
+        run,
+    )
+    .await
 }
 
 /// Run a call into the approval store, then log what it made due. The store
@@ -3351,7 +3426,7 @@ async fn gate_grant(
     state: &Arc<AppState>,
     agent: &AgentKey,
     scope: &Scope,
-    required: &Required,
+    required: (&Required, &BTreeMap<String, String>),
     run: impl Fn() -> FerroResult<Check>,
 ) -> FerroResult<Passed> {
     let cfg = &state.config.approval;
@@ -3755,7 +3830,14 @@ pub async fn gate_ssh(
                 .check_ssh(&ask, request.required, cfg, Utc::now(), &opened)
         })
     };
-    gate_grant(state, agent, &request.detail.scope(), request.required, run).await
+    gate_grant(
+        state,
+        agent,
+        &request.detail.scope(),
+        (request.required, &request.limits.ids),
+        run,
+    )
+    .await
 }
 
 /// Keeps the answer of a prerequisite, and notes in `found` that it was the
@@ -4064,7 +4146,8 @@ pub fn requested_event(ctx: &RequestContext, v: &PendingView) -> SecurityEvent {
 }
 
 /// `approval_expired`, with the cause: `timeout`, `key_revoke`,
-/// `key_policy_change` or `vault_lock`.
+/// `key_policy_change`, `vault_lock`, `ssh_target_change` or
+/// `ssh_target_delete`.
 pub fn expired_event(v: &PendingView, cause: &'static str) -> SecurityEvent {
     SecurityEvent::new(Action::ApprovalExpired)
         .key_named(&v.key_id, &v.key_name)
@@ -4104,7 +4187,7 @@ impl ClearCause {
 fn grant_event(action: Action, g: &GrantView) -> SecurityEvent {
     SecurityEvent::new(action)
         .key_named(&g.key_id, &g.key_name)
-        .credentials(&g.items)
+        .credentials_with_ids(&g.items, &g.item_ids)
         .detail("grant_id", g.id.as_str())
         .detail("approval_id", g.approval_id.as_str())
         .detail("host", g.host.as_str())

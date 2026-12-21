@@ -1686,3 +1686,59 @@ async fn a_window_closed_after_admission_stops_the_write_at_the_connection() {
     assert!(j["error"].as_str().unwrap().contains("credential app_db"));
     assert!(w.requests().is_empty(), "the host was sent nothing");
 }
+
+/// A target whose key item is named like the label of a placeholder of the
+/// template (`app_db:username` is also the item `app_db`'s field `username`):
+/// two items, and the one-shot approval of a write is for both. Replacing
+/// either before the approved write is sent again asks again.
+#[tokio::test]
+async fn a_write_approved_for_a_target_key_and_a_placeholder_of_its_label_is_lost_when_either_is_replaced(
+) {
+    for replaced in ["app_db", "app_db:username"] {
+        let w = wf(WAIT_SHORT, ok_reply).await;
+        {
+            let mut creds = w.state.credentials.write().await;
+            let (id, entry) = ssh_item(&w.state, "app_db:username", true);
+            let key = test_support::generate(Algorithm::Ed25519);
+            fake(&w.state).set_ssh_key(&id, &test_support::openssh(&key), None);
+            creds.insert("app_db:username".into(), vec![entry]);
+            let db = &mut creds.get_mut("app_db").unwrap()[0];
+            db.has_username = true;
+            db.uris.push("ssh://wf-clash".to_string());
+        }
+        let pin = w.server.host_key.public_key().to_openssh().unwrap();
+        let (status, made) = admin(
+            &w.app,
+            "POST",
+            "/v1/admin/ssh/targets",
+            Some(
+                &json!({
+                    "name": "wf-clash", "key": "app_db:username", "user": "agent-c",
+                    "host": HOST, "port": w.server.port, "host_keys": [pin],
+                    "rules": [{ "allow": "ls **" }],
+                    "write_paths": [{ "path": DIR }],
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{made}");
+        let payload = json!({
+            "target": "wf-clash",
+            "path": format!("{DIR}/clash.env"),
+            "content": "DB_USER={{vault:app_db:username}}\n",
+        });
+        let (status, j) = write(&w, payload.clone()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{j}");
+        assert_eq!(j["code"], "approval_pending", "{j}");
+        let first = j["approval_id"].as_str().unwrap().to_string();
+        let (status, d) = decide_as_approver(&w.state, &w.app, &first, "approve", None).await;
+        assert_eq!(status, StatusCode::OK, "{d}");
+        w.state.credentials.write().await.get_mut(replaced).unwrap()[0].id = "replaced".to_string();
+        let (status, j) = write(&w, payload).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{replaced}: {j}");
+        assert_eq!(j["code"], "approval_pending", "{replaced}: {j}");
+        assert_ne!(j["approval_id"], first.as_str(), "{replaced}");
+        assert!(w.requests().is_empty(), "nothing reached the host");
+    }
+}

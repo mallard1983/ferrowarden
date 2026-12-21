@@ -36,8 +36,8 @@ use crate::ui::admin_pages::{begin_post, caller, fmt_time, nav};
 use crate::ui::handlers::{page, Reply};
 use crate::ui::pages::{
     ApprovalDetail, ApprovalListRow, ApprovalPage, ApprovalRow, ApprovalsPage, ArgvRow, CaptureRow,
-    CardUseRow, CreateRow, GrantRow, HeaderRow, PlanRow, Preset, RequestRow, RotateRow,
-    RotationRow, SessionRow, ShownRow, SshRow,
+    CardUseRow, CreateRow, GrantCredential, GrantRow, HeaderRow, PlanRow, Preset, RequestRow,
+    RotateRow, RotationRow, SessionRow, ShownRow, SshRow,
 };
 use crate::ui::session::SessionView;
 use crate::ui::web::{parse_form, Transport};
@@ -324,7 +324,15 @@ fn grant_row(g: &GrantView) -> GrantRow {
     GrantRow {
         id: g.id.clone(),
         key_name: g.key_name.clone(),
-        credentials: g.items.clone(),
+        credentials: g
+            .items
+            .iter()
+            .zip(&g.item_ids)
+            .map(|(name, item_id)| GrantCredential {
+                name: name.clone(),
+                item_id: item_id.clone(),
+            })
+            .collect(),
         target: match &g.ssh {
             Some(s) => format!(
                 "ssh target {}, profile {}",

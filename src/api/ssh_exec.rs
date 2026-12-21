@@ -589,6 +589,7 @@ async fn admit(
         let limits = approvals::Limits {
             caps: fields.caps.clone(),
             via: Vec::new(),
+            ids: fields.ids.clone(),
         };
         // The shape of the approval, as the gate will decide it.
         let one_shot = approvals::ssh_one_shot(

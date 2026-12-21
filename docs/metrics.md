@@ -47,7 +47,7 @@ openssl rand -base64 48 | tr -dc 'A-Za-z0-9' | head -c 40 > secrets/metrics_toke
 | Setting | Environment | Default | Meaning |
 |---|---|---|---|
 | `metrics.bind` | `FERROWARDEN_METRICS__BIND` | empty (off) | Address and port of the metrics listener, for example `0.0.0.0:9095`. It must not be the port of `bind_addr` or `ui.bind` |
-| (none) | `FERROWARDEN_METRICS_TOKEN` or `FERROWARDEN_METRICS_TOKEN_FILE` | none | The bearer token. Setting both is an error. The file form is the one for Docker secrets; the value is read by Ferrowarden, held in wiped memory and never put in the process environment, a log or an event. There is no config-file setting for it |
+| (none) | `FERROWARDEN_METRICS_TOKEN` or `FERROWARDEN_METRICS_TOKEN_FILE` | none | The bearer token. Setting both is an error, and so is setting either without `metrics.bind`: the start stops and names the variable, because the listener the token is for is off. The file form is the one for Docker secrets; the value is read by Ferrowarden, held in wiped memory and never put in the process environment, a log or an event. There is no config-file setting for it |
 | `metrics.allow_unauthenticated` | `FERROWARDEN_METRICS__ALLOW_UNAUTHENTICATED` | `false` | Serve `/metrics` with no token on a non-loopback address. See [below](#authentication-and-tls) |
 | `metrics.credential_labels` | `FERROWARDEN_METRICS__CREDENTIAL_LABELS` | `false` | Add one counter labelled with vault item names. See [the warning](#credential-names-as-labels-opt-in) |
 

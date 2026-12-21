@@ -1726,8 +1726,9 @@ async fn a_prompt_for_an_approval_the_store_cleared_is_not_sent_through_the_stat
         .check_create(&ask, &state.config.approval, now, &crate::approvals::quiet)
         .unwrap();
     let id = match check {
-        crate::approvals::Check::Wait { view, .. }
-        | crate::approvals::Check::Pending { view, .. } => view.id,
+        crate::approvals::Check::Wait { view, .. } | crate::approvals::Check::Pending { view } => {
+            view.id
+        }
         _ => panic!("an approval should be open"),
     };
     let later =

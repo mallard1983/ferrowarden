@@ -26,6 +26,28 @@ fn strips_crlf() {
     assert_eq!(pw.as_str(), "my_secure_password");
 }
 
+/// A second line is refused, not made part of the password; the message says
+/// why and holds nothing of the file.
+#[test]
+fn a_file_with_more_than_one_line_is_refused() {
+    let first = crate::test_values::random_secret();
+    let second = crate::test_values::random_secret();
+    for content in [
+        format!("{first}\n{second}"),
+        format!("{first}\n{second}\n"),
+        format!("{first}\rmore"),
+    ] {
+        let mut f = NamedTempFile::new().unwrap();
+        write!(f, "{content}").unwrap();
+        let err = read_password_file(f.path()).unwrap_err().to_string();
+        assert!(err.contains("more than one line"), "the message says why");
+        assert!(
+            !err.contains(&first) && !err.contains(&second),
+            "nothing of the file"
+        );
+    }
+}
+
 #[test]
 fn preserves_internal_whitespace() {
     let mut f = NamedTempFile::new().unwrap();

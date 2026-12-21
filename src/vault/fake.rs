@@ -2,9 +2,9 @@
 //! that tests which only need an `AppState` do not want to run.
 //!
 //! Compiled for `cargo test` only (`#[cfg(test)]` in `vault/mod.rs`) and not
-//! reachable from configuration: `vault.backend` has one value, `native`,
-//! and [`super::ActiveVault::from_config`] never builds this. A release
-//! binary cannot contain it.
+//! reachable from configuration: `vault.backend` is `native` or `kv`, and
+//! [`super::ActiveVault::from_config`] builds only those. A release binary
+//! cannot contain it.
 //!
 //! It holds no secrets. It reports the account email it was given (and a
 //! fixed last-sync time) as its status, counts those lookups, and fails every

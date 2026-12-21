@@ -167,6 +167,7 @@ fn metadata(current: u64, version: Option<(&str, &str, bool)>) -> SecretMetadata
         );
     }
     SecretMetadata {
+        created_time: "2026-11-01T09:00:00.000000Z".to_string(),
         current_version: current,
         custom_metadata: None,
         updated_time: None,
@@ -382,10 +383,10 @@ fn the_built_in_keys_are_not_fields_and_neither_are_ferrowardens_own() {
         "ferrowarden_uris",
         "ferrowarden_created_by",
     ] {
-        assert!(is_reserved_key(key), "key {key:?}");
+        assert!(is_reserved_field_name(key), "key {key:?}");
     }
     for key in ["password", "api", "ferrowarden", "ferrowarden_other"] {
-        assert!(!is_reserved_key(key), "key {key:?}");
+        assert!(!is_reserved_field_name(key), "key {key:?}");
     }
 }
 
@@ -428,6 +429,22 @@ fn an_id_is_stable_for_one_key_and_does_not_hold_the_name() {
     assert!(id.starts_with("kv_") && id.len() == 3 + 16);
     assert!(id[3..].bytes().all(|b| b.is_ascii_hexdigit()));
     assert!(!id.contains("db-admin") && !id.contains("apps"));
+}
+
+#[test]
+fn an_item_id_depends_on_the_name_and_when_the_secret_was_made() {
+    let k = key(1);
+    let t1 = "2026-11-01T09:00:00.000000001Z";
+    let t2 = "2026-11-01T09:00:00.000000002Z";
+    let id = item_id(&k, "apps/db", t1);
+    assert_eq!(id, item_id(&k, "apps/db", t1));
+    assert_ne!(id, item_id(&k, "apps/db", t2), "made again: a new item");
+    assert_ne!(id, item_id(&k, "apps/db2", t1));
+    assert_ne!(id, secret_id(&k, "apps/db"), "not the name-only id");
+    // The separator keeps the name and the time apart.
+    assert_ne!(item_id(&k, "a", "bc"), item_id(&k, "ab", "c"));
+    assert!(id.starts_with("kv_") && id.len() == 3 + 16);
+    assert_ne!(id, item_id(&key(2), "apps/db", t1));
 }
 
 #[test]
@@ -578,16 +595,27 @@ fn the_data_envelope_is_an_object_at_both_levels() {
 
 #[test]
 fn the_live_custom_metadata_is_read_from_the_answer_when_it_is_there() {
-    let body = br#"{"data":{"data":{"k":"v"},"metadata":{"custom_metadata":{"ferrowarden_uris":"https://a.example"},"version":3}}}"#;
+    let body = br#"{"data":{"data":{"k":"v"},"metadata":{"custom_metadata":{"ferrowarden_uris":"https://a.example"},"version":3,"created_time":"2026-11-01T10:00:00Z"}}}"#;
     let (_, live) = parse_values_live(body).unwrap();
-    assert_eq!(live.unwrap()["ferrowarden_uris"], "https://a.example");
-    // `custom_metadata: null` is none; a missing `metadata` is not known.
-    let (_, live) =
-        parse_values_live(br#"{"data":{"data":{"k":"v"},"metadata":{"custom_metadata":null}}}"#)
-            .unwrap();
-    assert_eq!(live, Some(BTreeMap::new()));
+    let live = live.unwrap();
+    assert_eq!(live.custom["ferrowarden_uris"], "https://a.example");
+    assert_eq!(live.stamp, Some((3, "2026-11-01T10:00:00Z".to_string())));
+    // `custom_metadata: null` is none; a missing `metadata` is not known; a
+    // version without its time (or a time without its version) is no stamp.
+    let (_, live) = parse_values_live(
+        br#"{"data":{"data":{"k":"v"},"metadata":{"custom_metadata":null,"version":3}}}"#,
+    )
+    .unwrap();
+    let live = live.unwrap();
+    assert_eq!(live.custom, BTreeMap::new());
+    assert_eq!(live.stamp, None);
+    let (_, live) = parse_values_live(
+        br#"{"data":{"data":{"k":"v"},"metadata":{"created_time":"2026-11-01T10:00:00Z"}}}"#,
+    )
+    .unwrap();
+    assert_eq!(live.unwrap().stamp, None);
     let (_, live) = parse_values_live(br#"{"data":{"data":{"k":"v"}}}"#).unwrap();
-    assert_eq!(live, None);
+    assert!(live.is_none());
     // Values that are not text in `custom_metadata`: not the documented shape.
     assert!(parse_values_live(
         br#"{"data":{"data":{"k":"v"},"metadata":{"custom_metadata":{"a":1}}}}"#
@@ -640,8 +668,8 @@ fn the_grant_cap_is_a_whole_number_and_anything_else_is_invalid() {
     assert!(!r.approval_required && !r.approval_invalid);
     // It is Ferrowarden's own key: never a field to offer, and the entry
     // carries it.
-    assert!(is_reserved_key("ferrowarden_approval_max_minutes"));
-    assert!(is_reserved_key(" Ferrowarden_Approval_Max_Minutes "));
+    assert!(is_reserved_field_name("ferrowarden_approval_max_minutes"));
+    assert!(is_reserved_field_name(" Ferrowarden_Approval_Max_Minutes "));
     let m = mapping_of(json!({"password": "p", "ferrowarden_approval_max_minutes": "5", "a": "1"}));
     assert_eq!(m.fields, ["a"]);
     let e = build_entry("kv_1", &r, &m, Utc::now());
@@ -683,8 +711,8 @@ fn the_windows_field_is_read_strictly_and_is_not_a_field() {
     // Ferrowarden's own: never one to offer, and the entry carries it.
     let r = reserved(&[("ferrowarden_windows", "02:00-05:00")]);
     assert!(!r.approval_required && !r.approval_invalid);
-    assert!(is_reserved_key("ferrowarden_windows"));
-    assert!(is_reserved_key(" Ferrowarden_Windows "));
+    assert!(is_reserved_field_name("ferrowarden_windows"));
+    assert!(is_reserved_field_name(" Ferrowarden_Windows "));
     let m = mapping_of(json!({"password": "p", "ferrowarden_windows": "02:00-05:00", "a": "1"}));
     assert_eq!(m.fields, ["a"]);
     let e = build_entry("kv_1", &r, &m, Utc::now());

@@ -59,7 +59,12 @@ pub(crate) struct MockSecret {
     pub data: Value,
     pub custom: Option<Value>,
     pub version: u64,
+    /// When the current version was written.
     pub created: String,
+    /// When the secret (its metadata entry) was made: the top-level
+    /// `created_time` of the metadata. It stays across versions; a secret
+    /// whose metadata is deleted and that is written again gets a new one.
+    pub made: String,
     pub updated: String,
     /// The deletion time of the current version; empty while it is live.
     pub deletion_time: String,
@@ -152,6 +157,10 @@ pub(crate) struct MockState {
     /// mount), the mock writes a new version with this data: someone else's
     /// edit between a read and a write. One entry is used once.
     pub after_read: Vec<(String, Value)>,
+    /// After the next read of this secret's current data, the mock writes a
+    /// new version with the same data and these settings (`custom_metadata`):
+    /// someone else's change between the data read and a metadata read.
+    pub after_read_custom: Vec<(String, Value)>,
 }
 
 /// The method id of the mock's TOTP login MFA.
@@ -247,6 +256,7 @@ impl MockState {
             fail_metadata_write: None,
             fail_data_write: None,
             after_read: Vec::new(),
+            after_read_custom: Vec::new(),
         }
     }
 
@@ -292,6 +302,14 @@ impl MockState {
     }
 }
 
+/// A time no other call returns, as a server stamps what it makes: the
+/// nanoseconds count up through the test process.
+pub(crate) fn unique_time(prefix: &str) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    format!("{prefix}.{:09}Z", NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
 pub(crate) fn secret(data: Value, custom: Option<Value>) -> MockSecret {
     MockSecret {
         old: BTreeMap::new(),
@@ -299,6 +317,7 @@ pub(crate) fn secret(data: Value, custom: Option<Value>) -> MockSecret {
         custom,
         version: 1,
         created: "2026-11-01T10:00:00.000000Z".to_string(),
+        made: unique_time("2026-11-01T09:00:00"),
         updated: "2026-11-01T10:00:00.000000Z".to_string(),
         deletion_time: String::new(),
         destroyed: false,
@@ -356,11 +375,34 @@ impl Mock {
     }
 
     /// A secret with a binding to `https://api.example` and `data`.
+    /// Put a secret at `name`. A secret already there is replaced in place:
+    /// it stays the same secret (its `made` time is kept).
     pub fn put(&self, name: &str, data: Value, custom: Value) {
         self.with(|s| {
-            s.secrets
-                .insert(name.to_string(), secret(data, Some(custom)));
+            let mut fresh = secret(data, Some(custom));
+            if let Some(old) = s.secrets.get(name) {
+                fresh.made = old.made.clone();
+            }
+            s.secrets.insert(name.to_string(), fresh);
         });
+    }
+
+    /// Delete the secret at `name` with its metadata and make a new one there,
+    /// as `DELETE :mount/metadata/:path` and a write do: a new `made` time,
+    /// and a first version written now (not at the time the old one's was).
+    pub fn remake(&self, name: &str, data: Value, custom: Value) {
+        self.with(|s| {
+            assert!(s.secrets.remove(name).is_some(), "there was a secret");
+            let mut fresh = secret(data, Some(custom));
+            fresh.created = unique_time("2026-11-04T10:00:00");
+            fresh.updated = fresh.created.clone();
+            s.secrets.insert(name.to_string(), fresh);
+        });
+    }
+
+    /// When the secret at `name` was made (its metadata's `created_time`).
+    pub fn made(&self, name: &str) -> String {
+        self.with(|s| s.secrets[name].made.clone())
     }
 
     /// Write a new version of `name` (the name is the path under the mount).
@@ -765,6 +807,16 @@ async fn handle(State(state): State<Arc<Mutex<MockState>>>, req: Request<Body>) 
                             secret.version += 1;
                         }
                     }
+                    if let Some(i) = s.after_read_custom.iter().position(|(n, _)| *n == name) {
+                        let (_, custom) = s.after_read_custom.remove(i);
+                        if let Some(secret) = s.secrets.get_mut(&name) {
+                            secret.retire();
+                            secret.version += 1;
+                            secret.created = unique_time("2026-11-05T10:00:00");
+                            secret.updated = secret.created.clone();
+                            secret.custom = Some(custom);
+                        }
+                    }
                 }
                 return answer;
             }
@@ -821,7 +873,7 @@ fn metadata_response(s: &MockState, name: &str) -> Response {
     }
     json_response(
         StatusCode::OK,
-        json!({"data": {"cas_required": false, "created_time": secret.created,
+        json!({"data": {"cas_required": false, "created_time": secret.made,
             "current_version": secret.version, "custom_metadata": secret.custom,
             "delete_version_after": "0s", "max_versions": 0, "oldest_version": 0,
             "updated_time": secret.updated, "versions": versions(secret)}}),
@@ -903,7 +955,7 @@ fn data_write(s: &mut MockState, name: &str, body: &Value) -> Response {
         return errors(StatusCode::BAD_REQUEST, "no data provided");
     };
     let version = current + 1;
-    let now = format!("2026-11-03T10:00:{:02}.000000Z", version % 60);
+    let now = unique_time(&format!("2026-11-03T10:00:{:02}", version % 60));
     match s.secrets.get_mut(name) {
         Some(existing) => {
             existing.retire();

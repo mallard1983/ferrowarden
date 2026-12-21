@@ -368,11 +368,11 @@ async fn a_session_replaced_during_the_check_is_not_dropped_with_the_old_one() {
 }
 
 #[tokio::test]
-async fn a_new_session_records_the_item_ids_of_the_plan_that_was_sent() {
+async fn an_item_replaced_while_the_login_waited_is_not_sent_on_the_old_items_approval() {
     // The login waits for approval; meanwhile the item is replaced by another
-    // under the same name. The request is sent with the new item, so the
-    // session it captures is bound to the new item, not to the one that was
-    // approved.
+    // under the same name. The approval was for the item that was asked
+    // about: the new one is not sent on it, and no session is captured. A
+    // new request asks about the new item.
     let s = Arc::new(setup(|c| c.approval.wait_secs = 10).await);
     let waiting = {
         let s = s.clone();
@@ -393,8 +393,36 @@ async fn a_new_session_records_the_item_ids_of_the_plan_that_was_sent() {
     let (st, body) = s.approve(&open[0].id, Some(r#"{"minutes":15}"#)).await;
     assert_eq!(st, StatusCode::OK, "{body}");
     let (st, body) = waiting.await.unwrap();
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("is another vault item"),
+        "{body}"
+    );
+    assert_eq!(s.up.hits(), 0, "nothing was sent");
+    assert!(s.sessions().await.is_empty(), "no session was captured");
+    // The grant is for the old item: the request again is asked about anew.
+    let again = {
+        let s = s.clone();
+        tokio::spawn(async move { s.send(s.login("write_login")).await })
+    };
+    let mut open = Vec::new();
+    for _ in 0..100 {
+        open = s.pending();
+        if !open.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(open.len(), 1, "the new item is asked about");
+    let (st, body) = s.approve(&open[0].id, Some(r#"{"minutes":15}"#)).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let (st, body) = again.await.unwrap();
     assert_eq!(st, StatusCode::OK, "{body}");
     assert_eq!(body["captures"][0]["status"], "captured", "{body}");
+    // The session it captured is bound to the item that was approved and sent.
     let origin = crate::sessions::Origin::of(&reqwest::Url::parse(&s.up.base()).unwrap()).unwrap();
     let names: std::collections::BTreeSet<String> = ["pve_ticket".to_string()].into();
     let (_, sources) = s
@@ -443,6 +471,48 @@ async fn a_request_that_uses_only_a_session_is_still_gated() {
 }
 
 #[tokio::test]
+async fn a_session_only_request_approved_while_it_waits_passes_unless_its_source_changed() {
+    for replace in [false, true] {
+        let s = setup(|c| c.approval.wait_secs = 20).await;
+        s.approved(s.login("write_login"), 15).await;
+        let grant = s.grants().remove(0);
+        let (st, _) = admin(
+            &s.app,
+            "DELETE",
+            &format!("/v1/admin/grants/{}", grant.id),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let hits = s.up.hits();
+        let (app, token, payload) = (s.app.clone(), s.token.clone(), s.use_session());
+        assert!(!payload.to_string().contains("vault:"));
+        let held = tokio::spawn(async move { fwd(&app, &token, payload).await });
+        for _ in 0..500 {
+            if !s.pending().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let view = s.pending().remove(0);
+        if replace {
+            s.edit_item("write_login", |e| e.id = "another_item".to_string())
+                .await;
+        }
+        let (st, body) = s.approve(&view.id, Some(r#"{"minutes":10}"#)).await;
+        assert_eq!(st, StatusCode::OK, "replace={replace}: {body}");
+        let (st, body) = held.await.unwrap();
+        if replace {
+            assert_ne!(st, StatusCode::OK, "{body}");
+            assert_eq!(s.up.hits(), hits, "nothing was sent");
+        } else {
+            assert_eq!(st, StatusCode::OK, "{body}");
+            assert_eq!(s.up.hits(), hits + 1);
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_session_made_from_a_session_inherits_the_same_approval() {
     let s = setup(|_| {}).await;
     s.approved(s.login("write_login"), 5).await;
@@ -472,6 +542,38 @@ async fn a_session_made_from_a_session_inherits_the_same_approval() {
 }
 
 // ── One-shot approval ────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_cap_zero_approval_does_not_cover_another_item_put_under_the_name_and_is_kept() {
+    let s = setup(|_| {}).await;
+    let view = s.held(s.login("write_once")).await;
+    assert!(view.is_one_shot());
+    let (st, body) = s.approve(&view.id, None).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let hits = s.up.hits();
+
+    // Another item now has the name: the identical request is a new
+    // question, and nothing is sent.
+    s.edit_item("write_once", |e| e.id = "id_other".to_string())
+        .await;
+    let again = s.held(s.login("write_once")).await;
+    assert_ne!(again.id, view.id);
+    assert_eq!(s.up.hits(), hits, "nothing was sent");
+
+    // The approval for the first item was not used up by that request: with
+    // the first item back, the identical request goes through on it.
+    s.edit_item("write_once", |e| e.id = "id_write_once".to_string())
+        .await;
+    let (st, body) = s.send(s.login("write_once")).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(s.up.hits(), hits + 1);
+    let forwards = events_of(&s.state, "forward");
+    assert_eq!(
+        forwards[0]["ferrowarden"]["details"]["approval_id"],
+        view.id.as_str(),
+        "the first approval"
+    );
+}
 
 #[tokio::test]
 async fn an_item_with_a_cap_of_zero_is_approved_one_request_at_a_time() {

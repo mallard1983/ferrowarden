@@ -1659,6 +1659,62 @@ async fn the_reserved_approval_field_is_not_a_field_to_read() {
     }
 }
 
+/// Every field that is Ferrowarden's own is refused as a field to read, as the
+/// KV backend refuses it: the bindings, who created the item, the windows and
+/// the redaction rules as well as the approval and rotation fields.
+#[tokio::test]
+async fn none_of_ferrowardens_own_fields_is_a_field_to_read() {
+    let h = harness_with(|a| {
+        let k = &a.user;
+        let field = |name: &str, value: &str| {
+            json!({"name": enc(k, name), "value": enc(k, value), "type": 0, "linkedId": null})
+        };
+        vec![login_item(
+            "r1",
+            k,
+            "reserved",
+            json!({"fields": [
+                {"name": enc(k, "api"), "value": enc(k, field_text()), "type": 1, "linkedId": null},
+                field("ferrowarden_uris", "https://a.example"),
+                field("ferrowarden_created_by", "agent-a"),
+                field("ferrowarden_windows", "Mon-Sun 00:00-23:59"),
+                field("ferrowarden_redact", r#"{"json_fields":["a"]}"#),
+            ]}),
+        )]
+    })
+    .await;
+    h.vault.unlock(pw()).await.unwrap();
+    assert_eq!(
+        h.vault
+            .get_field("r1", "api", "reserved")
+            .await
+            .unwrap()
+            .as_str(),
+        field_text()
+    );
+    for name in [
+        "ferrowarden_uris",
+        "ferrowarden_created_by",
+        "ferrowarden_windows",
+        " Ferrowarden_Windows ",
+        "ferrowarden_redact",
+        "ferrowarden_approval",
+        "ferrowarden_next",
+        "ferrowarden_rotation",
+        "ferrowarden_rotate_days",
+    ] {
+        assert!(
+            crate::vault::model::is_reserved_field_name(name),
+            "{name:?} is on the one list"
+        );
+        let e = h.vault.get_field("r1", name, "reserved").await.unwrap_err();
+        assert!(
+            matches!(&e, FerroError::CredentialNotFound(l) if l == "reserved"),
+            "{name:?}: {e}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn the_sync_reports_misspelt_approval_fields_once() {
     use crate::events::EventLog;

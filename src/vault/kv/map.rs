@@ -6,8 +6,9 @@
 //! - [`read_custom_metadata`] reads Ferrowarden's own settings of a secret
 //!   from its `custom_metadata`: plain strings, readable with access to the
 //!   metadata only.
-//! - [`parse_shape`] learns **which keys a secret's data has and whether each
-//!   holds text**, and keeps nothing else. The sync needs that to say which
+//! - [`parse_probe`] learns **which keys a secret's data has and whether each
+//!   holds text**, and keeps nothing else but the rotation record (an id and
+//!   a version number, no secret). The sync needs that to say which
 //!   values exist (`has_password`, `has_username`, `has_totp`, `has_notes`
 //!   and the custom fields): KV has no way to list a secret's keys without
 //!   reading it. The values pass through the parser and are dropped at once,
@@ -17,9 +18,10 @@
 //!   reserved `ferrowarden_keys` metadata key would work without reading
 //!   values, but it is one more thing every operator has to write and keep
 //!   in step with the data.
-//! - [`parse_values`] runs per request. It reads one secret's data into
-//!   `Zeroizing` strings, and the caller picks the one value it needs and
-//!   drops the rest.
+//! - [`parse_values_live`] runs per request. It reads one secret's data into
+//!   `Zeroizing` strings, with the secret's `custom_metadata` as the same read
+//!   returned it, and
+//!   the caller picks the one value it needs and drops the rest.
 //!
 //! Fail closed, per secret: whatever cannot be read as the documented shape
 //! leaves the secret out, and the reason is counted ([`reason`]).
@@ -37,12 +39,11 @@ use super::api::{obj, Obj, SecretMetadata};
 use crate::error::{FerroError, FerroResult};
 use crate::vault::model::{
     approval_field_valid, is_approval_field_name, is_approval_max_field_name, is_next_field_name,
-    is_rotation_field_name, ApprovalCap, CredentialEntry, FieldInfo, FieldKind, ItemKind,
-    BINDINGS_FIELD, CREATED_BY_FIELD, NEXT_FIELD, ROTATION_FIELD,
+    is_reserved_field_name, is_rotation_field_name, ApprovalCap, CredentialEntry, FieldInfo,
+    FieldKind, ItemKind, BINDINGS_FIELD, NEXT_FIELD, ROTATION_FIELD,
 };
 use crate::vault::rotation::{
-    is_rotate_date_field_name, is_rotate_days_field_name, is_rotation_reminder_field_name, resolve,
-    FieldValue,
+    is_rotate_date_field_name, is_rotate_days_field_name, resolve, FieldValue,
 };
 
 /// Reason codes for secrets a sync leaves out. Events carry these and counts,
@@ -104,7 +105,8 @@ pub const KEY_SSH_PUBLIC: &str = "public_key";
 /// The key that makes secret ids unguessable: 32 bytes from the operating
 /// system's random generator, wiped when dropped, never printed.
 ///
-/// An id is a keyed hash of a name, so that someone who reads the event log
+/// An id is a keyed hash of a name (and, once the metadata is read, of when
+/// the secret was made: [`item_id`]), so that someone who reads the event log
 /// cannot confirm that `hr/payroll` exists by hashing guesses: paths are
 /// low-entropy, and an unkeyed hash of one is a dictionary oracle.
 pub struct IdKey(Zeroizing<[u8; 32]>);
@@ -188,18 +190,36 @@ impl IdKey {
     }
 }
 
-/// The opaque id of a secret: `kv_` and 16 hex digits of the HMAC-SHA-384 of
-/// its name (the path under the prefix) under the instance key. The same
-/// secret has the same id in every sync, and, with a keys file, in every run,
-/// so a `vault_sync` event can say *which* secrets were left out without
-/// saying what they are called: a path is a name, and names never go into
-/// events. An operator finds the secret behind an id with
-/// `GET /v1/admin/vault/excluded`.
+/// The opaque id of a name whose secret could not be told apart from another
+/// at that path: `kv_` and 16 hex digits of the HMAC-SHA-384 of the name (the
+/// path under the prefix) under the instance key. It is the id of what the
+/// sync leaves out before it has read a secret's metadata (a folder, an
+/// invalid name, a secret over the limits, metadata it may not read or cannot
+/// parse). With a keys file it is the same in every run, so a `vault_sync`
+/// event can say *which* names were left out without saying what they are
+/// called: a path is a name, and names never go into events. An operator
+/// finds the secret behind an id with `GET /v1/admin/vault/excluded`.
 pub fn secret_id(key: &IdKey, name: &str) -> String {
+    keyed_id(key, &[name.as_bytes()])
+}
+
+/// The id of a secret whose metadata was read: the keyed hash of its name
+/// **and** the top-level `created_time` of its metadata (the time the secret
+/// was made), with a NUL between them (a name never holds one). The id stays
+/// the same across the secret's versions; a secret whose metadata was deleted
+/// and that was written again at the same path is a new item, with a new id,
+/// so nothing given to the old one (a time grant, a session) covers it.
+pub fn item_id(key: &IdKey, name: &str, created: &str) -> String {
+    keyed_id(key, &[name.as_bytes(), b"\0", created.as_bytes()])
+}
+
+fn keyed_id(key: &IdKey, parts: &[&[u8]]) -> String {
     use hmac::{Hmac, KeyInit, Mac};
     let mut mac = <Hmac<Sha384> as KeyInit>::new_from_slice(&key.0[..])
         .expect("HMAC takes a key of any length");
-    mac.update(name.as_bytes());
+    for part in parts {
+        mac.update(part);
+    }
     let digest = mac.finalize().into_bytes();
     let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
     format!("kv_{hex}")
@@ -220,21 +240,6 @@ pub fn valid_segment(segment: &str) -> bool {
 /// credential name?
 pub fn valid_name(name: &str) -> bool {
     name.len() <= MAX_NAME_LEN && name.split('/').all(valid_segment)
-}
-
-/// A data key that is Ferrowarden's own (a rotation's pending value and its
-/// record, the reminder and approval settings, the bindings): never offered as
-/// a `field:` placeholder.
-pub fn is_reserved_key(key: &str) -> bool {
-    is_next_field_name(key)
-        || is_rotation_field_name(key)
-        || is_approval_field_name(key)
-        || is_approval_max_field_name(key)
-        || crate::windows::is_windows_field_name(key)
-        || crate::redact::is_redact_field_name(key)
-        || is_rotation_reminder_field_name(key)
-        || key == BINDINGS_FIELD
-        || key == CREATED_BY_FIELD
 }
 
 // ── custom_metadata ───────────────────────────────────────────────────────────
@@ -552,6 +557,9 @@ struct LiveMeta {
     /// The version the answer is about.
     #[serde(default)]
     version: Option<u64>,
+    /// When that version was written.
+    #[serde(default)]
+    created_time: Option<String>,
 }
 
 fn live_meta<'de, D: Deserializer<'de>>(d: D) -> Result<Option<LiveMeta>, D::Error> {
@@ -588,6 +596,7 @@ pub enum DataError {
 
 /// The data, and the `custom_metadata` the answer carried: `None` when it
 /// had no `metadata` at all, an empty map when its `custom_metadata` was null.
+#[cfg(test)]
 type Parsed<V> = (BTreeMap<String, V>, Option<BTreeMap<String, String>>);
 
 /// The data (as the map type `M`) and the `metadata` member of an answer.
@@ -602,6 +611,7 @@ where
     Ok((data, envelope.data.metadata))
 }
 
+#[cfg(test)]
 fn parse_data<V>(body: &[u8]) -> Result<Parsed<V>, DataError>
 where
     V: for<'de> Deserialize<'de>,
@@ -625,8 +635,8 @@ pub struct Probed {
     pub record: Option<String>,
 }
 
-/// The keys of a secret's data and what each holds, like [`parse_shape`], and
-/// the text of the rotation record (`ferrowarden_rotation`) when there is
+/// The keys of a secret's data and what each holds, without keeping any value
+/// (see the module documentation), and the text of the rotation record (`ferrowarden_rotation`) when there is
 /// one: it holds an id and a version number and no secret, and it is what
 /// lets a sync say which rotation is pending. No other value is kept.
 pub fn parse_probe(body: &[u8]) -> Result<Probed, DataError> {
@@ -683,10 +693,32 @@ pub fn parse_values(body: &[u8]) -> Result<BTreeMap<String, Value>, DataError> {
     parse_data::<Value>(body).map(|(data, _)| data)
 }
 
-/// [`parse_values`] with the `custom_metadata` of the version just read (the
-/// secret's live settings), when the answer carries it.
-pub fn parse_values_live(body: &[u8]) -> Result<Parsed<Value>, DataError> {
-    parse_data::<Value>(body)
+/// What the `metadata` member of a data answer says about the version read.
+pub struct LiveSeen {
+    /// The secret's live settings (an empty map when `custom_metadata` was
+    /// null).
+    pub custom: BTreeMap<String, String>,
+    /// The version number and when it was written, when the answer gives
+    /// both: what tells that this is the version the sync saw.
+    pub stamp: Option<(u64, String)>,
+}
+
+/// The keys and the values of a secret's data, the text in `Zeroizing`
+/// strings, with what the answer's `metadata` says (the secret's live
+/// settings, the version), when the answer carries it. For one request: the
+/// caller takes what it needs and drops the rest.
+pub fn parse_values_live(
+    body: &[u8],
+) -> Result<(BTreeMap<String, Value>, Option<LiveSeen>), DataError> {
+    let (data, meta) = parse_envelope::<Keyed<Value>>(body)?;
+    let seen = meta.map(|m| LiveSeen {
+        custom: m.custom_metadata.unwrap_or_default(),
+        stamp: match (m.version, m.created_time) {
+            (Some(v), Some(t)) if !t.is_empty() => Some((v, t)),
+            _ => None,
+        },
+    });
+    Ok((data.0, seen))
 }
 
 /// One value of a secret's data, kept as it came so that it can be written
@@ -882,7 +914,7 @@ pub fn resolve_mapping(shape: &BTreeMap<String, Shape>) -> Mapping {
     let password = if shape.contains_key(KEY_PASSWORD) {
         is_text(shape.get(KEY_PASSWORD)).then(|| KEY_PASSWORD.to_string())
     } else {
-        let mut own = shape.iter().filter(|(k, _)| !is_reserved_key(k));
+        let mut own = shape.iter().filter(|(k, _)| !is_reserved_field_name(k));
         match (own.next(), own.next()) {
             (Some((key, s)), None) if !builtin(key) && is_text(Some(s)) => Some(key.clone()),
             _ => None,
@@ -896,7 +928,7 @@ pub fn resolve_mapping(shape: &BTreeMap<String, Shape>) -> Mapping {
         fields: shape
             .iter()
             .filter(|(k, s)| {
-                !builtin(k) && !is_reserved_key(k) && is_text(Some(s)) && !k.is_empty()
+                !builtin(k) && !is_reserved_field_name(k) && is_text(Some(s)) && !k.is_empty()
             })
             .map(|(k, _)| k.clone())
             .collect(),

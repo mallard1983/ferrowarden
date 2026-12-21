@@ -2448,3 +2448,95 @@ async fn a_not_before_more_than_a_day_ahead_or_in_the_past_or_malformed_is_refus
         .await;
     assert_eq!(st, StatusCode::OK, "{body}");
 }
+
+#[tokio::test]
+async fn the_grant_events_of_many_items_pair_each_id_with_its_name_and_stay_bounded() {
+    use crate::events::schema::MAX_CREDENTIAL_LABELS;
+    let s = setup(|_| {}).await;
+    let n = MAX_CREDENTIAL_LABELS + 6;
+    {
+        let base = s.up.base();
+        let mut creds = s.state.credentials.write().await;
+        for i in 0..n {
+            let mut e = CredentialEntry::login(&format!("m_{i:03}"), &[&base]);
+            e.approval_required = true;
+            creds.insert(format!("many_{i:03}"), vec![e]);
+        }
+        fake(&s.state).show(&creds);
+    }
+    for i in 0..n {
+        fake(&s.state).set_password(&format!("m_{i:03}"), &crate::test_values::random_secret());
+    }
+    let (_, token) = s.key("agent-a", "[]").await;
+    let body: serde_json::Map<String, serde_json::Value> = (0..n)
+        .map(|i| {
+            (
+                format!("f{i:03}"),
+                json!(format!("{{{{vault:many_{i:03}}}}}")),
+            )
+        })
+        .collect();
+    let payload = json!({"request": {
+        "method": "POST",
+        "url": format!("{}/x", s.up.base()),
+        "body": body,
+    }});
+    let (st, resp) = fwd(&s.app, &token, payload).await;
+    assert_eq!(resp["code"], "approval_pending", "{st} {resp}");
+    let id = resp["approval_id"].as_str().unwrap().to_string();
+    let (st, body) = s.approve(&id, 5).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    // The grant and the admin API keep every item.
+    let grant_id = body["grant"]["id"].as_str().unwrap().to_string();
+    assert_eq!(body["grant"]["item_ids"].as_array().unwrap().len(), n);
+    let (st, _, _) = call(
+        &s.app,
+        "DELETE",
+        &format!("/v1/admin/grants/{grant_id}"),
+        &[("x-admin-key", ADMIN_KEY)],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    for action in ["approval_granted", "grant_revoked"] {
+        let events = events_of(&s.state, action);
+        let e = &events[0];
+        let names = e["ferrowarden"]["credentials"].as_array().unwrap();
+        let ids = e["ferrowarden"]["details"]["item_ids"].as_array().unwrap();
+        assert_eq!(names.len(), MAX_CREDENTIAL_LABELS, "{action}");
+        assert_eq!(ids.len(), names.len(), "{action}: one id per name");
+        for (name, id) in names.iter().zip(ids) {
+            assert_eq!(
+                name.as_str().unwrap().replace("many_", "m_"),
+                id.as_str().unwrap(),
+                "{action}: item_ids[i] is the item of credentials[i]"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_held_request_whose_item_was_replaced_by_one_that_needs_no_approval_goes_on() {
+    let s = setup(|c| c.approval.wait_secs = 20).await;
+    let (_, token) = s.key("agent-a", "[]").await;
+    let held = spawn_forward(&s, &token, s.payload("sensitive"));
+    let open = s.wait_for_pending(1).await;
+    // While it waits, another item takes the name, one that needs no
+    // approval: nothing to approve for it.
+    let base = s.up.base();
+    let other = crate::test_values::random_secret();
+    s.state.credentials.write().await.insert(
+        "sensitive".into(),
+        vec![CredentialEntry::login("s9", &[&base])],
+    );
+    fake(&s.state).show(&s.state.credentials.read().await.clone());
+    fake(&s.state).set_password("s9", &other);
+    let (st, body) = s.approve(&open[0].id, 5).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let (st, resp) = held.await.unwrap();
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    let sent = s.up.requests();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].contains(&other), "the item the name means now");
+    assert!(!sent[0].contains(sensitive_value()), "not the first item");
+}

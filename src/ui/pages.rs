@@ -416,13 +416,20 @@ pub struct RotationRow {
 pub struct GrantRow {
     pub id: String,
     pub key_name: String,
-    pub credentials: Vec<String>,
+    pub credentials: Vec<GrantCredential>,
     pub target: String,
     pub approver: String,
     pub expires: String,
     /// When the grant starts, if it was approved "not before" a later time
     /// (empty otherwise).
     pub not_before: String,
+}
+
+/// A credential a grant covers: its name and the vault item it covers under
+/// that name (another item given the name is not covered).
+pub struct GrantCredential {
+    pub name: String,
+    pub item_id: String,
 }
 
 #[derive(Template)]

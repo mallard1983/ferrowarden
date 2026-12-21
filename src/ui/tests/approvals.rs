@@ -51,7 +51,13 @@ fn open_approval(h: &Harness, key: &str, items: &[&str], url: &str) -> String {
         method: "DELETE",
         url,
         request_id: "0193abcd-0000-7000-8000-000000000001",
-        limits: &crate::approvals::Limits::default(),
+        limits: &crate::approvals::Limits {
+            ids: items
+                .iter()
+                .map(|i| ((*i).to_string(), format!("id-{i}")))
+                .collect(),
+            ..Default::default()
+        },
     };
     let cfg = crate::config::ApprovalConfig {
         max_pending_per_key: 50,
@@ -70,8 +76,8 @@ fn open_approval(h: &Harness, key: &str, items: &[&str], url: &str) -> String {
         )
         .unwrap()
     {
-        Check::Wait { view, link, .. } | Check::Pending { view, link, .. } => {
-            h.remember_link(&view.id, link.as_ref());
+        Check::Wait { view, .. } | Check::Pending { view } => {
+            h.remember_link(&view.id, crate::approvals::take_opened(&view.id).as_ref());
             view.id
         }
         _ => panic!("not opened"),
@@ -933,8 +939,8 @@ fn open_create(h: &Harness, key: &str, name: &str) -> String {
         .check_create(&ask, &cfg, chrono::Utc::now(), &crate::approvals::quiet)
         .unwrap()
     {
-        Check::Wait { view, link, .. } | Check::Pending { view, link, .. } => {
-            h.remember_link(&view.id, link.as_ref());
+        Check::Wait { view, .. } | Check::Pending { view } => {
+            h.remember_link(&view.id, crate::approvals::take_opened(&view.id).as_ref());
             view.id
         }
         _ => panic!("not opened"),
@@ -1225,8 +1231,8 @@ fn open_rotate(h: &Harness, key: &str, name: &str) -> String {
         .check_rotate(&ask, &cfg, chrono::Utc::now(), &crate::approvals::quiet)
         .unwrap()
     {
-        Check::Wait { view, link, .. } | Check::Pending { view, link, .. } => {
-            h.remember_link(&view.id, link.as_ref());
+        Check::Wait { view, .. } | Check::Pending { view } => {
+            h.remember_link(&view.id, crate::approvals::take_opened(&view.id).as_ref());
             view.id
         }
         _ => panic!("not opened"),
@@ -1752,8 +1758,8 @@ fn open_card_for(
         .check_card_use(&ask, &cfg, chrono::Utc::now(), &crate::approvals::quiet)
         .unwrap()
     {
-        Check::Wait { view, link, .. } | Check::Pending { view, link, .. } => {
-            h.remember_link(&view.id, link.as_ref());
+        Check::Wait { view, .. } | Check::Pending { view } => {
+            h.remember_link(&view.id, crate::approvals::take_opened(&view.id).as_ref());
             view.id
         }
         _ => panic!("not opened"),
@@ -1960,6 +1966,10 @@ fn open_capped(h: &Harness, items: &[&str], caps: &[(&str, u32)], via: &[(&str, 
                 item: (*i).to_string(),
             })
             .collect(),
+        ids: items
+            .iter()
+            .map(|i| ((*i).to_string(), format!("id-{i}")))
+            .collect(),
     };
     let ask = AskFor {
         key_id: "agent-a-id",
@@ -1988,8 +1998,8 @@ fn open_capped(h: &Harness, items: &[&str], caps: &[(&str, u32)], via: &[(&str, 
         )
         .unwrap()
     {
-        Check::Wait { view, link, .. } | Check::Pending { view, link, .. } => {
-            h.remember_link(&view.id, link.as_ref());
+        Check::Wait { view, .. } | Check::Pending { view } => {
+            h.remember_link(&view.id, crate::approvals::take_opened(&view.id).as_ref());
             view.id
         }
         _ => panic!("not opened"),
@@ -2111,6 +2121,7 @@ fn open_every_use(h: &Harness, items: &[&str]) -> String {
             session: "pve_ticket".into(),
             item: items[0].into(),
         }],
+        ..Default::default()
     };
     let ask = crate::approvals::OnceAsk {
         key_id: "agent-a-id",
@@ -2137,8 +2148,8 @@ fn open_every_use(h: &Harness, items: &[&str]) -> String {
         )
         .unwrap()
     {
-        Check::Wait { view, link, .. } | Check::Pending { view, link, .. } => {
-            h.remember_link(&view.id, link.as_ref());
+        Check::Wait { view, .. } | Check::Pending { view } => {
+            h.remember_link(&view.id, crate::approvals::take_opened(&view.id).as_ref());
             view.id
         }
         _ => panic!("not opened"),
@@ -3511,7 +3522,10 @@ fn open_ssh_with(
         max_requests_per_key_per_hour: 1000,
         ..Default::default()
     };
-    let limits = crate::approvals::Limits::default();
+    let limits = crate::approvals::Limits {
+        ids: std::iter::once(("vault_rw".to_string(), "id-vault_rw".to_string())).collect(),
+        ..Default::default()
+    };
     let key_id = format!("{key}-id");
     h.app
         .approvals
@@ -3538,7 +3552,10 @@ fn open_ssh_with(
             .check_ssh_once(&ask, &cfg, chrono::Utc::now(), &crate::approvals::quiet)
             .unwrap()
         {
-            Check::Wait { view, link, .. } | Check::Pending { view, link, .. } => (view, link),
+            Check::Wait { view, .. } | Check::Pending { view } => {
+                let link = crate::approvals::take_opened(&view.id);
+                (view, link)
+            }
             _ => panic!("not opened"),
         }
     } else {
@@ -3570,7 +3587,10 @@ fn open_ssh_with(
             )
             .unwrap()
         {
-            Check::Wait { view, link, .. } | Check::Pending { view, link, .. } => (view, link),
+            Check::Wait { view, .. } | Check::Pending { view } => {
+                let link = crate::approvals::take_opened(&view.id);
+                (view, link)
+            }
             _ => panic!("not opened"),
         }
     };

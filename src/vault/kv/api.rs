@@ -5,9 +5,11 @@
 //! - AppRole login: `POST /v1/auth/approle/login`
 //!   (Vault: "AppRole auth method (API)"; OpenBao: the same path);
 //! - the token: `POST /v1/auth/token/renew-self`,
-//!   `GET /v1/auth/token/lookup-self` ("Token auth method (API)");
-//! - `POST /v1/sys/capabilities-self`, `GET /v1/sys/health` and
-//!   `GET /v1/sys/internal/ui/mounts/:path` ("System backend" pages);
+//!   `GET /v1/auth/token/lookup-self` and `POST /v1/auth/token/revoke-self`
+//!   ("Token auth method (API)");
+//! - `POST /v1/sys/capabilities-self`, `GET /v1/sys/health`,
+//!   `GET /v1/sys/seal-status` and `GET /v1/sys/internal/ui/mounts/:path`
+//!   ("System backend" pages);
 //! - KV version 2: `GET /v1/:mount/metadata/:path?list=true`,
 //!   `GET /v1/:mount/metadata/:path` and `GET /v1/:mount/data/:path`
 //!   ("KV secrets engine, version 2 (API)"), and for the managed prefix the
@@ -149,6 +151,12 @@ pub struct VersionInfo {
 /// it.
 #[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
 pub struct SecretMetadata {
+    /// When the secret (its metadata entry) was made: the same across its
+    /// versions, new when the metadata is deleted and the secret written
+    /// again. Vault and OpenBao always send it; empty when an answer leaves it
+    /// out, which the sync takes for malformed metadata.
+    #[serde(default)]
+    pub created_time: String,
     pub current_version: u64,
     #[serde(default)]
     pub custom_metadata: Option<std::collections::BTreeMap<String, String>>,
@@ -265,7 +273,9 @@ struct SealBody {
     commit_date: Option<String>,
 }
 
-/// The API client: one per backend, built once.
+/// The API client: one per backend, built once (a clone shares its
+/// connections: a detached revocation uses one).
+#[derive(Clone)]
 pub struct Api {
     client: Client,
     /// What follows `https://` in the address (`host:port`, with no trailing

@@ -922,13 +922,9 @@ impl Vault for NativeVault {
         }
         // Ferrowarden's own fields are never a custom field to read: the same
         // answer as for a name the item does not have, before any value is
-        // decrypted (`CredentialEntry::field` does not list them either).
-        if super::model::is_approval_field_name(field)
-            || super::model::is_approval_max_field_name(field)
-            || super::model::is_next_field_name(field)
-            || super::model::is_rotation_field_name(field)
-            || super::rotation::is_rotation_reminder_field_name(field)
-        {
+        // decrypted (`CredentialEntry::field` does not list them either). The
+        // KV backend refuses the same list.
+        if super::model::is_reserved_field_name(field) {
             return Err(FerroError::CredentialNotFound(label.to_string()));
         }
         let keys = u.ring.view();

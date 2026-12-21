@@ -219,8 +219,8 @@ pub async fn git_key<V: Vault + ?Sized>(
     name: &str,
 ) -> Result<Zeroizing<Vec<u8>>, SshKeyError> {
     let (_, text) = read_text(vault, credentials, name).await?;
-    parse(name, &text)?;
-    let normal = Zeroizing::new(text.private.replace("\r\n", "\n"));
+    let normal = normalized(&text.private);
+    parse_normal(name, &normal, &text)?;
     let mut out = Zeroizing::new(Vec::with_capacity(normal.trim().len() + 1));
     out.extend_from_slice(normal.trim().as_bytes());
     out.push(b'\n');
@@ -269,10 +269,34 @@ async fn read_text<V: Vault + ?Sized>(
 ///
 /// `item` is only used in the error messages.
 pub fn parse(item: &str, text: &SshKeyText) -> Result<Arc<PrivateKey>, SshKeyError> {
-    // Bitwarden and KV writers differ in line endings; the format wants `\n`.
-    // The copy is wiped like the original.
-    let private = Zeroizing::new(text.private.replace("\r\n", "\n"));
-    let private = private.trim();
+    parse_normal(item, &normalized(&text.private), text)
+}
+
+/// The private key text with every `\r\n` as `\n`: Bitwarden and KV writers
+/// differ in line endings, and the format wants `\n`. The copy is a secret
+/// like the original: it is written into a buffer of the original's length,
+/// which it never outgrows (so no earlier, unwiped buffer is left behind by a
+/// reallocation), and wiped when dropped.
+fn normalized(private: &str) -> Zeroizing<String> {
+    let mut out = Zeroizing::new(String::with_capacity(private.len()));
+    let mut parts = private.split("\r\n");
+    if let Some(first) = parts.next() {
+        out.push_str(first);
+    }
+    for part in parts {
+        out.push('\n');
+        out.push_str(part);
+    }
+    out
+}
+
+/// [`parse`] of the text [`normalized`] made of `text.private`.
+fn parse_normal(
+    item: &str,
+    normal: &str,
+    text: &SshKeyText,
+) -> Result<Arc<PrivateKey>, SshKeyError> {
+    let private = normal.trim();
     if private.is_empty() {
         return Err(SshKeyError::NoPrivateKey(item.to_string()));
     }
