@@ -9,7 +9,8 @@
 //!   directory are left out.
 //!
 //!   And a file that is not the run user's is refused when the run user can
-//!   change a directory it is in, from `/` down (`file_movable`). The run
+//!   change a directory it is in, from `/` down (`file_movable`): one it
+//!   (or one of its containers' ids) owns counts whatever its mode. The run
 //!   user could have moved it there, from a protected name: the protected
 //!   files that are looked for by their inode are only those that are at
 //!   their protected place now. Root's logs in root's directories pass; so
@@ -343,10 +344,18 @@ impl<S: Show> Walk<'_, S> {
     }
 
     /// Whether the run user can change the directory `dir` is open on: put
-    /// a file in it, or take one out.
+    /// a file in it, or take one out. A directory the run user (or one of
+    /// its containers' ids) owns counts whatever its mode: the owner can
+    /// `chmod` it back. So does one whose group is one of the run user's (or
+    /// its containers') with the group's write bit: the kernel's check below
+    /// asks for the run user's own groups only.
     fn user_changes(&self, dir: &OwnedFd) -> Result<bool, Refusal> {
         if !self.on(Layer::Movable) {
             return Ok(false);
+        }
+        let st = fstat(dir.as_raw_fd()).map_err(unreadable)?;
+        if self.user.owns(st.st_uid) || (self.user.in_group(st.st_gid) && st.st_mode & 0o020 != 0) {
+            return Ok(true);
         }
         // Always as the run user: the layer of the program files is not this.
         sys::as_user(self.user, || sys::may_write(dir))

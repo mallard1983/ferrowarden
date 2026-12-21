@@ -208,6 +208,20 @@ impl Access {
     }
 }
 
+/// The kernel's Landlock ABI version: -1 or 0 where it has none.
+fn abi() -> libc::c_long {
+    // SAFETY: the version query takes a null attribute of size 0, and makes
+    // and touches nothing.
+    unsafe {
+        libc::syscall(
+            SYS_CREATE_RULESET,
+            std::ptr::null::<RulesetAttr>(),
+            0 as libc::c_long,
+            CREATE_RULESET_VERSION,
+        )
+    }
+}
+
 impl Domain {
     /// A domain that can read `files` (each a file, by its place now) and run
     /// `program`, which needs `start` to start ([`start_of`]).
@@ -246,16 +260,7 @@ impl Domain {
     /// A domain that can do what `rules` say and nothing else with files, and
     /// has no TCP, no abstract sockets and no signals outside it.
     pub(crate) fn of(rules: &[(&Path, Access)]) -> Result<Self, Unavailable> {
-        // SAFETY: the version query takes a null attribute of size 0.
-        let abi = unsafe {
-            libc::syscall(
-                SYS_CREATE_RULESET,
-                std::ptr::null::<RulesetAttr>(),
-                0 as libc::c_long,
-                CREATE_RULESET_VERSION,
-            )
-        };
-        if abi < ABI_MIN {
+        if abi() < ABI_MIN {
             return Err(Unavailable);
         }
         let attr = RulesetAttr {
@@ -347,15 +352,35 @@ mod tests {
         let mut odd = elf(&[1]);
         odd[4] = 3;
         assert_eq!(start_in(&odd), Err(NotAProgram));
-        // This test program is the loader's.
+        // Read from a file, both kinds.
+        let d = tempfile::tempdir().unwrap();
+        for (types, want) in [(&[1, 2, 3][..], Start::Loader), (&[1, 2][..], Start::Alone)] {
+            let path = d.path().join("program");
+            std::fs::write(&path, elf(types)).unwrap();
+            assert_eq!(start_of(&path), Ok(want));
+        }
+        assert_eq!(start_of(&d.path().join("none")), Err(NotAProgram));
+        // This test program is a program: the loader's, or static (musl).
         let me = std::env::current_exe().unwrap();
-        assert_eq!(start_of(&me), Ok(Start::Loader));
+        assert!(start_of(&me).is_ok(), "the test program is an ELF program");
+    }
+
+    /// Whether this kernel has the Landlock that a domain needs. Where it
+    /// has not, a test of what a domain does has nothing to test.
+    fn landlock_here() -> bool {
+        let here = abi() >= ABI_MIN;
+        if !here {
+            eprintln!(
+                "skipped: this kernel has no Landlock ABI {ABI_MIN} (Linux 6.12, Landlock on)"
+            );
+        }
+        here
     }
 
     /// Whether a child in the domain of `start` can open `path`.
     fn opens(start: Start, path: &str) -> bool {
         let me = std::env::current_exe().unwrap();
-        let domain = Domain::reading(&[], &me, start).unwrap();
+        let domain = Domain::reading(&[], &me, start).expect("the domain is built");
         let path = CString::new(path).unwrap();
         // SAFETY: the child makes plain system calls and ends with `_exit`.
         unsafe {
@@ -376,6 +401,9 @@ mod tests {
     /// static Compose reaches no library either.
     #[test]
     fn a_static_program_reads_nothing_of_the_system() {
+        if !landlock_here() {
+            return;
+        }
         let library = std::fs::read_dir("/usr/lib")
             .unwrap()
             .filter_map(Result::ok)

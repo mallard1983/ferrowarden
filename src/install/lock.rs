@@ -180,6 +180,25 @@ mod tests {
         )
     }
 
+    /// Waits, for 10 seconds at most, until someone holds the lock file at
+    /// `path` exclusively: a lock of its own, from another open file, is
+    /// refused.
+    fn wait_until_held(path: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            assert!(Instant::now() < deadline, "the lock was not taken in time");
+            if let Ok(probe) = std::fs::File::open(path) {
+                // SAFETY: a plain call on a descriptor we hold.
+                let rc = unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+                if rc != 0 && errno() == libc::EWOULDBLOCK {
+                    return;
+                }
+                // Free, or not yet: the probe's own lock goes with it.
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// Shared holders that overlap one another do not keep a writer out:
     /// while it waits, a new one does not get in.
     #[test]
@@ -191,7 +210,7 @@ mod tests {
             std::thread::spawn(move || take_in(&root, Duration::from_secs(10)))
         };
         // The writer is waiting at the lock, and holds the turnstile.
-        std::thread::sleep(Duration::from_millis(200));
+        wait_until_held(&root.join("run/l.lock.wait"));
         assert_eq!(
             take_shared(&root, Duration::from_millis(300)).err(),
             Some(Refusal(reason::LOCK_BUSY))

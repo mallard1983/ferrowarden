@@ -742,6 +742,32 @@ fn e2e_what_the_run_user_could_have_moved_is_not_shown() {
         ));
         lab.refused_by(reason::FILE_MOVABLE, &[Layer::Movable], &list);
     }
+    // Taking the write bits off its own directories does not help: the
+    // owner can put them back. Nor does giving them to one of its
+    // containers' ids.
+    sh("chmod 0555 /srv/drop/logs /srv/drop");
+    lab.define(&format!(
+        "target host-a\nrun {ATTACK} cat {moved}\nallow /srv/drop/logs\n"
+    ));
+    lab.refused_by(reason::FILE_MOVABLE, &[Layer::Movable], &list);
+    sh(&format!(
+        "touch /etc/subuid && sed -i '/^{RUN_USER}:/d' /etc/subuid \
+         && echo {RUN_USER}:300000:65536 >> /etc/subuid \
+         && chown 300001 /srv/drop/logs /srv/drop"
+    ));
+    lab.refused_by(reason::FILE_MOVABLE, &[Layer::Movable], &list);
+    // Nor a group of one of its containers' that may write there.
+    sh(&format!(
+        "touch /etc/subgid && sed -i '/^{RUN_USER}:/d' /etc/subgid \
+         && echo {RUN_USER}:300000:65536 >> /etc/subgid \
+         && chown root:300001 /srv/drop/logs /srv/drop && chmod 0775 /srv/drop/logs /srv/drop"
+    ));
+    lab.refused_by(reason::FILE_MOVABLE, &[Layer::Movable], &list);
+    sh(&format!(
+        "sed -i '/^{RUN_USER}:/d' /etc/subuid /etc/subgid \
+         && chown {RUN_USER}:root /srv/drop/logs /srv/drop \
+         && chmod 0755 /srv/drop/logs /srv/drop"
+    ));
     // A directory of root's in between does not help: the run user can
     // move the whole of it.
     sh("chown root /srv/drop/logs && chmod 0755 /srv/drop/logs");
