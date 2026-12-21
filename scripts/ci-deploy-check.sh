@@ -786,7 +786,7 @@ setup_run() { # script [docker run args...]
     shift
     SETUP_MASTER_PASSWORD="$MASTER_PW" docker run --rm --user "$(id -u):$(id -g)" \
         --network "${PROJECT}_vault-internal" \
-        -v "${PROJECT}_internal-pki:/pki:ro" \
+        -v "${PROJECT}_internal-ca-public:/pki:ro" \
         -e BW_SERVER_URL=https://vaultwarden -e SETUP_EMAIL -e SETUP_MASTER_PASSWORD \
         "$@" --entrypoint node "$SETUP_IMAGE" "/usr/local/share/ferrowarden/$script"
 }
@@ -872,9 +872,10 @@ create_agent_key() {
 
 # tests/mock-api/server.py on the stack's agent-facing network, as "mock-api",
 # serving HTTPS on 7443 with the internal CA's certificate (whose names include
-# mock-api, see .env above).
+# mock-api, see .env above). By default it mounts the server pair the TLS
+# terminator gets (vaultwarden-tls), never the volume with the CA keys.
 start_mock() { # [pki-dir cert-name key-name]: where the certificate is, default the stack's volume
-    local name="${PROJECT}-mock-api" pki="${PROJECT}_internal-pki" cert="vaultwarden.crt" key="vaultwarden.key"
+    local name="${PROJECT}-mock-api" pki="${PROJECT}_vaultwarden-tls" cert="vaultwarden.pem" key="vaultwarden.pem"
     if [ "$#" -gt 0 ]; then pki="$(hostpath "$1")" cert="$2" key="$3"; fi
     check_lock_held
     docker rm -f "$name" > /dev/null 2>&1 || true
