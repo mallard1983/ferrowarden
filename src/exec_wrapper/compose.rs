@@ -44,7 +44,7 @@ pub enum Outcome {
 ///
 /// If the timeout passes, `sudo` gets SIGTERM and so does the helper through
 /// it: `ferrowarden-compose` leaves SIGTERM at its default action and
-/// unblocked (`install::arm_deadline`, which it calls first), so it ends at
+/// unblocked (`install::start::harden` calls `install::arm_deadline` first), so it ends at
 /// once, and Compose, its child, ends with it (`die_with_parent`). A helper
 /// that does not end is ended by its own alarm after 1800 seconds
 /// (`CALL_MAX_SECS` in `src/compose/run.rs`; the wrapper does not include that
