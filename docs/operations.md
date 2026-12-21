@@ -867,6 +867,16 @@ for vol in vaultwarden-data ferrowarden-keys internal-pki; do
     docker run --rm -e j="$journal" -v "ferrowarden_${vol}:/data" -v /backup-keys:/out alpine \
       sh -c 'if [ -d "/data/$j" ]; then mv "/data/$j" "/out/audit-current-$(date +%Y%m%d%H%M%S)"; fi'
   fi
+  # What the volume holds now is kept in a volume of its own until the copy is done:
+  # a copy that fails leaves it to put back. Remove the -previous volumes once the
+  # stack runs as it should (docker volume rm).
+  if docker volume inspect "ferrowarden_${vol}-previous" >/dev/null 2>&1; then
+    echo "ferrowarden_${vol}-previous is there from an earlier restore: look at it, remove it, run this again"
+    exit 1
+  fi
+  docker volume create "ferrowarden_${vol}-previous"
+  docker run --rm -v "ferrowarden_${vol}:/data:ro" -v "ferrowarden_${vol}-previous:/keep" alpine \
+    cp -a /data/. /keep/
   docker run --rm -v "ferrowarden_${vol}:/data" -v "ferrowarden_${vol}-restore:/from:ro" alpine \
     sh -c 'find /data -mindepth 1 -delete && cp -a /from/. /data/'
   docker volume rm "ferrowarden_${vol}-restore"

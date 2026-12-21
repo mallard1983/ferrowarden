@@ -3199,6 +3199,13 @@ fn what_others_can_provoke_has_hourly_budgets_of_its_own() {
     }
     let out = e.process(t0, &ordinary("6"));
     assert_eq!(out[0].title, "Ferrowarden: notifications paused");
+    // It counts what the shared cap held back (the one that paused it), not
+    // what the budgets of their own did.
+    assert!(
+        out[0].message.contains("; 1 suppressed so far"),
+        "{}",
+        out[0].message
+    );
     // The budgets are new with the hour.
     assert_eq!(e.process(at(t0, 3601), &forward(30)).len(), 1);
 }

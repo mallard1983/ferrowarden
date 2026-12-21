@@ -492,12 +492,13 @@ impl Engine {
         // reminder that is held back is a missed rotation. All of them count
         // towards the cap.
         // What has a budget of its own never spends the shared one. Past it,
-        // the rest of the hour's are counted as suppressed (they are all in
-        // the event log) and nothing else is held back.
+        // the rest of the hour's are counted as suppressed (each is still an
+        // event, delivered best effort) and nothing else is held back. Not in
+        // the hour's count: that is what the shared cap held back, which the
+        // "paused" notice reports.
         if let Some(own) = cand.own_budget {
             let sent = &mut self.hour.own_sent[own as usize];
             if *sent >= OwnBudget::limit(self.s.max_per_hour) {
-                self.hour.suppressed += cand.count;
                 self.stats
                     .suppressed
                     .fetch_add(cand.count, Ordering::Relaxed);
