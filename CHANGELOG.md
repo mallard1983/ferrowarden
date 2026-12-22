@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format is based on 
 
 ## [Unreleased]
 
+## [0.6.0] — 2026-12-22
+
 ### Added
 
 - **Named root reads over SSH** (#106; [docs/ferrowarden-read.md](docs/ferrowarden-read.md), [the design](docs/design/root-reads-v0.6.0.md)). Root defines a read on the host by name: one command, the choices a caller has and the paths it may open. A rule `ferrowarden-read NAME ...` on a read target lets an agent call it through `POST /v1/ssh/exec`. Ferrowarden signs a single-use ticket for that read and those choices, held for approval as any read rule's call is, and the new root helper `ferrowarden-read` runs the command where it can open nothing else. New codes: `ssh_read_refused` and `ssh_read_unavailable`; new event details: `read_name`, `read_result` and `read_definition_sha384`. A definition can have one power: `sockets` (`ss`, `ip`), `kernel-log` (`dmesg -S`) or `firewall` (`nft list ruleset`, on a copy of the host's rules in a network of the call's own, so the command can't change the host's). On a host that runs Ferrowarden or a vault, the helper asks the container runtimes where their data is and shows none of it, and root names the data of one that runs outside a container in `/etc/ferrowarden-exec/reads.conf` (`service vault /var/lib/vault`). The host archive and the `.deb` hold the helper. The `.deb` also makes its state directory and an empty `/etc/ferrowarden-exec/reads`; with the archive the operator makes them. The sudoers entry and the definitions are always the operator's. The [SSH guide](docs/ssh-guide.md#39-root-reads-for-ferrowarden-read) sets it up. A host with Docker needs a `runtime-via-docker` line, and one with only containerd or CRI-O can't have root reads.
@@ -737,7 +739,8 @@ First public release. Ferrowarden is a credential proxy for AI agents: credentia
 - **`/v1/unlock`** now accepts `X-Admin-Key` (as documented) and shares the admin rate limit; `Authorization: Bearer` still works.
 - **Forward responses** include a new `body_encoding` field (`"utf8"` or `"base64"`).
 
-[Unreleased]: https://github.com/mallard1983/ferrowarden/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/mallard1983/ferrowarden/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/mallard1983/ferrowarden/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/mallard1983/ferrowarden/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/mallard1983/ferrowarden/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/mallard1983/ferrowarden/compare/v0.2.0...v0.3.0
