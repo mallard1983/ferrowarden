@@ -406,7 +406,7 @@ Decided with the owner. The user-facing text is in [api-reference.md](../api-ref
 - Windows targets;
 - output streamed while a run is in progress;
 - Ferrowarden running an approved job later by itself (a scheduler). With "not before", the agent retries after the time instead.
-- **`sudo` rules** of any kind, read or write, on any host (#106, planned for v0.6.0), apart from rules that name `ferrowarden-compose`, which `ferrowarden-exec` runs through sudo itself. Root work, such as Proxmox, goes through the service's HTTP API.
+- **`sudo` rules** of any kind, read or write, on any host (#106; v0.6.0 added named root reads, [ferrowarden-read](../ferrowarden-read.md), and still has no other `sudo` rule), apart from rules that name `ferrowarden-compose`, which `ferrowarden-exec` runs through sudo itself. Root work, such as Proxmox, goes through the service's HTTP API.
 - **Secrets that live on the host,** such as Plex's `Preferences.xml` or `acme.json`. A later design could have `ferrowarden-exec` read a host file into the environment and scrub it from the output before the output leaves the host. For v0.5.0 such a file is a protected path.
 
 ## Decisions (agreed 2026-12-02)

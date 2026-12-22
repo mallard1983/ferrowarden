@@ -75,11 +75,11 @@ Run commands and deploy files on hosts without the agent holding SSH keys or see
 | [#101](https://github.com/mallard1983/ferrowarden/issues/101) | **Redaction rules** for secrets Ferrowarden never knew (HTTP too) |
 | [#35](https://github.com/mallard1983/ferrowarden/issues/35) | **Append-only audit store** on S3-compatible storage (age-encrypted, Object Lock) for events and SSH recordings |
 
-## v0.6.0 — Root work over SSH
+## v0.6.0 — Root work over SSH (released)
 
 | Issue | Summary |
 |---|---|
-| [#106](https://github.com/mallard1983/ferrowarden/issues/106) | **`sudo` rules** — named root reads, of files and some kernel state, in a view that holds only the allowed paths, the program and the system's libraries, each call with a signed single-use ticket ([ferrowarden-read](docs/ferrowarden-read.md)). Built and reviewed; the review's findings are fixed ([#192](https://github.com/mallard1983/ferrowarden/pull/192)–[#196](https://github.com/mallard1983/ferrowarden/pull/196)) |
+| [#106](https://github.com/mallard1983/ferrowarden/issues/106) | **`sudo` rules** — named root reads, of files and some kernel state, in a view that holds only the allowed paths, the program and the system's libraries, each call with a signed single-use ticket ([ferrowarden-read](docs/ferrowarden-read.md)). Shipped in 0.6.0, after two full reviews of the project whose findings are fixed ([#192](https://github.com/mallard1983/ferrowarden/pull/192)–[#196](https://github.com/mallard1983/ferrowarden/pull/196), [#199](https://github.com/mallard1983/ferrowarden/pull/199)–[#203](https://github.com/mallard1983/ferrowarden/pull/203)) |
 
 ## How the pieces fit
 
