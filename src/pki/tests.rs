@@ -4758,3 +4758,24 @@ fn the_der_reader_reads_name_constraints_and_refuses_minimum_and_maximum() {
     let bad_ip = [0x30, 0x09, 0xa0, 0x07, 0x30, 0x05, 0x87, 0x03, 1, 2, 3];
     assert!(der::read_name_constraints(&bad_ip).is_err());
 }
+
+/// A key in the form the earlier releases read, aws-lc-rs's own PKCS#8 of an
+/// ML-DSA-87 key, loads through rcgen as the same ML-DSA-87 key: a CA made
+/// before rcgen read these keys itself still starts.
+#[test]
+fn an_ml_dsa_87_key_in_aws_lc_form_loads_as_the_same_key() {
+    use aws_lc_rs::signature::{KeyPair as _, PqdsaKeyPair, ML_DSA_87_SIGNING};
+    use base64::Engine as _;
+    let made = PqdsaKeyPair::generate(&ML_DSA_87_SIGNING).unwrap();
+    let der = zeroize::Zeroizing::new(made.to_pkcs8v1().unwrap().as_ref().to_vec());
+    let body = zeroize::Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(&*der));
+    let mut pem = zeroize::Zeroizing::new(String::from("-----BEGIN PRIVATE KEY-----\n"));
+    for line in body.as_bytes().chunks(64) {
+        pem.push_str(std::str::from_utf8(line).unwrap());
+        pem.push('\n');
+    }
+    pem.push_str("-----END PRIVATE KEY-----\n");
+    let loaded = PkiKey::from_pem(&pem).unwrap();
+    assert_eq!(loaded.algorithm(), KeyAlgorithm::MlDsa87);
+    assert!(loaded.public_key_raw() == made.public_key().as_ref());
+}

@@ -355,20 +355,20 @@ Taken from `Cargo.lock` of this revision. A release's SBOM ([verifying-releases.
 | `rsa` | 0.10.0 | RSA-OAEP |
 | `subtle` | 2.6.1 | Constant-time equality |
 | `zeroize` | 1.9.2 | Wiping |
-| `getrandom` | 0.4.3 | Operating-system randomness |
-| `rand` | 0.10.4 | The agent token generator |
-| `rustls` | 0.23.46 | TLS |
+| `getrandom` | 0.4.4 | Operating-system randomness |
+| `rand` | 0.10.5 | The agent token generator |
+| `rustls` | 0.23.49 | TLS |
 | `rustls-webpki` | 0.103.17 | Certificate verification |
 | `tokio-rustls` | 0.26.6 | TLS for syslog and the health check |
 | `webpki-roots` | 1.0.12 | Public root certificates |
-| `aws-lc-rs` | 1.19.0 | Crypto provider for rustls (TLS, ML-KEM key exchange), key generation and signing for the CA |
-| `aws-lc-sys` | 0.47.0 | AWS-LC, the C library under `aws-lc-rs` |
-| `rcgen` | 0.14.10 | Making certificates |
+| `aws-lc-rs` | 1.20.0 | Crypto provider for rustls (TLS, ML-KEM key exchange), key generation and signing for the CA |
+| `aws-lc-sys` | 0.48.0 | AWS-LC, the C library under `aws-lc-rs` |
+| `rcgen` | 0.14.12 | Making certificates |
 | `reqwest` | 0.12.28 | HTTP client (rustls, `aws-lc-rs`) |
 | `axum-server` | 0.9.2 | TLS listeners |
-| `russh` | 0.66.1 | SSH client (#17): protocol, AEAD ciphers through `aws-lc-rs` |
-| `ssh-key` | 0.7.0-rc.13 | SSH key formats and signatures, ML-DSA included |
-| `ml-kem` | 0.3.4 | ML-KEM in SSH key exchange |
+| `russh` | 0.66.2 | SSH client (#17): protocol, AEAD ciphers through `aws-lc-rs` |
+| `ssh-key` | 0.7.1 | SSH key formats and signatures, ML-DSA included |
+| `ml-kem` | 0.3.5 | ML-KEM in SSH key exchange |
 | `ml-dsa` | 0.1.2 | ML-DSA host and user keys in SSH |
 | `sntrup-kem` | 0.1.0-rc.0 | NTRU Prime in SSH key exchange |
 | `p384` | 0.14.0 | ECDH and ECDSA on P-384 in SSH |

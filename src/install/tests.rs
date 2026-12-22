@@ -639,7 +639,9 @@ fn a_busy_lock_is_refused_without_spending_the_ticket() {
     assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) }, 0);
     let t = h.ticket("/srv/fw-write/a", b"x");
     let bytes = h.signed(&t);
-    assert_eq!(refused(h.call(&bytes, b"x")), reason::LOCK_BUSY);
+    let mut cfg = h.cfg.clone();
+    cfg.lock_limit = Duration::from_millis(300);
+    assert_eq!(refused(h.call_with(&cfg, &bytes, b"x")), reason::LOCK_BUSY);
     assert_eq!(h.spent_entries(), 0);
     drop(held);
     h.call(&bytes, b"x").unwrap();
