@@ -301,7 +301,9 @@ impl Config {
             trusted_gid: gid,
             sockets: Vec::new(),
             input_limit: Duration::from_secs(5),
-            lock_limit: Duration::from_millis(300),
+            // Long enough that a busy test machine never runs out on a free
+            // lock; the test of a held lock sets its own short limit.
+            lock_limit: Duration::from_secs(5),
             mount_limit: Duration::from_secs(5),
             ..Self::fixed()
         }
