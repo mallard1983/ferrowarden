@@ -131,7 +131,7 @@ use rcgen::{
     PKCS_ECDSA_P384_SHA384, PKCS_ML_DSA_87,
 };
 use rustls::pki_types::{
-    pem::PemObject, CertificateDer, IpAddr as PkiIpAddr, PrivatePkcs8KeyDer, ServerName, UnixTime,
+    pem::PemObject, CertificateDer, IpAddr as PkiIpAddr, ServerName, UnixTime,
 };
 use time::OffsetDateTime;
 use webpki::{anchor_from_trusted_cert, EndEntityCert, KeyUsage, ALL_VERIFICATION_ALGS};
@@ -305,85 +305,51 @@ impl KeyAlgorithm {
     }
 }
 
-/// A private key read back from disk. rcgen loads and signs with the ECDSA
-/// keys itself but cannot load an ML-DSA key (`KeyPair::from_pem` does not
-/// recognise one), so those are loaded through aws-lc-rs and given to rcgen
-/// through its signing traits.
-enum PkiKey {
-    Rcgen(KeyPair),
-    MlDsa(aws_lc_rs::signature::PqdsaKeyPair),
-}
+/// A private key read back from disk, of any algorithm rcgen loads (it
+/// loads and signs ECDSA and ML-DSA keys itself, through aws-lc-rs). An
+/// algorithm this tool does not issue loads, but is named
+/// [`KeyAlgorithm::Other`], so the checks against the configured algorithm
+/// refuse it.
+struct PkiKey(KeyPair);
 
 impl PkiKey {
-    /// Load a PKCS#8 PEM private key of any algorithm this tool knows.
+    /// Load a PKCS#8 PEM private key.
     fn from_pem(pem: &str) -> Result<Self> {
-        match KeyPair::from_pem(pem) {
-            Ok(key) => Ok(Self::Rcgen(key)),
-            Err(rcgen_error) => {
-                // The DER copy rustls-pki-types decodes is its own buffer and
-                // is not wiped on drop (outside our control), as is aws-lc's
-                // parsed key.
-                let der = PrivatePkcs8KeyDer::from_pem_slice(pem.as_bytes())
-                    .map_err(|_| anyhow!("{rcgen_error}"))?;
-                aws_lc_rs::signature::PqdsaKeyPair::from_pkcs8(
-                    &aws_lc_rs::signature::ML_DSA_87_SIGNING,
-                    der.secret_pkcs8_der(),
-                )
-                .map(Self::MlDsa)
-                .map_err(|_| anyhow!("{rcgen_error}"))
-            }
-        }
+        Ok(Self(KeyPair::from_pem(pem)?))
     }
 
     /// The public key as it sits in the certificate's SubjectPublicKeyInfo.
     fn public_key_raw(&self) -> &[u8] {
-        self.der_bytes()
+        self.0.der_bytes()
     }
 
     fn algorithm(&self) -> KeyAlgorithm {
-        match self {
-            Self::MlDsa(_) => KeyAlgorithm::MlDsa87,
-            Self::Rcgen(key) => {
-                let alg = key.algorithm();
-                if alg == &PKCS_ECDSA_P256_SHA256 {
-                    KeyAlgorithm::EcdsaP256
-                } else if alg == &PKCS_ECDSA_P384_SHA384 {
-                    KeyAlgorithm::EcdsaP384
-                } else {
-                    KeyAlgorithm::Other
-                }
-            }
+        let alg = self.0.algorithm();
+        if alg == &PKCS_ECDSA_P256_SHA256 {
+            KeyAlgorithm::EcdsaP256
+        } else if alg == &PKCS_ECDSA_P384_SHA384 {
+            KeyAlgorithm::EcdsaP384
+        } else if alg == &PKCS_ML_DSA_87 {
+            KeyAlgorithm::MlDsa87
+        } else {
+            KeyAlgorithm::Other
         }
     }
 }
 
 impl PublicKeyData for PkiKey {
     fn der_bytes(&self) -> &[u8] {
-        match self {
-            Self::Rcgen(key) => key.der_bytes(),
-            Self::MlDsa(key) => aws_lc_rs::signature::KeyPair::public_key(key).as_ref(),
-        }
+        self.0.der_bytes()
     }
 
     fn algorithm(&self) -> &'static SignatureAlgorithm {
-        match self {
-            Self::Rcgen(key) => PublicKeyData::algorithm(key),
-            Self::MlDsa(_) => &PKCS_ML_DSA_87,
-        }
+        PublicKeyData::algorithm(&self.0)
     }
 }
 
 impl SigningKey for PkiKey {
     fn sign(&self, msg: &[u8]) -> std::result::Result<Vec<u8>, rcgen::Error> {
-        match self {
-            Self::Rcgen(key) => key.sign(msg),
-            Self::MlDsa(key) => {
-                let mut signature = vec![0; key.algorithm().signature_len()];
-                key.sign(msg, &mut signature)
-                    .map_err(|_| rcgen::Error::RingUnspecified)?;
-                Ok(signature)
-            }
-        }
+        self.0.sign(msg)
     }
 }
 
