@@ -1,8 +1,8 @@
 # .github/workflows/test.yml
 #
-# Runs on github.com/mallard1983/ferrowarden: formatting, clippy and unit
-# tests on every push; the full Docker integration suite on pushes to the
-# default branch and on pull requests. See docs/cicd.md.
+# Runs on github.com/mallard1983/ferrowarden, on every pull request and on
+# pushes to the default branch: formatting, clippy, unit tests and the full
+# Docker integration suite. See docs/cicd.md.
 #
 # Actions are pinned to commit SHAs (version in the comment); Dependabot
 # keeps them current.
@@ -20,7 +20,7 @@ on:
 
 jobs:
   # ── Unit tests and lints ─────────────────────────────────────────────────────
-  # Runs on every push. No Docker required.
+  # No Docker required.
   # --bins: ferrowarden is a binary crate (no lib target), so `--lib` fails.
   unit:
     name: Unit tests
@@ -123,8 +123,8 @@ jobs:
   # actionlint checks every workflow file: expressions, `needs:` references,
   # action inputs, and the shell in `run:` steps through shellcheck (which the
   # ubuntu runner image ships). The release is pinned and its checksum is
-  # verified before it runs. It takes seconds, so it runs on every push and
-  # pull request. Run it locally as docs/cicd.md describes.
+  # verified before it runs. It takes seconds, and runs with the rest of the
+  # workflow. Run it locally as docs/cicd.md describes.
   actionlint:
     name: Workflow lint
     runs-on: ubuntu-latest

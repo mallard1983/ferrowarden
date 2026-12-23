@@ -149,7 +149,7 @@ Not exported: process metrics (CPU, memory, file descriptors). `prometheus-clien
 
 Label values come from two places only:
 
-1. **Fixed sets in the code:** `action`, `outcome`, `reason` (and the capture and session-use outcomes), `limiter`, `kind`, `state` (the rotation reminder states), notification `sender` and `result`, the version and the vault backend. A value from a request that is not in the set (for example an unknown limiter name) becomes `other`.
+1. **Fixed sets in the code:** `action`, `outcome`, `reason` (and the capture and session-use outcomes), `limiter`, `kind`, `state` (the rotation reminder states), notification `sender` and `result`, `stage`, `result`, `sink`, `store`, the TLS `class`, `version` and `group`, the SSH `target_class` and `kex`, the version and the vault backend. A value from a request that is not in the set (for example an unknown limiter name) becomes `other`.
 2. **Names an administrator chose:** the agent key name in `key` (set when the key was created) and, if you opt in, vault item names.
 
 Never a label, and never anywhere in the output: URLs, paths, query strings, hosts, IP addresses, header names or values, placeholders (`{{vault:...}}`), request or response bodies, credential values, tokens, the `api_prefix`. The code has no field to hold them: the label types are built from `&'static str` enums plus the two names above, and the consumer ignores the free-form parts of an event. Tests feed it hostile events with every one of those and check that none reaches a scrape; the integration suite makes real requests with recognisable paths, queries, headers and secrets and checks a scrape of both instances, and the [secret gate](cicd.md) scans a scrape after every CI run.
@@ -175,9 +175,9 @@ ferrowarden_forward_credential_uses_total{credential="grafana_service_account"} 
 [`examples/grafana/ferrowarden-dashboard.json`](../examples/grafana/ferrowarden-dashboard.json) has panels for:
 
 - request rate by outcome, and blocked requests by reason
-- forward latency (p50 and p95) and response size
+- forward latency (p50 and p95), response size, and forward requests by agent key
 - authentication failures and rate limiting
-- vault state, credential count and time since the last sync, and the number of agent keys
+- vault state, credential count, items left out and time since the last sync, and the number of agent keys
 - notifications, dropped events and event sink failures
 - TLS key exchanges by connection class and group, and the classical key exchanges of the last hour
 

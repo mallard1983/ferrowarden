@@ -202,6 +202,7 @@ pub(crate) fn run(cfg: &Config, caller: &Caller) -> Result<Ended, Refusal> {
         &cfg.layers,
     )?;
     let base = cfg.state.join("view");
+    // data-inventory: read-helper-view
     fs.open_private_dir(&base, true).map_err(not_prepared)?;
 
     // In the host's network, where this process may list and change them. It
@@ -345,6 +346,7 @@ fn settle(
         })
     })?;
     let lists = fs
+        // data-inventory: read-helper-list
         .open_private_dir(&cfg.state.join("lists"), true)
         .map_err(not_prepared)?;
     // An older list than the one held is not taken, as `ferrowarden-compose`

@@ -190,6 +190,7 @@ Placeholders select a value of a **Login** or **Secure note** item in the vault:
 | `{{vault:NAME:totp}}` | the current TOTP code |
 | `{{vault:NAME:notes}}` | the item's notes |
 | `{{vault:NAME:field:FIELD}}` | a custom field (text, hidden, boolean, or linked to the username/password) |
+| `{{vault:NAME:next}}` | the **pending new password** of a [rotation](#rotating-a-credentials-password), only while one is pending |
 | `{{vault:NAME:number}}`, `:code`, `:exp_month`, `:exp_year`, `:cardholder`, `:brand` | a payment card's values (cards only, [every use needs approval](#using-a-payment-card)) |
 
 `NAME` and `FIELD` are either a plain word of letters, digits, `_`, `-` and `.` — or a **single-quoted string**, which allows any characters (spaces, colons, anything). Inside quotes, write `\'` for a quote and `\\` for a backslash:

@@ -86,6 +86,7 @@ fn write(state: &OwnedFd, sync_dir: &OwnedFd, value: u64) -> Result<(), Refusal>
     let fd = openat(
         state.as_raw_fd(),
         &temp,
+        // data-inventory: helper-state-clock
         libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW,
         0o600,
     )
@@ -99,11 +100,13 @@ fn write(state: &OwnedFd, sync_dir: &OwnedFd, value: u64) -> Result<(), Refusal>
         && match (cstring(&temp), cstring(OsStr::new(NAME))) {
             (Ok(from), Ok(to)) => {
                 let dir = state.as_raw_fd();
+                // data-inventory: helper-state-clock
                 // SAFETY: both names are NUL-terminated and outlive the call.
                 unsafe { libc::renameat(dir, from.as_ptr(), dir, to.as_ptr()) == 0 }
             }
             _ => false,
         };
+    // data-inventory: helper-state-clock
     if !renamed {
         unlinkat(state.as_raw_fd(), &temp);
         return Err(not_ready());

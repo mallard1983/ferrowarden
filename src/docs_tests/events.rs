@@ -2,7 +2,7 @@
 //! when it does not, why that is enough (#136). A new action does not compile
 //! here until that is decided, and fails until the page says it.
 
-use crate::events::Action;
+use crate::events::{Action, Reason};
 use std::collections::BTreeSet;
 
 const EVENTS: &str = include_str!("../../docs/events.md");
@@ -118,4 +118,21 @@ fn every_best_effort_row_gives_its_reason() {
             assert!(reason.len() > 20, "no reason for {events}");
         }
     }
+}
+
+/// The "Reason codes" table says `event.reason` is always one of its rows.
+#[test]
+fn the_reason_table_has_every_reason_and_no_other() {
+    let text = EVENTS.replace("\r\n", "\n");
+    let start = text.find("\n## Reason codes").expect("the section") + 1;
+    let section = &text[start..];
+    let end = section.find("\n## ").unwrap_or(section.len());
+    let said: Vec<&str> = section[..end]
+        .lines()
+        .filter_map(|l| l.strip_prefix("| `")?.split('`').next())
+        .collect();
+    let unique: BTreeSet<&str> = said.iter().copied().collect();
+    assert_eq!(said.len(), unique.len(), "a reason has two rows");
+    let want: BTreeSet<&str> = Reason::ALL.iter().map(|r| r.as_str()).collect();
+    assert_eq!(unique, want, "docs/events.md, \"Reason codes\"");
 }

@@ -1,10 +1,10 @@
 # Architecture
 
-This page describes how Ferrowarden is built: its components, the path of a forwarded request, and the life of a credential value. It is for operators and reviewers who want to know what handles a credential, and where.
+This page describes how Ferrowarden is built: its components, agent SSH, the path of a forwarded request, and the life of a credential value. It is for operators and reviewers who want to know what handles a credential, and where.
 
 ## Overview
 
-Ferrowarden is a source-available credential proxy: a small HTTP service that sits between an AI agent and the services it needs to call. It runs as a sidecar to your vault ([Vaultwarden](https://github.com/dani-garcia/vaultwarden), [OpenBao](https://openbao.org) or HashiCorp Vault): it is not a fork or replacement, and is not affiliated with Vaultwarden, Bitwarden, OpenBao or HashiCorp. By design, the agent is never handed credential values. Instead, it sends requests with named placeholders; Ferrowarden looks up the real values, makes the call on the agent's behalf, and returns the response with known credential values and common credential patterns scrubbed out.
+Ferrowarden is a source-available credential proxy: a small HTTP service that sits between an AI agent and the services it needs to call. It runs as a sidecar to your vault ([Vaultwarden](https://github.com/dani-garcia/vaultwarden), [OpenBao](https://openbao.org) or HashiCorp Vault): it is not a fork or replacement, and is not affiliated with Vaultwarden, Bitwarden, OpenBao or HashiCorp. By design, the agent is never handed credential values. Instead, it sends requests with named placeholders; Ferrowarden looks up the real values, makes the call on the agent's behalf, and returns the response with known credential values and common credential patterns scrubbed out. It can also run a command, or write a file, on a host over SSH in the same way: the agent names the credentials, and never holds the SSH key or a value ([Agent SSH](#agent-ssh)).
 
 ---
 
@@ -24,7 +24,7 @@ Ferrowarden reduces this exposure by design: the agent works with the name of a 
 
 The parts, the boundaries between them and which side holds which secret. A box is a place that holds what its label says; an arrow is a connection and what crosses it.
 
-![Components and trust boundaries. People: the approver (authenticator app) gives the admin UI an approver name and code; the operator holds the admin key and master password and uses the admin UI and the API. Agent side, holding only an agent key: the AI agent and the optional ferrowarden-mcp bridge call the API listener. Prometheus calls the optional metrics listener with a bearer token. Inside Ferrowarden, one trust domain: the API, admin UI and metrics listeners connect to process memory (vault keys, credential map, the values a request names while it runs, captured sessions, approvals), which writes to the data volume (agent key hashes, approver and local account secrets, event file). Memory logs in to and syncs the vault backend over HTTPS; the admin UI sends a login hash to it to verify a sign-in. Memory sends requests with the value to target services and gets their responses, sends prompts and alerts to the notifier, which pushes to the approver, and sends events, never values, to the event sinks.](diagrams/components.svg)
+![Components and trust boundaries. People: the approver (authenticator app) gives the admin UI an approver name and code; the operator holds the admin key and master password and uses the admin UI and the API. Agent side, holding only an agent key: the AI agent and the optional ferrowarden-mcp bridge call the API listener. Prometheus calls the optional metrics listener with a bearer token. Inside Ferrowarden, one trust domain: the API, admin UI and metrics listeners connect to process memory (vault keys, credential map, the values a request names while it runs, captured sessions, approvals), which writes to the data volume (agent key hashes, approver and local account secrets, the install key, SSH targets, the audit journal, the event file). Memory logs in to and syncs the vault backend over HTTPS; the admin UI sends a login hash to it to verify a sign-in. Memory sends requests with the value to target services and gets their responses, sends prompts and alerts to the notifier, which pushes to the approver, and sends events, never values, to the event sinks. Memory also connects over SSH to an SSH target host, sending the run or file and the values it uses: there the forced command ferrowarden-exec checks and confines the run, and gives a ticket to the root helpers ferrowarden-install, ferrowarden-compose and ferrowarden-read.](diagrams/components.svg)
 
 <details>
 <summary>The same diagram as Mermaid text</summary>
@@ -45,8 +45,8 @@ flowchart LR
         api["API listener, TLS<br/>agent key or admin key"]
         ui["Admin UI listener (optional)<br/>sign-in session, approval link page"]
         metrics["Metrics listener (optional)<br/>bearer token"]
-        mem["In memory<br/>vault keys, credential map,<br/>the values a request names,<br/>captured sessions, approvals"]
-        vol[("Data volume<br/>agent key hashes, approver and<br/>local account secrets, event file")]
+        mem["In memory<br/>vault keys, credential map,<br/>the values a request names,<br/>captured sessions, approvals,<br/>the SSH key during a run"]
+        vol[("Data volume<br/>agent key hashes, approver and<br/>local account secrets, install key,<br/>SSH targets, audit journal, event file")]
     end
 
     subgraph vaultside["Vault backend"]
@@ -57,6 +57,11 @@ flowchart LR
     notifier["Notifier: Gotify, ntfy, webhook<br/>receives prompts: names, host"]
     sinks["Event sinks: stdout, file, syslog<br/>receive events, never values"]
     prom["Prometheus"]
+
+    subgraph sshhost["SSH target host"]
+        exec["ferrowarden-exec<br/>forced command: checks, confines"]
+        helpers["Root helpers<br/>ferrowarden-install, ferrowarden-compose,<br/>ferrowarden-read"]
+    end
 
     agent -->|"agent key and placeholders"| api
     bridge -->|"agent key"| api
@@ -74,6 +79,8 @@ flowchart LR
     notifier -.->|"push message"| approver
     mem -->|"events"| sinks
     mem --> vol
+    mem -->|"SSH: the run or file, and the values it uses"| exec
+    exec -->|"signed ticket"| helpers
 ```
 
 </details>
@@ -81,10 +88,11 @@ flowchart LR
 | Place | Holds | Does not hold |
 |---|---|---|
 | The agent and the bridge | Its agent key (the bridge reads it from the environment or a file) | Any credential value, the admin key, the master password |
-| Ferrowarden, in memory | The admin key, the vault API key, the master password for the length of an unlock, the vault keys, a value for the length of a request, captured session values, the hashes of agent keys | Decrypted vault contents beyond names, URIs and field names |
-| Ferrowarden, on its volume | Agent key hashes and policies, approvers' TOTP secrets, local accounts' hashes and TOTP secrets, optional event file ([data-inventory.md](data-inventory.md)) | The vault, any credential value, any agent token |
+| Ferrowarden, in memory | The admin key, the vault API key, the master password for the length of an unlock, the vault keys, a value for the length of a request, a target's SSH key for the length of a run, captured session values, the hashes of agent keys | Decrypted vault contents beyond names, URIs and field names |
+| Ferrowarden, on its volume | Agent key hashes and policies, approvers' TOTP secrets, local accounts' hashes and TOTP secrets, the install key `install_key.pk8` (the secret ML-DSA-87 key that signs tickets for the root helpers on SSH targets), the SSH targets made through the admin API (`ssh_targets.json`: hosts and pinned host keys, no key), the paths `write-file` wrote (`ssh_written.json`), the audit journal (`audit/`), the optional event file ([data-inventory.md](data-inventory.md)) | The vault, any credential value, any SSH key, any agent token |
 | The vault backend | The vault, encrypted under keys derived from the master password (Vaultwarden) or the secrets themselves (a KV store) | The master password (Vaultwarden never receives it) |
 | A target service | The credential value, for each request that uses it | Other credentials |
+| An SSH target host | The values a run or a written file uses, for that run; a file `write-file` wrote, as root, mode `0600` or `0640` | The target's private SSH key (only its public half, in `authorized_keys`), other credentials. A profile's `git_key` is the exception: its private key is sent to the host for the run that uses it ([api-reference.md](api-reference.md#post-v1sshexec)) |
 | The notifier | Prompts and alerts: credential names, target host, key name, and for an approval the method, port and path | Values, tokens, queries, bodies |
 | The approver | The TOTP secret in an authenticator app | |
 | The operator | The admin key, the master password | |
@@ -138,7 +146,18 @@ Ferrowarden is the proxy. It manages:
 - **Scrubbing**: Removes every encoding of each substituted secret value (not usernames, TOTP codes, boolean fields or values under 4 characters) from the response body and headers (error messages are fixed text), then runs regex patterns that redact bearer tokens, API key JSON fields, Proxmox tokens, basic auth in URLs, and PEM private key blocks
 - **Captured sessions**: When a login request asks for it (`capture`), reads a token from the raw response (a JSON pointer, a header or a cookie), keeps it in memory under (agent key, name) and bound to the login's origin, and shows the agent `[CAPTURED:name]`. Later requests use `{{session:name}}`; every session value of the key is scrubbed from every response of that key. In memory only, never persisted; cleared on revoke, policy change, vault lock and restart ([sessions.md](sessions.md))
 - **Agent key persistence**: On create, writes a SHA-384 hash of the token, tagged with its algorithm (`sha384:<hex>`), to a JSON file (never the plaintext). On startup, loads those hashes so keys survive container restarts.
-- **Security event log**: Records every security-relevant action of the running server (forwards with credential names and outcome, failed authentication, key changes, vault lock/unlock, startup/shutdown) as structured events to stdout, an optional rotating file, optional syslog, and a ring buffer ([events.md](events.md))
+- **Security event log**: Records every security-relevant action of the running server (forwards with credential names and outcome, SSH runs and writes, failed authentication, key changes, vault lock/unlock, startup/shutdown) as structured events to stdout, an optional rotating file, optional syslog, and a ring buffer, all best-effort ([events.md](events.md))
+- **Audit journal**: A local, hash-chained, append-only record of the audit-critical changes (access granted or taken away, SSH runs and writes, unlocks) and of credential uses, expiries and sign-ins, when it is on (it needs a directory). The intent of a change that widens access is written and synced before the change is made, and the change is refused when it cannot be written; a change that only takes access away is made either way. A credential use is recorded but never refused: if its record cannot be written, the use goes through and the failure is reported ([events.md](events.md#the-audit-journal)). An optional archive keeps an encrypted copy off the host ([audit-archive.md](audit-archive.md))
+
+### Agent SSH
+
+Ferrowarden is also an SSH client. `POST /v1/ssh/exec` runs a command on a target the operator defined, and `POST /v1/ssh/write-file` puts a file that holds secrets on it. The agent sends placeholders, never a value. The target's SSH key and every value are read from the vault only after the rules and any approval have passed. The agent never holds them.
+
+- **Ferrowarden decides what may run.** Every command is refused unless a rule of the target allows it. A rule is a write unless the operator marks it a read, and a write waits for a person, for exactly that command.
+- **The host decides what a run can reach.** On the target, the forced command `ferrowarden-exec` checks the request again and confines the run (Landlock, seccomp, no new privileges).
+- **Root work goes through helpers.** Each runs through `sudo` and checks a ticket that Ferrowarden signs with ML-DSA-87 for that one call (the install key above). It spends the ticket, so a ticket works once; only a Compose `status`, which changes nothing, does not spend it. `ferrowarden-install` writes the file for `write-file`; `ferrowarden-compose` runs a registered Compose project on a host with protected files; `ferrowarden-read` (since 0.6.0) runs a read that root defined.
+
+[ssh-security.md](ssh-security.md) is the security model of agent SSH. [ssh-guide.md](ssh-guide.md) sets up a host.
 
 ---
 
@@ -213,6 +232,8 @@ This is the native backend. With the [KV backend](kv-backend.md) the store holds
 
 By design, the agent is not part of steps 1–5.
 
+For agent SSH, step 5 is the SSH connection: the values a run uses go to the host in the request frame, never in argv, and the output is scrubbed of them as a forward's response is, with the same limits: a TOTP code, a username, a boolean field and a value shorter than 4 characters are not matched by value ([security.md](security.md), [ssh-security.md](ssh-security.md)).
+
 ---
 
 ## Why Rust
@@ -233,4 +254,4 @@ The tradeoff is longer build times and a steeper learning curve. For a credentia
 
 - **Not a secrets manager**: Vaultwarden (or the KV store) handles storage. Ferrowarden only proxies.
 - **Not a firewall**: Its outbound [target policy](security.md#14-outbound-target-policy-ssrf-protection) refuses the vault endpoint and, unless allowed, private and internal addresses, and a credential is only sent to the hosts bound to it. Beyond that it does not restrict which public URLs the agent may call without a credential. That is the operator's responsibility (network policy, reverse proxy rules).
-- **Not a durable audit trail on its own**: The in-memory ring buffer (default 1000 events) is lost on restart. Enable a sink (stdout shipped to Loki, the file sink, or syslog) for a durable trail.
+- **Not a tamper-proof audit trail on its own**: The [audit journal](events.md#the-audit-journal) is on whenever it has a directory (`audit.journal_dir`, or `audit` beside `keys_file`, which the shipped compose files set). A change that widens access is refused when its intent cannot be written; one that takes access away is made even when nothing can be written, and a record that fails after a change is reported, not undone ([events.md](events.md#event-by-event)). It is a local file: anyone who controls the host can change or delete it. The [audit archive](audit-archive.md) keeps an encrypted copy off the host. The event sinks (stdout, the file, syslog) and the in-memory ring buffer (default 1000 events, lost on restart) carry the full stream, best-effort.

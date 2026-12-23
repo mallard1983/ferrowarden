@@ -319,14 +319,15 @@ The role ID is not secret on its own, and it only changes if you delete and recr
 
 ### Upgrading
 
-As for the Vaultwarden stack: pull the new files, rebuild, restart:
+As for the Vaultwarden stack ([Operations: Upgrading](operations.md#upgrading)): get the new release, rebuild, restart. With SSH targets, [upgrade the host programs](ssh-guide.md#upgrade-the-host-programs) too. From `examples/kv`:
 
 ```sh
-git pull
+git fetch --tags
+git checkout vX.Y.Z   # verify the tag first: verifying-releases.md
 docker compose up -d --build
 ```
 
-The state (agent keys, approvers, the id key) is on the `ferrowarden-data` volume and stays. [CHANGELOG.md](../CHANGELOG.md) lists what to do for a given release. Back the volume up, but keep the copy with your secret files: it holds no credential of the store, but it does hold the approvers' authenticator secrets and the key that signs tickets for SSH hosts ([what it holds and what a restore brings back](operations.md#backup-and-recovery)). The commands of that page are for the Vaultwarden stack (its volumes and its `traefik`); on this one, from `examples/kv`, they are the ones below. The volume is `ferrowarden-kv_ferrowarden-data` (the Compose project is `ferrowarden-kv`), and the secret files are the two AppRole files in `secrets/`: back those up apart, as for the other stack.
+The state (agent keys, approvers, the id key) is on the `ferrowarden-data` volume and stays. [CHANGELOG.md](../CHANGELOG.md) lists what to do for a given release. Back the volume up, but keep the copy with your secret files: it holds no credential of the store, but it does hold the approvers' authenticator secrets and the key that signs tickets for SSH hosts ([what it holds and what a restore brings back](operations.md#backup-and-recovery)). The commands of that page are for the Vaultwarden stack (its volumes and its `traefik`); on this one, from `examples/kv`, they are the ones below. The volume is `ferrowarden-kv_ferrowarden-data` (the Compose project is `ferrowarden-kv`), and the secret files are the three in `secrets/` (the admin key and the two AppRole files) and `certs/server.key`: back those up apart, as for the other stack.
 
 
 ```sh

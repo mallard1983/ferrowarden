@@ -14,7 +14,7 @@ Transport is stdio only. Streamable HTTP is not implemented.
 
 Pick one.
 
-**Release archive.** Each release has archives for Linux (x86_64 and aarch64), macOS (Apple silicon) and Windows (x86_64). Each archive holds `ferrowarden`, `ferrowarden-mcp`, `LICENSE` and `README.md`. Check the download against `SHA256SUMS`, and optionally against its build provenance:
+**Release archive.** Each release has archives for Linux (x86_64 and aarch64), macOS (Apple silicon) and Windows (x86_64). Each archive holds `ferrowarden`, `ferrowarden-mcp`, `LICENSE`, `THIRD-PARTY-LICENSES` and `README.md`. The host programs ship separately, for Linux x86_64 and aarch64, as `ferrowarden-host-VERSION-TARGET.tar.gz` and as a `.deb`. Check the download against `SHA256SUMS`, and optionally against its build provenance:
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS
@@ -31,7 +31,7 @@ The Linux binaries are built on the current Ubuntu runner image and need a glibc
 cargo install --locked --git https://github.com/mallard1983/ferrowarden --bin ferrowarden-mcp
 ```
 
-The crate has two binaries, so `--bin ferrowarden-mcp` selects the one to install. `cargo install --path . --locked --bin ferrowarden-mcp` does the same from a checkout.
+The crate has six binaries (the server, the bridge and the host programs), so `--bin ferrowarden-mcp` selects the one to install. `cargo install --path . --locked --bin ferrowarden-mcp` does the same from a checkout.
 
 **Docker.** The Ferrowarden image does not contain `ferrowarden-mcp`. It runs on the agent's side, not next to Ferrowarden.
 
@@ -58,7 +58,7 @@ The proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`) are **ignored**: 
 
 ### `list_credentials`
 
-No arguments. Calls `GET /v1/credentials?detail=true` and returns the credentials the agent key may use: for each one, ready-made placeholders (`{{vault:NAME}}` for the password, and `:username`, `:totp`, `:notes` and `:field:FIELD` where the item has them), the hosts it is bound to (`bound_to`), and the reason for anything that is unavailable. The result has structured content (`{"credentials": [...]}`) and a text rendering for harnesses that show only text. Credential values are not part of it.
+No arguments. Calls `GET /v1/credentials?detail=true` and returns the credentials the agent key may use: for each one, ready-made placeholders (`{{vault:NAME}}` for the password, and `:username`, `:totp`, `:notes` and `:field:FIELD` where the item has them), the hosts it is bound to (`bound_to`), and the reason for anything that is unavailable. A payment card has its card placeholders, and a line saying that a human must approve every use. The result has structured content (`{"credentials": [...]}`) and a text rendering for harnesses that show only text. Credential values are not part of it.
 
 ### `http_request`
 
@@ -112,7 +112,7 @@ If Ferrowarden cannot be reached at all (connection, TLS or timeout), the tool e
 - **stdout is the protocol channel.** Nothing but MCP messages is written to it once the server runs (`--help` and `--version` print and exit before that). Logs and startup errors go to stderr. The binary is built with clippy's `print_stdout` lint denied, and a test starts the real binary and checks that every stdout line is a JSON-RPC message.
 - **Logs.** Plain text on stderr, level `warn` by default. At `info` there is one line per call: tool name, Ferrowarden's status, request id and duration. Request and response headers and bodies, URL paths and queries, the key and the base URL path are never logged. `FERROWARDEN_MCP_LOG` takes a level only, so the HTTP and TLS libraries cannot be switched to a verbose level that might show URLs.
 - **No admin operations.** The program has two tools and uses only the agent endpoints (`GET /v1/credentials` and `POST /v1/forward`). It cannot create keys, read the audit log or change a policy.
-- **No tool for creating or rotating credentials yet.** `POST /v1/credentials` and the rotation calls ([managed-credentials.md](managed-credentials.md)) are not exposed as a third tool in this release: a tool would need its own result rendering for the approval hold, the `409` and the `503` answers, which is more than the two tools' pattern shares. An agent that has the HTTP API (see [agent-skill.md](agent-skill.md)) can call it; the MCP bridge can still use a credential that was created this way, because it is listed by `list_credentials` like any other. The MCP listing does not show a pending rotation or its `next` placeholder. It does show a credential's rotation due date (`rotation: due 2026-12-02`, or `OVERDUE`) when the operator set one ([rotation reminders](managed-credentials.md#rotation-reminders)), so the agent can tell the user.
+- **No tool for creating or rotating credentials yet.** `POST /v1/credentials` and the rotation calls ([managed-credentials.md](managed-credentials.md)) are not exposed as a third tool in this release: a tool would need its own result rendering for the approval hold, the `409` and the `503` answers, which is more than the two tools' pattern shares. An agent that has the HTTP API (see [agent-skill.md](agent-skill.md)) can call it; the MCP bridge can still use a credential that was created this way, because it is listed by `list_credentials` like any other. The text rendering of the listing does not show a pending rotation or its `next` placeholder; the structured content has the API's entries whole (`rotation_pending`, `rotation_id`, `next`). It does show a credential's rotation due date (`rotation: due 2026-12-02`, or `OVERDUE`) when the operator set one ([rotation reminders](managed-credentials.md#rotation-reminders)), so the agent can tell the user.
 - **Limits.** The bridge does not change what Ferrowarden can and cannot do: the [security model](security.md) lists the limits of scrubbing and host binding. A target that is allowed to receive a credential has it.
 
 ## Using it with an agent harness

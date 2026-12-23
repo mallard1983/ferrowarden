@@ -155,6 +155,7 @@ impl<'a> View<'a> {
         }
         for name in path {
             let c = CString::new(name.as_bytes()).map_err(|_| libc::EINVAL)?;
+            // data-inventory: read-helper-view
             // SAFETY: `c` is a NUL-terminated string that outlives the call.
             match rc(unsafe { libc::mkdirat(at.as_raw_fd(), c.as_ptr(), 0o755) }) {
                 Ok(()) | Err(libc::EEXIST) => {}
@@ -245,6 +246,7 @@ impl Show for View<'_> {
         let (dir, name) = self.place(path)?;
         let name = CString::new(name.as_bytes()).map_err(failed)?;
         let target = CString::new(target.as_os_str().as_bytes()).map_err(failed)?;
+        // data-inventory: read-helper-view
         // SAFETY: both strings are NUL-terminated and outlive the call.
         match rc(unsafe { libc::symlinkat(target.as_ptr(), dir.as_raw_fd(), name.as_ptr()) }) {
             Ok(()) | Err(libc::EEXIST) => Ok(()),
@@ -263,6 +265,7 @@ impl Show for View<'_> {
 
 /// Makes the empty file `name` in `dir`. `EEXIST` when there is anything.
 fn make_mount_point(dir: &OwnedFd, name: &OsStr) -> Result<(), i32> {
+    // data-inventory: read-helper-view
     let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW;
     fsx::openat(dir.as_raw_fd(), name, flags, 0o600).map(drop)
 }

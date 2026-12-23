@@ -5,6 +5,11 @@
 //!
 //! Only the versions are compared: that the table lists the right crates for
 //! the operations is a review (the release checklist in `docs/cicd.md`).
+//!
+//! The table is the only place on the page that gives a crate's version. The
+//! prose names crates without one, and a test fails when a crate of
+//! `Cargo.lock` is followed by a version anywhere else on the page, so that a
+//! version in the prose cannot go stale beside a table that is checked.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -85,6 +90,60 @@ fn the_versions_table_of_the_cryptography_page_matches_cargo_lock() {
         wrong.is_empty(),
         "docs/cryptography.md (Versions) is out of date:\n  {}",
         wrong.join("\n  ")
+    );
+}
+
+/// Places outside the `## Versions` section where a crate of the lock file is
+/// followed by a version (`rand` 0.10.4, **rustls** (0.23.46)): `line: text`.
+fn prose_versions(markdown: &str, locked: &BTreeMap<String, BTreeSet<String>>) -> Vec<String> {
+    let text = markdown.replace("\r\n", "\n");
+    let version =
+        regex::Regex::new(r"([A-Za-z0-9_-]+)[`*]*\s*\(?v?(\d+\.\d+\.\d+)").expect("regex");
+    let mut out = Vec::new();
+    let mut in_versions = false;
+    for (n, line) in text.lines().enumerate() {
+        if line.starts_with("## ") {
+            in_versions = line == "## Versions";
+        }
+        if in_versions {
+            continue;
+        }
+        for c in version.captures_iter(line) {
+            if locked.contains_key(&c[1]) {
+                out.push(format!("{}: {}", n + 1, &c[0]));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn the_cryptography_page_gives_crate_versions_only_in_its_table() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let lock = std::fs::read_to_string(root.join("Cargo.lock")).expect("Cargo.lock");
+    let page = std::fs::read_to_string(root.join("docs/cryptography.md")).expect("page");
+    let found = prose_versions(&page, &locked_versions(&lock));
+    assert!(
+        found.is_empty(),
+        "docs/cryptography.md gives crate versions outside its Versions table; name the crate \
+         without a version (the table has it, and is checked against Cargo.lock):\n  {}",
+        found.join("\n  ")
+    );
+}
+
+#[test]
+fn a_version_in_the_prose_is_found() {
+    let locked = locked_versions(
+        "[[package]]\nname = \"rand\"\nversion = \"0.10.5\"\n\n[[package]]\nname = \"rustls\"\nversion = \"0.23.49\"\n",
+    );
+    let page = "# P\n\nUses `rand` 0.10.4 and **rustls** (0.23.46).\nVaultwarden 1.37.5 is no crate; `rand` alone is fine.\n\n## Versions\n\n| `rand` | 0.10.5 | RNG |\n\n## After\n\n`rustls` 0.23.49\n";
+    assert_eq!(
+        prose_versions(page, &locked),
+        [
+            "3: rand` 0.10.4",
+            "3: rustls** (0.23.46",
+            "12: rustls` 0.23.49"
+        ]
     );
 }
 

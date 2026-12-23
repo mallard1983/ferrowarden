@@ -36,16 +36,19 @@ Neither profile makes a compromised Ferrowarden harmless. Ferrowarden has to dec
 
 | Path in the container | Written by | How it is mounted |
 |---|---|---|
-| `/data/agent_keys.json` (and a short-lived `.agent_keys.json.<random>.tmp`) | The agent key store: written to a freshly created temporary sibling, then renamed over the file, so the directory must be writable | The `ferrowarden-keys` named volume at `/data` |
+| `/data/agent_keys.json` (and a short-lived `.agent_keys.json.<random>.tmp`) | The agent key store: written to a freshly created temporary sibling, then renamed over the file, so the directory must be writable. The server holds a lock on `agent_keys.json.lock` while it runs | The `ferrowarden-keys` named volume at `/data` |
 | `/data/approvers.json` (a short-lived `.approvers.json.<random>.tmp`, and `approvers.json.lock`) | The approver store (the approvers' TOTP secrets, mode 0600), written the same way. The lock file is created the first time the store is used and stays | The same volume (next to the key file, unless `approvers_file` moves it) |
 | `/data/ssh_targets.json` (a `.tmp` sibling as above, and `ssh_targets.json.lock`) | The SSH targets made through the admin API (names, hosts, pinned public keys; no secret), written the same way | The same volume (next to the key file, unless `ssh.targets_file` moves it) |
+| `/data/ssh_written.json` (a `.tmp` sibling as above, and `ssh_written.json.lock`) | The paths `write-file` has put secrets in (mode 0600; paths and names, no values) | The same volume (next to the key file, unless `ssh.written_file` moves it) |
+| `/data/install_key.pk8` (created once, through a temporary file, mode 0600) | The ML-DSA-87 private key that signs the tickets for the root helpers on SSH targets | The same volume (next to the key file, unless `ssh.install_key_file` names a key you made) |
+| `/data/audit/` (`segment-<seq>.jsonl` files and `journal.lock`) | The [audit journal](events.md#the-audit-journal) | The same volume (next to the key file, unless `audit.journal_dir` moves it) |
 | `/data/ui_accounts.json` (a `.tmp` sibling as above, and `ui_accounts.json.lock`) | The local sign-in accounts, **only if you turn on `ui.local_accounts`** | The same volume (next to the approver store, unless `ui.local_accounts_file` moves it) |
 | `/data/reminders_state.json` (and its `.tmp` sibling) | The date of the last completed [rotation check](managed-credentials.md#rotation-reminders), written after each check | The same volume (next to the key file) |
 | `/data/kv_id_key` (created once, through a `.tmp` sibling) | The key of the ids of left-out secrets, **only with the KV backend** ([kv-backend.md](kv-backend.md)) | The same volume (next to the key file) |
 | `/data/events/events.jsonl` and its rotated copies | The event file sink, **only if you enable it** (`FERROWARDEN_EVENTS__FILE`) | The same volume: use a path under `/data` |
 | Nothing else | | There is no `tmpfs` and no writable layer in use |
 
-Without `FERROWARDEN_KEYS_FILE` nothing but the optional event file is written: there is no key store, and the files that sit next to it (the approver store, the reminders' state, `kv_id_key`) have no place to go (the approver store and the local accounts can still be given a path of their own). The `internal-certs` one-shot is a different container: it writes the `internal-pki`, `internal-ca-public` and `vaultwarden-tls` volumes and nothing else ([tls.md](tls.md#the-internal-ca-how-it-is-made)).
+Without `FERROWARDEN_KEYS_FILE` there is no key store, and the files that sit next to it by default have no place to go. Only what is given a path of its own is written: the event file, the approver store (`approvers_file`), the local accounts (`ui.local_accounts_file`, or beside `approvers_file`), the SSH targets (`ssh.targets_file`), the written paths (`ssh.written_file`) and the audit journal (`audit.journal_dir`). The reminders' state and `kv_id_key` have no setting of their own, and no install key is made (`ssh.install_key_file` can name one you made). The `internal-certs` one-shot is a different container: it writes the `internal-pki`, `internal-ca-public` and `vaultwarden-tls` volumes and nothing else ([tls.md](tls.md#the-internal-ca-how-it-is-made)).
 
 If you point `FERROWARDEN_EVENTS__FILE` somewhere else, mount a volume there that UID 999 can write. A path in the image, such as `/tmp/...`, fails at startup under `read_only: true`.
 
@@ -148,7 +151,7 @@ What should be able to leave the VM:
 
 | Source | Needs to reach | Everything else |
 |---|---|---|
-| `ferrowarden` (the `agent-facing` network) | DNS; the hosts of the APIs your agents call (the `allowed_targets` and the credentials' URIs); your push notifier and SIEM syslog endpoint if configured | Drop and log |
+| `ferrowarden` (the `agent-facing` network) | DNS; the hosts of the APIs your agents call (the `allowed_targets` and the credentials' URIs); your push notifier and SIEM syslog endpoint if configured; the hosts and ports of your SSH targets, if you have any; the [audit archive](audit-archive.md)'s S3 endpoint, if configured | Drop and log |
 | `ferrowarden` and `traefik` (`vault-internal`) | Each other (Ferrowarden reaches Vaultwarden through `traefik`). This network is `internal: true`: Docker gives it no route out | Already isolated |
 | `traefik` and `vaultwarden` (`vaultwarden-backend`) | Each other. `internal: true`, no other member | Already isolated |
 | `traefik` (the `vault-web` bridge) | Nothing: it is there to publish the web vault | Drop |

@@ -77,17 +77,19 @@ Run commands and deploy files on hosts without the agent holding SSH keys or see
 
 ## v0.6.0 — Root work over SSH (released)
 
+Let an agent read what only root can read on a host, without giving it anything else that root can see. Released on 2026-12-22: see the [release notes](docs/release-notes/v0.6.0.md).
+
 | Issue | Summary |
 |---|---|
 | [#106](https://github.com/mallard1983/ferrowarden/issues/106) | **`sudo` rules** — named root reads, of files and some kernel state, in a view that holds only the allowed paths, the program and the system's libraries, each call with a signed single-use ticket ([ferrowarden-read](docs/ferrowarden-read.md)). Shipped in 0.6.0, after two full reviews of the project whose findings are fixed ([#192](https://github.com/mallard1983/ferrowarden/pull/192)–[#196](https://github.com/mallard1983/ferrowarden/pull/196), [#199](https://github.com/mallard1983/ferrowarden/pull/199)–[#203](https://github.com/mallard1983/ferrowarden/pull/203)) |
 
 ## How the pieces fit
 
-A typical "deploy a new service" task, once the roadmap lands, is intended to avoid exposing a secret to the agent:
+A typical "deploy a new service" task, with what has shipped, is designed to avoid exposing a secret to the agent:
 
 1. **Generate** the service's admin password in the vault (#16), bound to the service's URL and SSH target.
 2. **Write** the compose `.env` on the Docker host with the password substituted (#18); the command policy protects that file from being read back (#19).
-3. **Start** the stack with an allowed `sudo ferrowarden-compose app up` (#17); on a host that holds a secret file, the run user has no direct Docker access, because that would let it read the file through a container.
+3. **Start** the stack with an allowed `ferrowarden-compose app up` (#98); on a host that holds a secret file, the run user has no direct Docker access, because that would let it read the file through a container.
 4. **Configure** the service through its API with the password and, after login, a captured session token (#15).
 5. **Ask a human** first if the target is sensitive (#14, in the web UI #24), and **alert** on anything blocked along the way (#12).
 6. **Record** every step as a security event your SIEM can alert on (#22).

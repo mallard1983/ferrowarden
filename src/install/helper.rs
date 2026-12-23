@@ -98,6 +98,7 @@ pub(crate) fn lock_and_spend(
         return Err(Stop::Expired);
     }
     let spent_dir = fs
+        // data-inventory: helper-state-spent
         .open_private_dir(&at.state_dir.join("spent"), true)
         .map_err(|_| not_prepared)?;
     spent::prune(&spent_dir, now);

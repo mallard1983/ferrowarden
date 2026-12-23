@@ -2275,9 +2275,10 @@ impl Config {
 
     /// The files the server writes at a configured place, each with the
     /// store it belongs to (`None`: the server's own) and a name for messages:
-    /// the three stores and their locks, the reminder state and the KV id key
-    /// beside the key file, and the event file with its rotated copies
-    /// (docs/data-inventory.md).
+    /// the key, approver, local-account, SSH target and SSH written-paths
+    /// stores and their locks, the install key, the reminder state and the KV
+    /// id key beside the key file, the audit journal directory, and the event
+    /// file with its rotated copies (docs/data-inventory.md).
     fn written_files(&self) -> Vec<(Option<Store>, String, PathBuf)> {
         let approvers =
             crate::approvers::store_path(self.approvers_file.as_deref(), self.keys_file.as_deref());

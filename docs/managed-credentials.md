@@ -93,7 +93,7 @@ Content-Type: application/json
 |---|---|---|
 | `name` | yes | 1 to 128 characters, no control characters. It must be writable as a `{{vault:...}}` placeholder (any text is: a name with spaces or quotes gets a quoted placeholder). The key's `create` patterns must match it. |
 | `username` | no | 1 to 256 characters, no control characters. |
-| `uris` | yes | 1 to 16 absolute `http` or `https` URLs, without a username or password. Each is checked against the outbound target policy: an IP address is refused at creation if the policy refuses it, and a host name is checked again whenever a request is forwarded to it (a name that resolves to a refused address can be created but never reached), so a credential can only be used for places Ferrowarden may reach anyway. They become the credential's host bindings. |
+| `uris` | yes | 1 to 16 absolute `http` or `https` URLs, without a username or password. Each is at most 2048 characters, with no control characters. Each is checked against the outbound target policy: an IP address is refused at creation if the policy refuses it, and a host name is checked again whenever a request is forwarded to it (a name that resolves to a refused address can be created but never reached), so a credential can only be used for places Ferrowarden may reach anyway. They become the credential's host bindings. |
 | `generate.length` | no | 16 to 128, default 32. |
 | `generate.charset` | no | `alphanumeric` (default), `ascii`, `hex` or `base64url`. |
 | `approval_required` | no | Default `false`. When `true`, the new item carries a `ferrowarden_approval = required` field, so every later use of it needs a human's approval too ([approvals](approvals.md)). |
@@ -152,7 +152,7 @@ A write whose answer Vaultwarden gave with a success status but that Ferrowarden
 
 ## Approval
 
-Every create needs a human's approval of **exactly that operation**. The approval store of [approvals](approvals.md) holds two kinds: `forward` (use a credential that needs approval: approving gives a timed grant) and `create` (approving allows one operation, once).
+Every create needs a human's approval of **exactly that operation**. The approval store of [approvals](approvals.md) holds five kinds: `forward` (use a credential that needs approval: approving gives a timed grant, or allows one request when every use needs approval), `create` and `rotate` (make or rotate a managed credential: approving allows one operation, once), `card_use` (one request that uses a payment card) and `ssh_exec` (an [SSH command or file write](approvals.md#ssh-commands): a grant or one-shot).
 
 - The operation is identified by a fingerprint of the agent key, `name`, `username`, the sorted `uris`, `generate` and `approval_required`. Change any of them, or ask from another key, and it is a different operation that needs its own approval.
 - The request is held up to `approval.wait_secs` (60 s by default). Approved while waiting: it proceeds. Denied: `403 approval_denied`. Undecided: `403 approval_pending` with an `approval_id`, and the agent retries the identical request.
@@ -164,14 +164,14 @@ Every create needs a human's approval of **exactly that operation**. The approva
 Deciding, with the admin API:
 
 ```bash
-# See what is waiting. Each entry has "kind": "forward" or "create".
+# See what is waiting. Each entry has a "kind": "forward", "create", "rotate", "card_use" or "ssh_exec".
 curl -s http://localhost:3000/v1/admin/approvals -H "X-Admin-Key: $ADMIN_KEY"
 
 # Approve a create: no duration, but an approver's name and current code.
 curl -s -X POST http://localhost:3000/v1/admin/approvals/$ID/approve -H "X-Admin-Key: $ADMIN_KEY" \
   -H "Content-Type: application/json" -d '{"approver": "alice", "code": "123456"}'
 
-# Deny (either kind).
+# Deny (any kind).
 curl -s -X POST http://localhost:3000/v1/admin/approvals/$ID/deny -H "X-Admin-Key: $ADMIN_KEY"
 ```
 
@@ -403,7 +403,7 @@ Once a day, at `reminders.check_at` (UTC, default `09:00`), Ferrowarden syncs th
 
 | Event | When |
 |---|---|
-| `rotation_due` | A reminder stage was reached since the last completed check: **7, 3, 1 and 0 days** before the due date (0 is the day itself). On a normal day it reports only those four days; after a missed day, a stage that fell in the gap is still reported. Never the same stage twice |
+| `rotation_due` | A reminder stage was reached since the last completed check: **7, 3, 1 and 0 days** before the due date (0 is the day itself). On a normal day it reports only those four days; after a missed day, a stage that fell in the gap is still reported (a gap counts for at most 7 days). Never the same stage twice |
 | `rotation_overdue` | The due date has passed: **every check**, until the item is rotated (or its date is changed). An item that became overdue since the last check is reported as overdue only |
 | `rotation_pending` | A rotation was **started and never committed or aborted** ([A rotation that is stuck](#a-rotation-that-is-stuck)) and the item has not been edited for more than 24 hours. The item's last edit stands in for when the rotation started (the pending field's write set it) |
 
@@ -427,7 +427,7 @@ curl -X POST https://ferrowarden.example.com:3000/v1/admin/reminders/run \
 # {"date":"2026-11-29","gap_days":1,"tracked":4,"due":1,"overdue":1,"pending":0}
 ```
 
-The answer has the day (`date`), how many days since the last completed check it covers (`gap_days`), how many items have a due date (`tracked`) and how many `rotation_due`, `rotation_overdue` and `rotation_pending` events it emitted. A stage is reported once per day: a second run on the same day has `gap_days` 0 and repeats the overdue and the stuck rotations but no stage. `?replay=true` covers one day whatever the record says, so you can try your notifier again. With the vault locked, or a sync that fails, the answer is `503` and nothing is emitted or recorded. See [api-reference.md](api-reference.md#post-v1adminremindersrun).
+The answer has the day (`date`), how many days since the last completed check it covers (`gap_days`, at most 7), how many items have a due date (`tracked`) and how many `rotation_due`, `rotation_overdue` and `rotation_pending` events it emitted. A stage is reported once per day: a second run on the same day has `gap_days` 0 and repeats the overdue and the stuck rotations but no stage. `?replay=true` covers one day whatever the record says, so you can try your notifier again. With the vault locked, or a sync that fails, the answer is `503` and nothing is emitted or recorded. See [api-reference.md](api-reference.md#post-v1adminremindersrun).
 
 ### Settings and the state file
 
