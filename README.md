@@ -188,7 +188,13 @@ The [documentation index](docs/README.md) lists every page by what you want to k
 | [TLS](docs/tls.md) | Pangolin reverse proxy and self-signed CA setup |
 | [Agent skill](docs/agent-skill.md) | Reference doc for agents using the proxy (non-skill format) |
 | [MCP server](docs/mcp.md) | `ferrowarden-mcp`: MCP tools for agent harnesses, with install and configuration for Claude Code and Claude Desktop |
-| [Roadmap](ROADMAP.md) | Milestones and planned work, including the agent SSH client |
+| [SSH operator guide](docs/ssh-guide.md) | Set up a host and its targets so an agent can run commands and write files over SSH, the rules for each tool, and day-two operations |
+| [SSH security model](docs/ssh-security.md) | What agent SSH protects against, what it does not, and what is refused whatever the configuration says |
+| [ferrowarden-exec](docs/ferrowarden-exec.md) | The wrapper on an SSH target: installing the host programs, what it checks and confines, and the installer `ferrowarden-install` |
+| [ferrowarden-compose](docs/ferrowarden-compose.md) | Docker Compose work on a host, for registered projects only, without giving the run user access to Docker |
+| [ferrowarden-read](docs/ferrowarden-read.md) | Named root reads: what only root can read, by commands that root defines on the host |
+| [Audit archive](docs/audit-archive.md) | An encrypted copy of the audit journal in S3-compatible storage |
+| [Roadmap](ROADMAP.md) | The milestones, release by release, and what each one delivered |
 | [Changelog](CHANGELOG.md) | Release notes and upgrade steps |
 | [Security policy](SECURITY.md) | How to report a vulnerability privately |
 | [Contributing](CONTRIBUTING.md) | Development setup, checks, and pull request guidelines |
@@ -218,6 +224,7 @@ What Ferrowarden is designed to do, and where it stops:
 - The agent key is accepted only by the proxy endpoints. It does not authenticate to the vault, and each key's policy is default-deny: it lists the credentials and HTTP methods the key may use.
 - Each credential is bound to the hosts in its vault item's URIs (with the KV backend, the `ferrowarden_uris` of the secret); a request that would send it to another host is refused.
 - Outbound targets are checked at DNS-resolution time: the vault endpoint is always refused, and private/internal addresses (including cloud metadata) are refused unless listed in `allowed_targets`.
+- Over SSH, the agent never holds the SSH key or a secret: commands run only by the operator's default-deny rules, every write waits for a person's yes, and no command gets inside Ferrowarden or its vault ([docs/ssh-security.md](docs/ssh-security.md)).
 - The admin key is enforced environment-only (minimum 32 characters); it cannot be set in a config file.
 - Every security-relevant action of the running server is recorded as a structured security event (credential names, not values; failed authentication included; enrolling an approver or a local account with the `ferrowarden` command line is not an event) and can be shipped to stdout, a rotating file or syslog ([docs/events.md](docs/events.md)).
 - Every secret value used in a request (passwords, notes, hidden and text fields, card numbers) is scrubbed from the response body and headers (raw, JSON-escaped, URL-encoded and base64 forms), followed by common credential patterns. Error messages are fixed text and carry no value. Usernames, TOTP codes, boolean fields and values shorter than 4 characters are not matched by value ([docs/security.md](docs/security.md)).

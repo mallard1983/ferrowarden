@@ -142,7 +142,7 @@ curl https://<ferrowarden-host>:3000/v1/admin/keys \
   --cacert certs/server.crt
 ```
 
-Token values are never returned: only the ID, name, creation time and policy (`credentials`, `methods`, `approval`, `create` and `rotate`).
+Token values are never returned: only the ID, name, creation time, policy (`credentials`, `methods`, `approval`, `create` and `rotate`) and `policy_version`. Send `policy_version` back as `base` in a `PATCH` to make the save fail with `409` `policy_changed` if the policy was changed in the meantime.
 
 ### Using the admin UI instead
 
@@ -297,7 +297,7 @@ NEW_KEY="NewKeyHere"
 curl -s https://<ferrowarden-host>:3000/v1/admin/status \
   -H "X-Admin-Key: $NEW_KEY" \
   --cacert certs/server.crt
-# Should return: {"locked":false,"vault_backend":"native","credential_count":N,"agent_key_count":N}
+# Should return the status, not 401: {"locked":false,"vault_backend":"native",...} (see "Admin status" below)
 ```
 
 **5. Update any scripts or automation** that use the old admin key.
@@ -454,16 +454,19 @@ curl https://<ferrowarden-host>:3000/v1/admin/status \
   "credential_count": 12,
   "agent_key_count": 2,
   "managed_collection": { "configured": false, "usable": false },
+  "cards_enabled": false,
   "stores_unconfirmed": [],
+  "journal": { "on": true, "failing": false },
+  "archive": { "on": false },
   "ssh_targets_disabled": []
 }
 ```
 
-`ssh_targets_disabled` lists the SSH targets this version loaded disabled (see [after an upgrade](#ssh-targets-this-version-refuses-to-use)); it is `[]` normally. `managed_collection` says whether agents can create credentials ([managed-credentials.md](managed-credentials.md)): with a collection set it has its `name`, `id` and `usable`, or the `reason` it cannot be written to. `stores_unconfirmed` is normally empty; see the next section.
+`ssh_targets_disabled` lists the SSH targets this version loaded disabled (see [after an upgrade](#ssh-targets-this-version-refuses-to-use)); it is `[]` normally. `managed_collection` says whether agents can create credentials ([managed-credentials.md](managed-credentials.md)): with a collection set it has its `name`, `id` and `usable`, or the `reason` it cannot be written to. `stores_unconfirmed` is normally empty; see the next section. `cards_enabled` is `vault.allow_cards`. `journal` and `archive` are the status of the [audit journal](events.md#the-audit-journal) and the [audit archive](audit-archive.md), shown shortened above. With the KV backend there is also a `kv` object, with the mount and how long the token has left.
 
 ### A save that is not confirmed on disk
 
-Ferrowarden saves a store (the agent keys, the approvers, the local accounts, the SSH targets, the reminders' date, the KV id key) by writing a temporary file, renaming it over the store and, on Unix, syncing its directory and each directory above it on the same device (it stops where the device number changes; a bind mount of a directory from the same device as its parent does not stop it, so the directories above it must be readable too), so that the rename (and any directory the save made) survives a power failure. The start syncs the directory of every store it uses (the local accounts only with the admin UI and `ui.local_accounts` on), and refuses one it cannot open or sync. It takes the lock of each store it uses while it does (the local accounts only with `ui.local_accounts` on), so an `approver` or `ui-account` command that is saving at that moment finishes first and its change is synced too; a change such a command makes after the start is its own to confirm, and the command warns when its sync fails. If the disk starts failing **while the server runs**, only that last sync may fail. The change is then in effect (a revoked key is revoked now, in memory and in the file), so the save is not reported as an error, but after a power failure the **previous version of the file may come back**: a revoked agent key returning is the case that matters.
+Ferrowarden saves a store (the agent keys, the approvers, the local accounts, the SSH targets, the paths `write-file` has written (`ssh_written.json`), the reminders' date, the KV id key) by writing a temporary file, renaming it over the store and, on Unix, syncing its directory and each directory above it on the same device (it stops where the device number changes; a bind mount of a directory from the same device as its parent does not stop it, so the directories above it must be readable too), so that the rename (and any directory the save made) survives a power failure. The start syncs the directory of every store it uses (the local accounts only with the admin UI and `ui.local_accounts` on), and refuses one it cannot open or sync. It takes the lock of each store it uses while it does (the local accounts only with `ui.local_accounts` on), so an `approver` or `ui-account` command that is saving at that moment finishes first and its change is synced too; a change such a command makes after the start is its own to confirm, and the command warns when its sync fails. If the disk starts failing **while the server runs**, only that last sync may fail. The change is then in effect (a revoked key is revoked now, in memory and in the file), so the save is not reported as an error, but after a power failure the **previous version of the file may come back**: a revoked agent key returning is the case that matters.
 
 You are told in four places:
 
@@ -511,6 +514,26 @@ curl -X POST https://<ferrowarden-host>:3000/v1/admin/notify/test \
 ```
 
 The admin UI status page shows the same test as a button, with the enabled senders, the categories and the counters (sent, failed, suppressed, dropped). Notifications are best effort and rate limited; they do not replace shipping the [events](events.md) to a persistent sink. Setup, what a notification contains, and limits are in [notifications.md](notifications.md).
+
+---
+
+## Upgrading
+
+[Back up](#backup-and-recovery) first. Then check out the release tag ([verify it](verifying-releases.md#1-the-tag-is-signed-by-the-maintainer) first), and rebuild and restart:
+
+```sh
+git fetch --tags
+git checkout vX.Y.Z
+docker compose up -d --build
+```
+
+(`git pull` instead of the checkout follows the branch rather than a release.)
+
+- **Read the Upgrading notes of the release, and of each release you skip.** They are in [release-notes/](release-notes/), for example [0.6.0](release-notes/v0.6.0.md#upgrading-from-050). Some releases need a change to the configuration before the new version will start.
+- **With SSH targets, [upgrade the host programs](ssh-guide.md#upgrade-the-host-programs) with Ferrowarden.**
+- **Afterwards, check [the status](#admin-status):** the vault is unlocked, and `ssh_targets_disabled` is empty ([why a target is disabled](#ssh-targets-this-version-refuses-to-use)).
+
+With the KV backend, run the commands from `examples/kv` ([deploy-kv.md](deploy-kv.md#upgrading)).
 
 ---
 
@@ -656,7 +679,7 @@ The optional UI is described in [admin-ui.md](admin-ui.md). Common problems:
 
 - **"HTTPS is required" instead of the sign-in form** — the request did not arrive over HTTPS. Serve the UI behind a TLS proxy that sends `X-Forwarded-Proto: https` and list the proxy in `trusted_proxies`, enable Ferrowarden's own TLS, or (local testing only) set `ui.insecure_http`.
 - **"Too many attempts"** — the per-IP (5 failures) or global (10 failures) lockout is active for 15 minutes. Behind a proxy, check `trusted_proxies`: without it every client looks like the proxy. Restarting Ferrowarden clears the lockouts.
-- **"Ferrowarden could not complete the sign-in with Vaultwarden"** — the account email is unknown (Ferrowarden could not reach Vaultwarden to read it), Vaultwarden is unreachable at `vault.url`, or its certificate is not trusted. Check `docker compose exec ferrowarden ls -l /ca-public` shows `ca.crt` (run `docker compose up -d` so the `internal-certs` one-shot populates `internal-ca-public`), and set `FERROWARDEN_LOG_LEVEL=ferrowarden=debug` to see Vaultwarden's own message in the log.
+- **"Ferrowarden could not complete the sign-in with Vaultwarden"** — the account email is unknown (Ferrowarden could not reach Vaultwarden to read it), Vaultwarden is unreachable at `vault.url`, or its certificate is not trusted. Check that `docker compose cp ferrowarden:/ca-public/ca.crt ./published-ca.crt` copies the file out (if it is missing, run `docker compose up -d` so the `internal-certs` one-shot populates `internal-ca-public`), and set `FERROWARDEN_LOG_LEVEL=ferrowarden=debug` to see Vaultwarden's own message in the log.
 - **"Request rejected"** — a CSRF or same-origin check failed, for example because the proxy rewrites `Host` without sending `X-Forwarded-Host`, or the page was open for over 15 minutes before submitting.
 - **"This account requires a second factor that the admin UI cannot complete"** — the account's only second factors are WebAuthn, Duo or a recovery code. Add an authenticator app, email or YubiKey in the web vault.
 

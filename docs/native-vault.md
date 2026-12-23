@@ -54,12 +54,12 @@ Starting 0.3.0 with `vault.backend = "bw-serve"` set fails with an error that po
 3. **Unlock.** The master password goes through the account's KDF (PBKDF2 or Argon2id, with the same bounds as the admin UI: a hostile server cannot make Ferrowarden burn minutes of CPU or gigabytes of memory), on a blocking thread. HKDF-Expand stretches the master key into an `enc` and a `mac` key, which decrypt the **user key** (`profile.key`). The user key decrypts the **RSA private key**, which unwraps each **organisation key**. The master password and master key are wiped as soon as the user key exists; they are not kept.
 4. **Metadata.** For each login or secure note, Ferrowarden decrypts only what the credential map needs: the name, the URIs (and their match types), custom field names and kinds, and the values of the [reserved fields](#reserved-custom-fields): `ferrowarden_uris`, `ferrowarden_approval`, `ferrowarden_approval_max_minutes`, `ferrowarden_rotate_days`, `ferrowarden_rotate_date` and the rotation record `ferrowarden_rotation` (whose texts are ciphertexts of passwords, not passwords). Which secrets exist (password, username, TOTP, notes) is read from the presence of the ciphertext, not from decrypting it.
 5. **Values on demand.** When a request needs a secret, Ferrowarden decrypts that one value into a `Zeroizing<String>`, substitutes it, and drops (wipes) it. TOTP codes are computed from the stored secret at that moment. There is no "fetch the whole item and wipe the rest" step.
-6. **Refresh.** On every refresh tick: log in again if the token is about to expire, ask `GET /api/accounts/revision-date`, and fetch the full vault only when the revision changed (plus a periodic safety sync every ten ticks, at least every five minutes). If Vaultwarden is unreachable, Ferrowarden keeps serving the copy in memory and emits the usual `vault_sync` failure event.
+6. **Refresh.** On every refresh tick: log in again if the token is about to expire, ask `GET /api/accounts/revision-date`, and fetch the full vault only when the revision changed (plus a periodic safety sync every ten ticks, never more often than every five minutes). If Vaultwarden is unreachable, Ferrowarden keeps serving the copy in memory and emits the usual `vault_sync` failure event.
 7. **Lock.** A changed user key (`profile.key`) or `securityStamp` means the password was changed or the keys rotated: the keys in memory no longer match the account, so the vault locks (cause `vault_key_changed` or `security_stamp_changed`), dropping every key and the credential map; in file mode Ferrowarden then unlocks again from the password file.
 
 ## Reserved custom fields
 
-Ten custom field names are Ferrowarden's own. None is offered as a field: a placeholder cannot name them, and they are not in the credential listing. `ferrowarden_uris` and `ferrowarden_created_by` are matched by their exact lower-case name (a field spelled `Ferrowarden_URIs` is an ordinary field and binds nothing: no override); the other eight are matched trimmed and in any letter case. The code is the list: `is_reserved_key` in `src/vault/kv/map.rs` and the field loop in `src/vault/native/cipher.rs`.
+Ten custom field names are Ferrowarden's own. None is offered as a field: a placeholder cannot name them, and they are not in the credential listing. `ferrowarden_uris` and `ferrowarden_created_by` are matched by their exact lower-case name (a field spelled `Ferrowarden_URIs` is an ordinary field and binds nothing: no override); the other eight are matched trimmed and in any letter case. The code is the list: `is_reserved_field_name` in `src/vault/model.rs` and the field loop in `src/vault/native/cipher.rs`.
 
 | Field | Value | Effect |
 |---|---|---|
@@ -269,6 +269,7 @@ Ferrowarden is licensed under FSL-1.1-ALv2. The native backend is **implemented 
 | `aes` 0.9, `cbc` 0.2 | AES-256-CBC |
 | `hmac` 0.13, `sha2` 0.11, `sha1` 0.11 | MAC, HKDF, OAEP, TOTP |
 | `hkdf` 0.13 | HKDF-Expand |
+| `pbkdf2` 0.13, `argon2` 0.6 | The master key (PBKDF2-HMAC-SHA-256 or Argon2id, as the account's KDF says) |
 | `rsa` 0.10 | RSA-OAEP (0.10 or later: earlier releases carry RUSTSEC-2023-0071, the Marvin timing side channel, according to the RustSec database; `cargo audit` checks the locked version) |
 | `libc` 0.2 (Linux) | `PR_SET_DUMPABLE`, `RLIMIT_CORE` |
 

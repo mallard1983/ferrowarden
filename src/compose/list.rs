@@ -422,6 +422,7 @@ pub(crate) fn load_all(dir: &OwnedFd) -> Result<Vec<Stored>, ()> {
     let mut out = Vec::new();
     for name in &names {
         if is_temp_name(name) {
+            // data-inventory: compose-helper-list, read-helper-list
             unlinkat(dir.as_raw_fd(), name);
             continue;
         }

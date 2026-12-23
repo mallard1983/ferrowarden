@@ -154,6 +154,7 @@ pub(crate) fn prune(dir: &OwnedFd, now: u64) {
         }
         if let Some(expires) = parse_entry(&bytes) {
             if expires.saturating_add(KEEP_AFTER_EXPIRY) < now {
+                // data-inventory: helper-state-spent
                 unlinkat(dir.as_raw_fd(), name);
             }
         }
@@ -167,6 +168,7 @@ pub(crate) fn spend(dir: &OwnedFd, id: &[u8; 16], expires: u64) -> Result<(), Sp
     let fd = match openat(
         dir.as_raw_fd(),
         &name,
+        // data-inventory: helper-state-spent
         libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW,
         0o600,
     ) {

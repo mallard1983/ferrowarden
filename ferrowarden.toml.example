@@ -466,6 +466,36 @@ tls_key_file = "/run/certs/server.key"
 # notify    = "compatible"  # Gotify, ntfy, webhook
 # syslog    = "compatible"  # syslog over TLS
 # archive   = "compatible"  # the audit archive's S3-compatible store
+# ssh       = "compatible"  # SSH connections to targets
+
+
+# ── SSH targets ─────────────────────────────────────────────────────────────
+#
+# The hosts agents can run commands on (docs/ssh-guide.md). Targets are made
+# with the admin API, or defined here as [[ssh.targets]] for a deployment from
+# code. A target defined here is read at start and changed only in this file.
+# The file settings below default to the directory of keys_file.
+# Environment: FERROWARDEN_SSH__TARGETS_FILE, FERROWARDEN_SSH__INSTALL_KEY_FILE,
+# FERROWARDEN_SSH__WRITTEN_FILE.
+#
+# [ssh]
+# targets_file = "/data/ssh_targets.json"     # targets made with the admin API
+# install_key_file = "/run/secrets/install_key.pk8"  # ML-DSA-87 key (PKCS#8 DER) that signs write-file tickets.
+#                                             # A configured file must exist; unset, install_key.pk8 is made
+#                                             # beside keys_file at the first start
+# written_file = "/data/ssh_written.json"     # the paths write-file has written; do not delete
+#
+# [[ssh.targets]]                             # all fields: docs/api-reference.md, "SSH targets"
+# name      = "docker1-ro"
+# host      = "docker1.lab"
+# user      = "agent-ro"                      # never root
+# key       = "docker1_ssh_ro"                # the vault item that holds the SSH key
+# host_keys = ["ssh-ed25519 AAAA... docker1"]
+# # port = 22
+#
+# [[ssh.targets.rules]]                       # without a rule, a target allows no command
+# allow = "ls -l /opt/stacks"
+# kind  = "read"
 
 
 # ── Logging ──────────────────────────────────────────────────────────────────

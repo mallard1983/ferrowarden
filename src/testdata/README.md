@@ -5,7 +5,7 @@
 | `healthcheck-server.crt` / `.key` | Self-signed certificate and key for the `ferrowarden healthcheck` certificate-pinning tests. |
 | `healthcheck-other.crt` | A different self-signed certificate: pinning must reject it. |
 | `tls-test-ca.crt` | A throwaway test CA. **Its private key was not kept.** |
-| `tls-test-server.crt` / `.key` | A server certificate for `127.0.0.1` / `localhost` (EC P-256, `CA:FALSE`, `serverAuth`) signed by `tls-test-ca.crt`. Used by the metrics-listener TLS tests with **full certificate verification** against the test CA. |
+| `tls-test-server.crt` / `.key` | A server certificate for `127.0.0.1` / `localhost` (EC P-256, `CA:FALSE`, `serverAuth`) signed by `tls-test-ca.crt`. Used by the metrics-listener TLS tests (`src/tests.rs`) and the KV backend's mock store (`src/vault/kv/tests/mock.rs`), with **full certificate verification** against the test CA. |
 | `tls-test-other-ca.crt` | An unrelated CA (private key not kept): a client that trusts only it must refuse the server. |
 
 Tests never disable certificate verification. To regenerate the TLS fixtures (valid for 100 years):

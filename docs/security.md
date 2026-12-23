@@ -296,8 +296,8 @@ The Ferrowarden image is a static binary on `scratch`, run as UID 999 with a rea
 - **Decrypted vault:** never. Sync decrypts names, URIs and the reserved metadata fields, and nothing else. No item is ever decrypted as a whole: a secret value is decrypted only when a forward uses it, or, for a rotation's pending value, when a commit or abort checks that it is readable.
 - **A secret on the wire:** a stored secret's plaintext leaves the process only inside the outbound request that uses it. Toward Vaultwarden everything is ciphertext, a generated or rotated password included.
 - **Whole items:** sync fetches every item, and a rotation's start, commit and abort fetch one and write it back, all as ciphertext. No whole item is decrypted.
-- **Extra attack surface:** one Rust module (about 3,400 lines of production code, counted with `wc -l` over the `.rs` files of `src/vault/native/` other than the test files; the test files are about 6,700 lines more) and RustCrypto crates. No Bitwarden CLI, no Node.js, no npm dependency tree.
-- **Containers:** Vaultwarden and Ferrowarden (and the one-shot `internal-certs`, which only makes certificates).
+- **Extra attack surface:** one Rust module (about 3,600 lines of production code, counted with `wc -l` over the `.rs` files of `src/vault/native/` other than the test files; the test files are about 7,700 lines more) and RustCrypto crates. No Bitwarden CLI, no Node.js, no npm dependency tree.
+- **Containers:** Vaultwarden, Ferrowarden and `traefik`, the TLS terminator in front of Vaultwarden ([tls.md](tls.md#the-terminator-in-front-of-vaultwarden)), and the one-shot `internal-certs`, which only makes certificates.
 
 The cost is that the tests no longer have an independent reference implementation, the Bitwarden CLI, to compare Ferrowarden with. [native-vault.md](native-vault.md#how-formats-are-verified) lists what replaces it: known-answer vectors, a capture from a real web vault, fail-closed exclusion counts and two Vaultwarden versions in CI.
 
@@ -480,6 +480,8 @@ Events carry the client IP and a request ID that is also returned in the `X-Requ
 Credential values, agent tokens and their hashes, the admin key, the master password and the API prefix are never recorded, and a failed-authentication event does not contain the presented key. Agent-supplied strings are truncated and JSON-escaped, so they cannot forge log lines. `scripts/check-no-secrets.sh` (run in CI) fails the build if any seeded secret shows up in the container logs or the event file.
 
 Events are written to stdout (default), optionally a rotating file and syslog (UDP, TCP or TLS), and to an in-memory ring buffer (default 1000 events) behind `GET /v1/admin/audit`. Logging never blocks or fails a request; if the sink queue overflows, events are dropped for the sinks and an `events_dropped` event reports the count.
+
+**The audit journal.** The audit-critical changes do not depend on the event stream. Each is recorded in the [audit journal](events.md#the-audit-journal), a local append-only file with a SHA-384 hash chain, written and synced before the change is answered; every use of a credential, expiry and sign-in is recorded there too. When the journal cannot be written, a change that grants or widens access is refused (`503` `journal_unavailable`) and nothing changes; a change that only takes access away is made anyway. With `audit.s3` set, each complete segment is encrypted and sent to an S3-compatible store and kept there under Object Lock (compliance mode), so nobody can delete it or shorten its retention before the date passes ([audit-archive.md](audit-archive.md)).
 
 **Recommendation:** ship the events to a persistent sink (Loki, Wazuh, a file, syslog) so the trail survives a restart, and alert on repeated `agent_auth` failures, any `credential_host_not_allowed` or `target_blocked` forward, and `admin_auth` failures.
 

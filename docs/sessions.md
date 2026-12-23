@@ -275,7 +275,7 @@ Events carry the session **name** and outcomes, never a value. See [events.md](e
 | `session_capture` | One per `capture` entry: key, name, target host, `success` or `failure`, and on failure the status (`details.status`, reason `capture_failed`). |
 | `session_use` | One per forward that used a session: key, names, host, outcome. Also on `unknown_session` and `session_host_not_allowed`. |
 | `session_expire` | A session whose lifetime ran out was removed. |
-| `session_delete` | A session removed by the agent, a key revoke, a policy change or the vault locking, with the `cause`. |
+| `session_delete` | A session removed by the agent, a key revoke, a policy change, the vault locking or a changed source credential, with the `cause`. |
 
 The `forward` event also lists the session names in `ferrowarden.sessions`, apart from the vault credentials in `ferrowarden.credentials`.
 

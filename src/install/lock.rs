@@ -64,6 +64,7 @@ fn flock_until(
     let fd = openat(
         dirfd.as_raw_fd(),
         name,
+        // data-inventory: install-protected-lock, helper-state-lock
         libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW,
         0o600,
     )

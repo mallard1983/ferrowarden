@@ -598,6 +598,7 @@ pub fn run(cfg: &Config, extra_args: usize, input: RawFd) -> Result<(), Refusal>
     // could not be made leaves the file untouched. The directory is made
     // when it is missing (a host installed before the record existed); one
     // that is there but not root-only is not trusted.
+    // data-inventory: install-written
     let written_dir = fs.open_private_dir(&cfg.written_dir, true).map_err(|e| {
         Refusal(match e {
             fsx::DirError::Unsafe => reason::HOST_NOT_PREPARED,
@@ -614,6 +615,7 @@ pub fn run(cfg: &Config, extra_args: usize, input: RawFd) -> Result<(), Refusal>
     .or_else(|()| refuse(reason::WRITE_FAILED))?;
 
     // 12. The write.
+    // data-inventory: install-file
     fs.install(&ticket.path, &input.content, gid, mode, &mut |_| Ok(()))
         .map_err(Refusal)
 }

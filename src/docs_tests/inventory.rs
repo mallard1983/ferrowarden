@@ -3,7 +3,9 @@
 //!
 //! * Every place in the production sources that writes to, creates, renames,
 //!   removes or changes the mode of something on the filesystem must have a
-//!   `// data-inventory: <id>` comment within the three lines above it.
+//!   `// data-inventory: <id>` comment within the three lines above it. That
+//!   includes the raw system calls of the root helpers (`libc::renameat`, an
+//!   `openat` with `O_CREAT`, ...): see [`WRITE_CALLS`].
 //! * Every id used in such a comment must appear in the "Inventory id" column
 //!   of a table in `docs/data-inventory.md`.
 //! * Every id in that column must be used by a comment in the code.
@@ -40,7 +42,19 @@ const HOW_TO_FIX: &str = "a new file write needs a row in docs/data-inventory.md
      \"Inventory id\" column) and a `// data-inventory: <id>` comment within the three lines above it";
 
 /// Calls of the standard library (and tokio's mirror of it) that change the
-/// filesystem. Matched on the blanked text.
+/// filesystem, and the raw system calls the root helpers on SSH targets use
+/// instead (through `libc`). Matched on the blanked text.
+///
+/// A raw `open` or `openat` is a write when its flags create, truncate or open
+/// for writing, so the flag is what is matched (`O_CREAT`, `O_TRUNC`,
+/// `O_TMPFILE`, `O_WRONLY`, `O_RDWR`, `O_APPEND`), wherever it is written: the
+/// line with the flag needs the tag. An `openat` with `O_RDONLY` alone is a
+/// read and is not matched. Not matched either: `libc::write` on a file
+/// descriptor (the open that made it writable is), and mounts (`mount`,
+/// `umount2`, `pivot_root`, `move_mount`), which change a mount namespace and
+/// no file: the read helper makes them in a namespace only its call sees.
+/// The root helpers' `open_private_dir(dir, true)` makes the directory when it
+/// is missing and is matched; with `false` it only opens one.
 const WRITE_CALLS: &str = r"(?x)
     \bfs::(?:write|rename|copy|create_dir|create_dir_all|remove_file|remove_dir|remove_dir_all
         |set_permissions|hard_link|symlink|soft_link|symlink_file|symlink_dir|set_times)\s*\(
@@ -49,6 +63,13 @@ const WRITE_CALLS: &str = r"(?x)
   | \.\s*(?:set_permissions|set_len|set_modified|set_times|persist|persist_noclobber)\s*\(
   | \btempfile::
   | \bNamedTempFile\b
+  | \blibc::(?:mkdir|mkdirat|mkfifo|mkfifoat|mknod|mknodat|rename|renameat|renameat2|unlink|unlinkat
+        |rmdir|chmod|fchmod|fchmodat|chown|fchown|fchownat|lchown|link|linkat|symlink|symlinkat
+        |truncate|ftruncate|setxattr|fsetxattr|lsetxattr|removexattr|fremovexattr|lremovexattr
+        |creat|utimensat|futimens)\s*\(
+  | \bSYS_(?:renameat2|fchmodat2)\b
+  | \bO_(?:CREAT|TRUNC|TMPFILE|WRONLY|RDWR|APPEND)\b
+  | \bopen_private_dir\s*\(.*,\s*true\s*\)
 ";
 
 /// The project's own functions that write a file. Each call is a place where
@@ -63,6 +84,10 @@ const WRITE_HELPERS: &[&str] = &[
     "remove_if_exists",
     "set_modes",
     "make_mount_point",
+    // The root helpers' (`src/install/fsx.rs`): `Fs::install` writes a file
+    // as root, `unlinkat` removes one.
+    "install",
+    "unlinkat",
 ];
 
 /// Names that are writes when imported bare (`use std::fs::write;`).
@@ -633,6 +658,15 @@ fn the_write_calls_are_all_seen() {
         "crate::keys::write_atomic(p, d)",
         "write_private(&tmp, data)",
         "remove_if_exists(&p)",
+        "libc::renameat(d, a, d, b)",
+        "unsafe { libc::fchmod(fd, 0o600) }",
+        "libc::mkdirat(d, c, 0o700)",
+        "libc::symlinkat(t, d, n)",
+        "openat(d, n, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL, 0o600)",
+        "fsx::openat(d, n, libc::O_RDWR, 0)",
+        "fs.open_private_dir(&p, true)",
+        "fs.install(&p, &c, gid, mode, &mut |_| Ok(()))",
+        "unlinkat(d, &temp)",
     ] {
         let code = format!("fn f() {{\n    let _ = {call};\n}}\n");
         assert_eq!(problems_of(&code).len(), 1, "{call} was not seen");
@@ -641,7 +675,7 @@ fn the_write_calls_are_all_seen() {
 
 #[test]
 fn reads_and_definitions_are_not_writes() {
-    let code = "fn write_atomic(p: &Path) {}\npub fn set_modes(x: u8) {}\nfn f() {\n    let _ = std::fs::read(p);\n    let _ = std::fs::File::open(p);\n    let _ = std::fs::read_to_string(p);\n    let _ = std::fs::metadata(p);\n    let _ = my::fs::writer(p);\n}\n";
+    let code = "fn write_atomic(p: &Path) {}\npub fn set_modes(x: u8) {}\nfn f() {\n    let _ = std::fs::read(p);\n    let _ = std::fs::File::open(p);\n    let _ = std::fs::read_to_string(p);\n    let _ = std::fs::metadata(p);\n    let _ = my::fs::writer(p);\n    let _ = libc::openat(d, n, libc::O_RDONLY | libc::O_CLOEXEC);\n    let _ = fs.open_private_dir(&p, false);\n    let _ = libc::write(fd, b, n);\n}\n";
     assert!(problems_of(code).is_empty(), "{:?}", problems_of(code));
 }
 

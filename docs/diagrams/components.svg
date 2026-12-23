@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<svg viewBox="0 0 960 724" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="components-title components-desc" id="components-root">
+<svg viewBox="0 0 960 904" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="components-title components-desc" id="components-root">
 <title id="components-title">Ferrowarden components and trust boundaries</title>
-<desc id="components-desc">Which part holds which secret: the agent side holds an agent key, people hold the admin key, master password and TOTP secrets, Ferrowarden holds keys in memory, and the values a request names for as long as it runs, and the vault, target services, notifiers, event sinks and Prometheus each receive only what their connection carries.</desc>
+<desc id="components-desc">Which part holds which secret: the agent side holds an agent key, people hold the admin key, master password and TOTP secrets, Ferrowarden holds keys in memory, and the values a request names for as long as it runs, and the vault, target services, notifiers, event sinks and Prometheus each receive only what their connection carries. An SSH target host gets, over SSH, the run or file a rule allows and the values it uses; its forced command ferrowarden-exec checks and confines the run, and its root helpers each take a signed ticket.</desc>
 <defs>
       <style>#components-root { --color-paper: #F6F8F9;
       --color-ink: #17212B;
@@ -30,6 +30,9 @@
 <rect x="280" y="80" width="464" height="588" rx="8" fill="#a85a2e" stroke="#a85a2e" stroke-width="1" stroke-dasharray="4,4" fill-opacity="0.03" stroke-opacity="0.55"/>
 <rect x="292" y="74" width="192" height="12" rx="2" fill="#F6F8F9"/>
 <text x="388.0" y="83" fill="#A85A2E" font-size="8" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.14em">FERROWARDEN · ONE TRUST DOMAIN</text>
+<rect x="336" y="712" width="472" height="128" rx="8" fill="#17212b" stroke="#17212b" stroke-width="1" fill-opacity="0.02" stroke-opacity="0.14"/>
+<rect x="348" y="706" width="104" height="12" rx="2" fill="#F6F8F9"/>
+<text x="400.0" y="715" fill="#526D7B" font-size="8" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.14em">SSH TARGET HOST</text>
 <!-- connectors -->
 <path d="M 216,136 L 304,136" fill="none" stroke="#3D5967" stroke-width="1.2" marker-end="url(#components-arrow)"/>
 <path d="M 216,216 L 336,216 Q 344,216 344,208 L 344,184" fill="none" stroke="#3D5967" stroke-width="1.2" marker-end="url(#components-arrow)"/>
@@ -39,7 +42,7 @@
 <path d="M 216,604 L 304,604" fill="none" stroke="#3D5967" stroke-width="1.2" marker-end="url(#components-arrow)"/>
 <path d="M 464,152 L 592,152 Q 600,152 600,160 L 600,288" fill="none" stroke="#3D5967" stroke-width="1.2"/>
 <path d="M 464,376 L 536,376" fill="none" stroke="#3D5967" stroke-width="1.2"/>
-<path d="M 384,568 L 384,528 Q 384,520 392,520 L 620,520 Q 628,520 628,512 L 628,464" fill="none" stroke="#3D5967" stroke-width="1.2"/>
+<path d="M 384,568 L 384,528 Q 384,520 392,520 L 564,520 Q 572,520 572,512 L 572,464" fill="none" stroke="#3D5967" stroke-width="1.2"/>
 <path d="M 464,124 L 800,124" fill="none" stroke="#3D5967" stroke-width="1.2" marker-end="url(#components-arrow)"/>
 <path d="M 680,288 L 680,180 Q 680,172 688,172 L 800,172" fill="none" stroke="#3D5967" stroke-width="1.2" marker-end="url(#components-arrow)"/>
 <path d="M 720,316 L 800,316" fill="none" stroke="#2B5C7E" stroke-width="1.2" marker-end="url(#components-arrow-link)"/>
@@ -47,7 +50,9 @@
 <path d="M 720,428 L 800,428" fill="none" stroke="#3D5967" stroke-width="1.2" marker-end="url(#components-arrow)"/>
 <path d="M 936,440 L 940,440 Q 948,440 948,432 L 948,56 Q 948,48 940,48 L 136,48 Q 128,48 128,56 L 128,104" fill="none" stroke="#3D5967" stroke-width="1" stroke-dasharray="5,4" marker-end="url(#components-arrow-open)"/>
 <path d="M 720,452 L 756,452 Q 764,452 764,460 L 764,584 Q 764,592 772,592 L 800,592" fill="none" stroke="#3D5967" stroke-width="1.2" marker-end="url(#components-arrow)"/>
-<path d="M 664,464 L 664,552" fill="none" stroke="#3D5967" stroke-width="1.2" marker-end="url(#components-arrow)"/>
+<path d="M 612,464 L 612,536" fill="none" stroke="#3D5967" stroke-width="1.2" marker-end="url(#components-arrow)"/>
+<path d="M 704,464 L 704,728" fill="none" stroke="#2B5C7E" stroke-width="1.2" marker-end="url(#components-arrow-link)"/>
+<path d="M 616,776 L 560,776" fill="none" stroke="#3D5967" stroke-width="1.2" marker-end="url(#components-arrow)"/>
 <!-- connector labels -->
 <rect x="222" y="117" width="76" height="14" rx="2" fill="#F6F8F9"/>
 <text x="260" y="127.2" fill="#3D5967" font-size="9" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.06em">NAME + CODE</text>
@@ -75,6 +80,10 @@
 <text x="540" y="51.1" fill="#3D5967" font-size="9" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.06em">PUSH MESSAGE</text>
 <rect x="768" y="517" width="44" height="14" rx="2" fill="#F6F8F9"/>
 <text x="772" y="527.1" fill="#3D5967" font-size="9" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="start" letter-spacing="0.06em">EVENTS</text>
+<rect x="664" y="683" width="80" height="14" rx="2" fill="#F6F8F9"/>
+<text x="704" y="693.1" fill="#2B5C7E" font-size="9" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.06em">SSH, VALUES</text>
+<rect x="566" y="757" width="44" height="14" rx="2" fill="#F6F8F9"/>
+<text x="588" y="767.1" fill="#3D5967" font-size="9" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.06em">TICKET</text>
 <!-- nodes -->
 <rect x="40" y="104" width="176" height="64" rx="6" fill="#F6F8F9"/>
 <rect x="40" y="104" width="176" height="64" rx="6" fill="#3d5967" stroke="#526D7B" stroke-width="1" fill-opacity="0.1"/>
@@ -133,20 +142,23 @@
 <rect x="536" y="288" width="184" height="176" rx="6" fill="#ffffff" stroke="#17212B" stroke-width="1"/>
 <rect x="544" y="296" width="28" height="13" rx="2" fill="none" stroke="#17212b" stroke-width="0.8" stroke-opacity="0.4"/>
 <text x="558.0" y="305.5" fill="#17212B" font-size="8" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.08em">RAM</text>
-<text x="628.0" y="352.9" fill="#17212B" font-size="13" font-weight="600" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">In memory</text>
-<text x="628.0" y="367.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">vault keys</text>
-<text x="628.0" y="381.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">credential map</text>
-<text x="628.0" y="395.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">values a request names</text>
-<text x="628.0" y="409.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">captured sessions</text>
-<text x="628.0" y="423.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">approvals</text>
-<rect x="536" y="552" width="184" height="96" rx="6" fill="#F6F8F9"/>
-<rect x="536" y="552" width="184" height="96" rx="6" fill="#17212b" stroke="#3D5967" stroke-width="1" fill-opacity="0.05"/>
-<rect x="544" y="560" width="32" height="13" rx="2" fill="none" stroke="#3d5967" stroke-width="0.8" stroke-opacity="0.5"/>
-<text x="560.0" y="569.5" fill="#3D5967" font-size="8" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.08em">DISK</text>
-<text x="628.0" y="590.9" fill="#17212B" font-size="13" font-weight="600" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">Data volume</text>
-<text x="628.0" y="605.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">agent key hashes</text>
-<text x="628.0" y="619.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">approver, account</text>
-<text x="628.0" y="633.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">secrets; event file</text>
+<text x="628.0" y="345.9" fill="#17212B" font-size="13" font-weight="600" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">In memory</text>
+<text x="628.0" y="360.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">vault keys</text>
+<text x="628.0" y="374.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">credential map</text>
+<text x="628.0" y="388.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">values a request names</text>
+<text x="628.0" y="402.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">captured sessions</text>
+<text x="628.0" y="416.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">approvals</text>
+<text x="628.0" y="430.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">SSH key, during a run</text>
+<rect x="536" y="536" width="152" height="120" rx="6" fill="#F6F8F9"/>
+<rect x="536" y="536" width="152" height="120" rx="6" fill="#17212b" stroke="#3D5967" stroke-width="1" fill-opacity="0.05"/>
+<rect x="544" y="544" width="32" height="13" rx="2" fill="none" stroke="#3d5967" stroke-width="0.8" stroke-opacity="0.5"/>
+<text x="560.0" y="553.5" fill="#3D5967" font-size="8" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.08em">DISK</text>
+<text x="612.0" y="574.9" fill="#17212B" font-size="13" font-weight="600" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">Data volume</text>
+<text x="612.0" y="589.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">agent key hashes</text>
+<text x="612.0" y="603.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">approver, account</text>
+<text x="612.0" y="617.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">secrets; install key</text>
+<text x="612.0" y="631.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">SSH targets; audit</text>
+<text x="612.0" y="645.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">journal; event file</text>
 <rect x="800" y="104" width="136" height="104" rx="6" fill="#F6F8F9"/>
 <rect x="800" y="104" width="136" height="104" rx="6" fill="#17212b" stroke="#3D5967" stroke-width="1" fill-opacity="0.05"/>
 <rect x="808" y="112" width="40" height="13" rx="2" fill="none" stroke="#3d5967" stroke-width="0.8" stroke-opacity="0.5"/>
@@ -176,20 +188,35 @@
 <text x="868.0" y="589.9" fill="#17212B" font-size="13" font-weight="600" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">Event sinks</text>
 <text x="868.0" y="604.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">stdout, file,</text>
 <text x="868.0" y="618.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">syslog: no values</text>
-<line x1="40" y1="684" x2="920" y2="684" stroke="#17212b" stroke-width="0.8" stroke-opacity="0.1"/>
-<text x="40" y="702" fill="#3D5967" font-size="8" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" letter-spacing="0.18em">LEGEND</text>
-<rect x="112" y="693" width="16" height="11" rx="2" fill="#a85a2e" stroke="#A85A2E" stroke-width="1" fill-opacity="0.08"/>
-<text x="134" y="702.5" fill="#3D5967" font-size="9.5" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif">Agent entry point</text>
-<rect x="246" y="693" width="16" height="11" rx="2" fill="#ffffff" stroke="#17212B" stroke-width="1"/>
-<text x="268" y="702.5" fill="#3D5967" font-size="9.5" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif">Process memory</text>
-<rect x="364" y="693" width="16" height="11" rx="2" fill="#17212b" stroke="#3D5967" stroke-width="1" fill-opacity="0.05"/>
-<text x="386" y="702.5" fill="#3D5967" font-size="9.5" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif">Stored</text>
-<rect x="438" y="693" width="16" height="11" rx="2" fill="#3d5967" stroke="#526D7B" stroke-width="1" fill-opacity="0.1"/>
-<text x="460" y="702.5" fill="#3D5967" font-size="9.5" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif">Person or agent</text>
-<rect x="560" y="693" width="16" height="11" rx="2" fill="#17212b" stroke="#17212b" stroke-width="1" stroke-dasharray="4,3" fill-opacity="0.02" stroke-opacity="0.3"/>
-<text x="582" y="702.5" fill="#3D5967" font-size="9.5" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif">Optional</text>
-<rect x="646" y="693" width="16" height="11" rx="2" fill="#17212b" stroke="#17212b" stroke-width="1" fill-opacity="0.03" stroke-opacity="0.3"/>
-<text x="668" y="702.5" fill="#3D5967" font-size="9.5" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif">Receiver</text>
-<rect x="732" y="693" width="16" height="11" rx="2" fill="#a85a2e" stroke="#a85a2e" stroke-width="1" stroke-dasharray="4,4" fill-opacity="0.03" stroke-opacity="0.55"/>
-<text x="754" y="702.5" fill="#3D5967" font-size="9.5" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif">Trust domain</text>
+<rect x="616" y="728" width="176" height="96" rx="6" fill="#F6F8F9"/>
+<rect x="616" y="728" width="176" height="96" rx="6" fill="#17212b" stroke="#17212b" stroke-width="1" fill-opacity="0.03" stroke-opacity="0.3"/>
+<rect x="624" y="736" width="32" height="13" rx="2" fill="none" stroke="#17212b" stroke-width="0.8" stroke-opacity="0.22"/>
+<text x="640.0" y="745.5" fill="#526D7B" font-size="8" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.08em">EXEC</text>
+<text x="704.0" y="773.9" fill="#17212B" font-size="13" font-weight="600" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">ferrowarden-exec</text>
+<text x="704.0" y="788.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">forced command:</text>
+<text x="704.0" y="802.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">checks, confines</text>
+<rect x="352" y="728" width="208" height="96" rx="6" fill="#F6F8F9"/>
+<rect x="352" y="728" width="208" height="96" rx="6" fill="#17212b" stroke="#17212b" stroke-width="1" fill-opacity="0.03" stroke-opacity="0.3"/>
+<rect x="360" y="736" width="32" height="13" rx="2" fill="none" stroke="#17212b" stroke-width="0.8" stroke-opacity="0.22"/>
+<text x="376.0" y="745.5" fill="#526D7B" font-size="8" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle" letter-spacing="0.08em">ROOT</text>
+<text x="456.0" y="766.9" fill="#17212B" font-size="13" font-weight="600" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif" text-anchor="middle">Root helpers</text>
+<text x="456.0" y="781.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">ferrowarden-install</text>
+<text x="456.0" y="795.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">ferrowarden-compose</text>
+<text x="456.0" y="809.9" fill="#3D5967" font-size="10" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" text-anchor="middle">ferrowarden-read</text>
+<line x1="40" y1="864" x2="920" y2="864" stroke="#17212b" stroke-width="0.8" stroke-opacity="0.1"/>
+<text x="40" y="882" fill="#3D5967" font-size="8" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace" letter-spacing="0.18em">LEGEND</text>
+<rect x="112" y="873" width="16" height="11" rx="2" fill="#a85a2e" stroke="#A85A2E" stroke-width="1" fill-opacity="0.08"/>
+<text x="134" y="882.5" fill="#3D5967" font-size="9.5" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif">Agent entry point</text>
+<rect x="246" y="873" width="16" height="11" rx="2" fill="#ffffff" stroke="#17212B" stroke-width="1"/>
+<text x="268" y="882.5" fill="#3D5967" font-size="9.5" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif">Process memory</text>
+<rect x="364" y="873" width="16" height="11" rx="2" fill="#17212b" stroke="#3D5967" stroke-width="1" fill-opacity="0.05"/>
+<text x="386" y="882.5" fill="#3D5967" font-size="9.5" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif">Stored</text>
+<rect x="438" y="873" width="16" height="11" rx="2" fill="#3d5967" stroke="#526D7B" stroke-width="1" fill-opacity="0.1"/>
+<text x="460" y="882.5" fill="#3D5967" font-size="9.5" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif">Person or agent</text>
+<rect x="560" y="873" width="16" height="11" rx="2" fill="#17212b" stroke="#17212b" stroke-width="1" stroke-dasharray="4,3" fill-opacity="0.02" stroke-opacity="0.3"/>
+<text x="582" y="882.5" fill="#3D5967" font-size="9.5" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif">Optional</text>
+<rect x="646" y="873" width="16" height="11" rx="2" fill="#17212b" stroke="#17212b" stroke-width="1" fill-opacity="0.03" stroke-opacity="0.3"/>
+<text x="668" y="882.5" fill="#3D5967" font-size="9.5" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif">Receiver</text>
+<rect x="732" y="873" width="16" height="11" rx="2" fill="#a85a2e" stroke="#a85a2e" stroke-width="1" stroke-dasharray="4,4" fill-opacity="0.03" stroke-opacity="0.55"/>
+<text x="754" y="882.5" fill="#3D5967" font-size="9.5" font-family="'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif">Trust domain</text>
 </svg>

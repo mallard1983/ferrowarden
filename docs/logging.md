@@ -82,7 +82,7 @@ FERROWARDEN_LOG_LEVEL: "ferrowarden=debug,tower_http=warn"
 
 ### Why log level requires a restart
 
-Log level is read once at startup and cannot be changed at runtime. This is intentional. The level applies to application logs only: **security events are written whatever `FERROWARDEN_LOG_LEVEL` says**, so lowering it cannot suppress the audit trail. They are written to the sinks that are enabled, though: with `events.stdout = false` and no file or syslog sink, only the in-memory ring buffer behind `GET /v1/admin/audit` keeps them.
+Log level is read once at startup and cannot be changed at runtime. This is intentional. The level applies to application logs only: **security events are written whatever `FERROWARDEN_LOG_LEVEL` says**, so lowering it cannot suppress the audit trail. They are written to the sinks that are enabled, though: with `events.stdout = false` and no file or syslog sink, the in-memory ring buffer behind `GET /v1/admin/audit` keeps them. The [audit journal](events.md#the-audit-journal), when on, also keeps the audit-critical events on disk.
 
 Changing the log level means editing `FERROWARDEN_LOG_LEVEL` and recreating the container with `docker compose up -d ferrowarden` (`docker compose restart` keeps the old environment, so the new level would not apply). That shows up as a container restart in Docker logs and your monitoring system, so a drop in verbosity leaves a visible restart behind. If you see an unexpected log level drop followed by suspicious activity, the restart timestamp bounds the window of reduced visibility.
 
@@ -232,7 +232,7 @@ scrape_configs:
 
 Ready-made decoders, rules and an agent `localfile` snippet are in [`examples/siem/wazuh/`](../examples/siem/wazuh/), tested with `wazuh-logtest` and a live manager (4.14.1):
 
-- `ferrowarden_rules.xml` (ids 100200-100299, group `ferrowarden`): failed agent authentication (level 4) and five of them from one `source.ip` within two minutes (10); failed admin authentication (10) and three within five minutes (13); forwards blocked as `credential_host_not_allowed` or `target_blocked` (8, a possible prompt-injection or exfiltration attempt); rate limiting, vault lock and failed unlock, key creation and revocation, `events_dropped`, startup and shutdown.
+- `ferrowarden_rules.xml` (ids 100200-100299, group `ferrowarden`): failed agent authentication (level 4) and five of them from one `source.ip` within two minutes (10); failed admin authentication (10) and three within five minutes (13); forwards blocked as `credential_host_not_allowed` or `target_blocked` (8, a possible prompt-injection or exfiltration attempt); policy violations (`credential_out_of_scope` or `method_not_allowed`, 8); rate limiting, vault lock and failed unlock, key creation, revocation and policy change, `events_dropped`, startup and shutdown; admin UI sign-in failed (7), five failures from one `source.ip` within five minutes (12), sign-in refused as `login_locked_out` (10) and sign-in succeeded (3).
 - `ferrowarden_decoders.xml`: the syslog route (RFC 5424 with APP-NAME `ferrowarden`, JSON as the message). The file route needs no decoder: Wazuh's built-in `json` decoder parses the lines.
 - `ossec-localfile.xml`: the agent `localfile` entry for the file sink.
 
@@ -261,4 +261,4 @@ Events are for your log pipeline; to be told about the important ones right away
 | Loki | 30–90 days | Query with LogQL in Grafana |
 | Wazuh | 90–365 days | Typical for compliance and incident response |
 
-Security events are the most important log entries. Treat them as security-relevant data with the same retention requirements as your firewall logs. The in-memory buffer behind `GET /v1/admin/audit` is lost on restart: rely on a sink for retention.
+Security events are the most important log entries. Treat them as security-relevant data with the same retention requirements as your firewall logs. The in-memory buffer behind `GET /v1/admin/audit` is lost on restart: rely on a sink for retention. The [audit journal](events.md#the-audit-journal), when on, keeps the audit-critical events on disk, and the [audit archive](audit-archive.md) stores them off the host.

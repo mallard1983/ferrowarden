@@ -505,6 +505,7 @@ impl<'a> Helper<'a> {
 
     fn state_subdir(&self, name: &str) -> Result<OwnedFd, Refusal> {
         self.fs
+            // data-inventory: compose-helper-list, compose-helper-volumes
             .open_private_dir(&self.cfg.state_dir.join(name), true)
             .or_else(not_prepared)
     }

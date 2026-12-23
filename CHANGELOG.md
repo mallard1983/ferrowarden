@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format is based on 
 
 ## [Unreleased]
 
+### Changed
+
+- **Documentation checked against the code of 0.6.0.** Every page was compared with the code, and what was wrong or missing is fixed: the architecture page, its figure, `SECURITY.md` and the README now cover agent SSH and the audit journal; the reason table in [events](docs/events.md#reason-codes) lists every reason; the data inventory lists the file `write-file` puts on a host and the files the root helpers read; [operations](docs/operations.md#upgrading) has an upgrade procedure; `ferrowarden.toml.example` has an `[ssh]` section. Three docs tests are new: the reason table must match the code's reasons, the cryptography page may give crate versions only in its versions table, and the data-inventory test now also finds writes made through raw `libc` calls, which the root helpers use (all of them are now tagged).
+
 ## [0.6.0] — 2026-12-22
 
 ### Added

@@ -100,6 +100,7 @@ fn fstatat_nofollow(dir: RawFd, name: &OsStr) -> Result<libc::stat, i32> {
 
 pub(crate) fn unlinkat(dir: RawFd, name: &OsStr) {
     if let Ok(c) = cstring(name) {
+        // data-inventory: helper-fsx-unlinkat
         // SAFETY: `c` is NUL-terminated and outlives the call.
         unsafe {
             libc::unlinkat(dir, c.as_ptr(), 0);
@@ -406,6 +407,7 @@ impl Fs {
                 let parent_path = dir.parent().ok_or(DirError::Unsafe)?;
                 let parent = self.open_dir(parent_path).map_err(walk)?;
                 let c = cstring(name).map_err(|_| DirError::Io)?;
+                // data-inventory: helper-fsx-private-dir
                 // SAFETY: `c` is NUL-terminated and outlives the call; the
                 // parent is an open directory.
                 let made = unsafe { libc::mkdirat(parent.as_raw_fd(), c.as_ptr(), 0o700) };
@@ -634,6 +636,7 @@ impl Fs {
         let fd = openat(
             pfd,
             &temp,
+            // data-inventory: helper-fsx-install
             libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW,
             0o600,
         )
@@ -651,6 +654,7 @@ impl Fs {
         );
         // After the rename the temp name is gone, so only a failure before
         // it has something to clean up.
+        // data-inventory: helper-fsx-install
         if result == Err(reason::WRITE_FAILED) {
             unlinkat(pfd, &temp);
         }
@@ -675,6 +679,7 @@ impl Fs {
         drop(file);
         let from = cstring(temp).map_err(|_| reason::WRITE_FAILED)?;
         let to = cstring(name).map_err(|_| reason::WRITE_FAILED)?;
+        // data-inventory: helper-fsx-install
         // SAFETY: both names are NUL-terminated and outlive the call.
         if unsafe { libc::renameat(pfd, from.as_ptr(), pfd, to.as_ptr()) } != 0 {
             return Err(reason::WRITE_FAILED);
@@ -698,6 +703,7 @@ impl Fs {
         before_write: &mut dyn FnMut(&File) -> io::Result<()>,
     ) -> io::Result<()> {
         let raw = file.as_raw_fd();
+        // data-inventory: helper-fsx-install
         // SAFETY: plain calls on a descriptor this function owns.
         if unsafe { libc::fchown(raw, self.trusted_uid, gid) } != 0 {
             return Err(io::Error::last_os_error());
@@ -706,6 +712,7 @@ impl Fs {
         // own, whose named entries the mode does not remove: with 0640 the
         // mask would let a named user read the file. So the file keeps no
         // ACL at all, only its owner, group and mode.
+        // data-inventory: helper-fsx-install
         // SAFETY: a NUL-terminated name and a descriptor this function owns.
         if unsafe { libc::fremovexattr(raw, c"system.posix_acl_access".as_ptr()) } != 0 {
             match errno() {
@@ -713,6 +720,7 @@ impl Fs {
                 _ => return Err(io::Error::last_os_error()),
             }
         }
+        // data-inventory: helper-fsx-install
         // SAFETY: as above.
         if unsafe { libc::fchmod(raw, mode as libc::mode_t) } != 0 {
             return Err(io::Error::last_os_error());
@@ -742,11 +750,13 @@ pub(crate) fn write_atomic(
     let fd = openat(
         dir.as_raw_fd(),
         &temp,
+        // data-inventory: helper-fsx-write-atomic
         libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW,
         0o600,
     )
     .map_err(|_| ())?;
     let mut file = File::from(fd);
+    // data-inventory: helper-fsx-write-atomic
     // `fchmod` so the mode is `0600` whatever the process's umask says.
     // SAFETY: a plain call on a descriptor this function owns.
     let fixed = unsafe { libc::fchmod(file.as_raw_fd(), 0o600) } == 0;
@@ -756,11 +766,13 @@ pub(crate) fn write_atomic(
         && match (cstring(&temp), cstring(name)) {
             (Ok(from), Ok(to)) => {
                 let d = dir.as_raw_fd();
+                // data-inventory: helper-fsx-write-atomic
                 // SAFETY: both names are NUL-terminated and outlive the call.
                 unsafe { libc::renameat(d, from.as_ptr(), d, to.as_ptr()) == 0 }
             }
             _ => false,
         };
+    // data-inventory: helper-fsx-write-atomic
     if !renamed {
         unlinkat(dir.as_raw_fd(), &temp);
         return Err(());
