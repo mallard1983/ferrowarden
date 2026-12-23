@@ -626,12 +626,20 @@ impl Fs {
         // Opened before anything is created, so a failure to open it is
         // not found after the rename.
         let sync_dir = Self::reopen_dir(&parent).map_err(|_| reason::WRITE_FAILED)?;
+        // A temporary file an earlier call left behind (it was killed before
+        // its rename, or its own removal failed) holds the credential values
+        // of that call's content. The caller holds the protected-file lock
+        // exclusively, and only an install makes such a name, so any found
+        // now is no other call's: it is removed before this call makes its
+        // own. Synced with the directory after the rename (a call that fails
+        // before it leaves the removal unsynced).
+        self.sweep_temps(&sync_dir);
         // A name of fixed length that does not come from the destination's,
         // so a destination name at the limit still has room for its temp
         // name.
         let mut random = [0u8; 16];
         fill_random(&mut random).map_err(|_| reason::WRITE_FAILED)?;
-        let temp = OsString::from(format!(".fwinst-{}", hex(&random)));
+        let temp = OsString::from(format!("{INSTALL_TEMP}{}", hex(&random)));
 
         let fd = openat(
             pfd,
@@ -659,6 +667,42 @@ impl Fs {
             unlinkat(pfd, &temp);
         }
         result
+    }
+
+    /// Removes every temporary file of an earlier install in `dir` (a
+    /// descriptor that can be read): a name `.fwinst-` and 32 lowercase hex
+    /// digits, that is a regular file of the trusted user with one name.
+    /// Anything else is left alone, whatever its name. Best effort: a name
+    /// that cannot be removed stays, and the next install there tries again.
+    /// Returns how many were removed.
+    fn sweep_temps(&self, dir: &OwnedFd) -> usize {
+        // Listed through a descriptor of its own: a listing moves the
+        // position of the descriptor it reads.
+        let Ok(own) = Self::reopen_dir(dir) else {
+            return 0;
+        };
+        // A directory longer than this has its first names swept, and the
+        // rest on a later install there.
+        let Ok(listing) = super::spent::list(&own, SWEEP_MAX_NAMES) else {
+            return 0;
+        };
+        let mut removed = 0;
+        for name in listing.names.iter().filter(|n| is_install_temp(n)) {
+            let Ok(st) = fstatat_nofollow(dir.as_raw_fd(), name) else {
+                continue;
+            };
+            if st.st_mode & libc::S_IFMT == libc::S_IFREG
+                && st.st_uid == self.trusted_uid
+                && st.st_nlink == 1
+            {
+                // data-inventory: install-file
+                unlinkat(dir.as_raw_fd(), name);
+                if fstatat_nofollow(dir.as_raw_fd(), name) == Err(libc::ENOENT) {
+                    removed += 1;
+                }
+            }
+        }
+        removed
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -729,6 +773,19 @@ impl Fs {
         file.write_all(content)?;
         file.sync_all()
     }
+}
+
+/// The prefix of an install's temporary file; 32 lowercase hex digits follow.
+const INSTALL_TEMP: &str = ".fwinst-";
+
+/// The most names of one directory an install looks through for leftovers.
+const SWEEP_MAX_NAMES: usize = 100_000;
+
+/// Whether `name` is one an install gives its temporary file.
+fn is_install_temp(name: &OsStr) -> bool {
+    name.as_bytes()
+        .strip_prefix(INSTALL_TEMP.as_bytes())
+        .is_some_and(|h| h.len() == 32 && h.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
 }
 
 /// Replaces `name` in `dir` with `content`, so that a crash leaves the old
@@ -1416,6 +1473,87 @@ mod tests {
                 & 0o7777,
             0o640
         );
+    }
+
+    fn temp_name() -> String {
+        let mut random = [0u8; 16];
+        fill_random(&mut random).unwrap();
+        format!(".fwinst-{}", hex(&random))
+    }
+
+    #[test]
+    fn an_install_removes_what_a_killed_install_left_in_its_directory() {
+        let (_d, fs) = tree();
+        let dir = mkdir(&fs, "srv", 0o755);
+        // Two leftovers, as a helper killed before its rename leaves them.
+        let left = [temp_name(), temp_name()];
+        for name in &left {
+            // Random content: what a leftover holds is a credential's value.
+            std::fs::write(dir.join(name), temp_name()).unwrap();
+            std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+        }
+        assert_eq!(install(&fs, "/srv/f", b"new"), Ok(()));
+        let mut names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, [OsString::from("f")]);
+    }
+
+    #[test]
+    fn only_an_install_s_own_temporary_files_are_swept() {
+        let (_d, fs) = tree();
+        let dir = mkdir(&fs, "srv", 0o755);
+        let hex32 = temp_name()[".fwinst-".len()..].to_owned();
+        // Names that are not an install's temp name, whatever they hold.
+        let lookalikes = [
+            ".fwinst-".to_owned() + &hex32[..31],
+            ".fwinst-".to_owned() + &hex32 + "0",
+            ".fwinst-".to_owned()
+                + &hex32
+                    .to_uppercase()
+                    .replace(|c: char| c.is_ascii_digit(), "A"),
+            "fwinst-".to_owned() + &hex32,
+            ".fwinst-".to_owned() + &hex32[..31] + "g",
+        ];
+        for name in &lookalikes {
+            std::fs::write(dir.join(name), b"keep").unwrap();
+        }
+        // The right name, but not a plain file of one name.
+        let as_dir = temp_name();
+        std::fs::create_dir(dir.join(&as_dir)).unwrap();
+        let as_link = temp_name();
+        symlink(dir.join(&lookalikes[0]), dir.join(&as_link)).unwrap();
+        let linked = temp_name();
+        std::fs::write(dir.join(&linked), b"keep").unwrap();
+        std::fs::hard_link(dir.join(&linked), dir.join("second-name")).unwrap();
+        let ours = temp_name();
+        std::fs::write(dir.join(&ours), b"x").unwrap();
+
+        let rd = Fs::reopen_dir(&fs.open_dir(Path::new("/srv")).unwrap()).unwrap();
+        // Another trusted user: none of these is its file.
+        let other = Fs::new(fs.root.clone(), uid().wrapping_add(1));
+        assert_eq!(other.sweep_temps(&rd), 0);
+        assert!(dir.join(&ours).exists());
+        // The trusted user's own: only the one plain file goes.
+        assert_eq!(fs.sweep_temps(&rd), 1);
+        assert!(!dir.join(&ours).exists());
+        for name in lookalikes.iter().chain([&as_dir, &as_link, &linked]) {
+            assert!(
+                std::fs::symlink_metadata(dir.join(name)).is_ok(),
+                "a name that is not a leftover was removed"
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_is_an_install_temp_only_as_an_install_makes_it() {
+        assert!(is_install_temp(OsStr::new(&temp_name())));
+        for name in [".fwinst-", ".fwinst-0", "f.fwinst-", ".f.fwinst-test", ""] {
+            assert!(!is_install_temp(OsStr::new(name)), "{name:?}");
+        }
     }
 
     #[test]
