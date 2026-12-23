@@ -215,6 +215,54 @@ fn installs_a_file_and_answers_ok() {
     assert_eq!(h.spent_entries(), 1);
 }
 
+fn temp_name() -> String {
+    let mut random = [0u8; 16];
+    fsx::fill_random(&mut random).unwrap();
+    format!(".fwinst-{}", fsx::hex(&random))
+}
+
+#[test]
+fn an_install_removes_what_a_killed_install_left_and_keeps_a_written_file() {
+    let h = host();
+    let dir = h.root.join("srv/fw-write");
+    // What a helper killed before its rename leaves: a temp file with values.
+    let left = temp_name();
+    std::fs::write(dir.join(&left), temp_name()).unwrap();
+    set_mode(&dir.join(&left), 0o600);
+    // A file an older release installed under such a name: it has a record.
+    let kept = temp_name();
+    std::fs::write(dir.join(&kept), b"installed").unwrap();
+    set_mode(&dir.join(&kept), 0o600);
+    let fs = fsx::Fs::new(h.root.clone(), euid());
+    let written_dir = fs.open_private_dir(&h.cfg.written_dir, true).unwrap();
+    written::record(
+        &written_dir,
+        &format!("/srv/fw-write/{kept}"),
+        TARGET,
+        PORT,
+        &Sha384::digest(b"installed").into(),
+    )
+    .unwrap();
+
+    let content = b"setting = 1\n";
+    let t = h.ticket("/srv/fw-write/app.conf", content);
+    assert_eq!(h.call(&h.signed(&t), content), Ok(()));
+    assert!(!dir.join(&left).exists(), "the leftover is still there");
+    assert_eq!(std::fs::read(dir.join(&kept)).unwrap(), b"installed");
+    assert_eq!(h.read("srv/fw-write/app.conf"), content);
+}
+
+#[test]
+fn a_destination_named_as_a_temp_file_is_refused() {
+    let h = host();
+    let path = format!("/srv/fw-write/{}", temp_name());
+    let t = h.ticket(&path, b"x");
+    assert_eq!(
+        refused(h.call(&h.signed(&t), b"x")),
+        reason::DESTINATION_UNSAFE
+    );
+}
+
 #[test]
 fn installs_with_a_group() {
     let h = host();

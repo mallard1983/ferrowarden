@@ -612,15 +612,25 @@ fn answer(
 
 /// The path of the file: absolute, with no `.` or `..` component, no `*` and
 /// no control character, and one a protected-path pattern can say as it is
-/// (so that after the write every command that names it is refused).
+/// (so that after the write every command that names it is refused). Its
+/// name may not start with `.fwinst-`, the name of the installer's temporary
+/// files, which a later install removes when it finds one left behind (the
+/// installer refuses such a destination too).
 fn check_path(path: &str) -> FerroResult<()> {
     let refuse = || {
         Err(FerroError::InvalidRequest(
-            "path must be an absolute path with no empty, '.' or '..' component, no '*' and no control character, and not '/'"
+            "path must be an absolute path with no empty, '.' or '..' component, no '*' and no control character, and not '/', and its name may not start with '.fwinst-'"
                 .to_string(),
         ))
     };
     if !ticket::valid_path(path) || path.contains('*') || path.chars().any(char::is_control) {
+        return refuse();
+    }
+    if path
+        .rsplit('/')
+        .next()
+        .is_some_and(|name| name.starts_with(".fwinst-"))
+    {
         return refuse();
     }
     if crate::ssh::targets::check_literal_path(path).is_err() {

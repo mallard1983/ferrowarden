@@ -6,15 +6,36 @@ use super::*;
 
 #[test]
 fn a_path_is_absolute_literal_and_plain() {
-    for (case, path) in ["/srv/app/.env", "/a", "/srv/with space/x", "/srv/ünï/x"]
-        .into_iter()
-        .enumerate()
+    for (case, path) in [
+        "/srv/app/.env",
+        "/a",
+        "/srv/with space/x",
+        "/srv/ünï/x",
+        "/srv/.fwinst-dir/f",
+        "/srv/fwinst-x",
+    ]
+    .into_iter()
+    .enumerate()
     {
         assert!(check_path(path).is_ok(), "case {case}");
     }
     for (case, path) in [
-        "", "/", "relative", "./a", "/a/", "/a//b", "/a/./b", "/a/../b", "/a/*", "/a/**", "/a/b*",
-        "/a\0b", "/a\nb", "/a\tb",
+        "",
+        "/",
+        "relative",
+        "./a",
+        "/a/",
+        "/a//b",
+        "/a/./b",
+        "/a/../b",
+        "/a/*",
+        "/a/**",
+        "/a/b*",
+        "/a\0b",
+        "/a\nb",
+        "/a\tb",
+        "/srv/.fwinst-x",
+        "/.fwinst-",
     ]
     .into_iter()
     .enumerate()

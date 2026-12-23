@@ -614,7 +614,14 @@ pub fn run(cfg: &Config, extra_args: usize, input: RawFd) -> Result<(), Refusal>
     )
     .or_else(|()| refuse(reason::WRITE_FAILED))?;
 
-    // 12. The write.
+    // 12. The write. First the temporary files an earlier install left in
+    // the directory (a helper killed before its rename) go: they hold that
+    // install's credential values. A name with a record of what was written
+    // is a file an install put there, not a leftover, and stays; a record
+    // that cannot be read keeps the name too.
+    fs.sweep_install_temps(&ticket.path, &mut |p| {
+        !matches!(written::lookup(&written_dir, p), Ok(None))
+    });
     // data-inventory: install-file
     fs.install(&ticket.path, &input.content, gid, mode, &mut |_| Ok(()))
         .map_err(Refusal)

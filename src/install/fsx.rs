@@ -605,6 +605,11 @@ impl Fs {
     ) -> Result<(), &'static str> {
         let path = Path::new(path);
         let name = path.file_name().ok_or(reason::PARENT_UNSAFE)?;
+        // A destination named as an install names its temporary file would be
+        // taken for a leftover and removed by a later install's sweep.
+        if is_install_temp(name) {
+            return Err(reason::DESTINATION_UNSAFE);
+        }
         let parent = self
             .open_dir(path.parent().ok_or(reason::PARENT_UNSAFE)?)
             .map_err(|e| match e {
@@ -626,14 +631,6 @@ impl Fs {
         // Opened before anything is created, so a failure to open it is
         // not found after the rename.
         let sync_dir = Self::reopen_dir(&parent).map_err(|_| reason::WRITE_FAILED)?;
-        // A temporary file an earlier call left behind (it was killed before
-        // its rename, or its own removal failed) holds the credential values
-        // of that call's content. The caller holds the protected-file lock
-        // exclusively, and only an install makes such a name, so any found
-        // now is no other call's: it is removed before this call makes its
-        // own. Synced with the directory after the rename (a call that fails
-        // before it leaves the removal unsynced).
-        self.sweep_temps(&sync_dir);
         // A name of fixed length that does not come from the destination's,
         // so a destination name at the limit still has room for its temp
         // name.
@@ -669,13 +666,50 @@ impl Fs {
         result
     }
 
-    /// Removes every temporary file of an earlier install in `dir` (a
-    /// descriptor that can be read): a name `.fwinst-` and 32 lowercase hex
-    /// digits, that is a regular file of the trusted user with one name.
-    /// Anything else is left alone, whatever its name. Best effort: a name
-    /// that cannot be removed stays, and the next install there tries again.
-    /// Returns how many were removed.
-    fn sweep_temps(&self, dir: &OwnedFd) -> usize {
+    /// Removes the temporary files an earlier install left in the directory
+    /// of the absolute `path` (it was killed before its rename, or its own
+    /// removal failed): they hold the credential values of that install's
+    /// content. The caller holds the protected-file lock exclusively, and
+    /// only an install makes such a name, so none found is another call's.
+    ///
+    /// A leftover is a name `.fwinst-` and 32 lowercase hex digits that is a
+    /// regular file of the trusted user with one name, and for which
+    /// `installed` (given the name's full path) says no: a file an install
+    /// put there under such a name (no release refuses it before this one)
+    /// has a record of what was written, and stays. Anything else is left
+    /// alone, whatever its name. Best effort: a name that cannot be removed
+    /// stays, and the next install there tries again. The removals are synced
+    /// with the directory when the install's own file is in place. Returns
+    /// how many were removed.
+    pub(crate) fn sweep_install_temps(
+        &self,
+        path: &str,
+        installed: &mut dyn FnMut(&str) -> bool,
+    ) -> usize {
+        let Some((parent, _)) = path.rsplit_once('/') else {
+            return 0;
+        };
+        let parent = if parent.is_empty() { "/" } else { parent };
+        let Ok(dir) = self.open_dir(Path::new(parent)) else {
+            return 0;
+        };
+        let Ok(dir) = Self::reopen_dir(&dir) else {
+            return 0;
+        };
+        self.sweep_temps(&dir, &mut |name| {
+            let full = format!(
+                "{}/{}",
+                parent.trim_end_matches('/'),
+                name.to_string_lossy()
+            );
+            // A name that is not UTF-8 is no install's temp name anyway.
+            installed(&full)
+        })
+    }
+
+    /// The sweep of `sweep_install_temps` in `dir`, a descriptor that can be
+    /// read.
+    fn sweep_temps(&self, dir: &OwnedFd, installed: &mut dyn FnMut(&OsStr) -> bool) -> usize {
         // Listed through a descriptor of its own: a listing moves the
         // position of the descriptor it reads.
         let Ok(own) = Self::reopen_dir(dir) else {
@@ -694,10 +728,11 @@ impl Fs {
             if st.st_mode & libc::S_IFMT == libc::S_IFREG
                 && st.st_uid == self.trusted_uid
                 && st.st_nlink == 1
+                && !installed(name)
             {
                 // data-inventory: install-file
                 unlinkat(dir.as_raw_fd(), name);
-                if fstatat_nofollow(dir.as_raw_fd(), name) == Err(libc::ENOENT) {
+                if matches!(fstatat_nofollow(dir.as_raw_fd(), name), Err(libc::ENOENT)) {
                     removed += 1;
                 }
             }
@@ -1493,6 +1528,7 @@ mod tests {
             std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o600))
                 .unwrap();
         }
+        assert_eq!(fs.sweep_install_temps("/srv/f", &mut |_| false), 2);
         assert_eq!(install(&fs, "/srv/f", b"new"), Ok(()));
         let mut names: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
@@ -1535,10 +1571,10 @@ mod tests {
         let rd = Fs::reopen_dir(&fs.open_dir(Path::new("/srv")).unwrap()).unwrap();
         // Another trusted user: none of these is its file.
         let other = Fs::new(fs.root.clone(), uid().wrapping_add(1));
-        assert_eq!(other.sweep_temps(&rd), 0);
+        assert_eq!(other.sweep_temps(&rd, &mut |_| false), 0);
         assert!(dir.join(&ours).exists());
         // The trusted user's own: only the one plain file goes.
-        assert_eq!(fs.sweep_temps(&rd), 1);
+        assert_eq!(fs.sweep_temps(&rd, &mut |_| false), 1);
         assert!(!dir.join(&ours).exists());
         for name in lookalikes.iter().chain([&as_dir, &as_link, &linked]) {
             assert!(
@@ -1546,6 +1582,38 @@ mod tests {
                 "a name that is not a leftover was removed"
             );
         }
+    }
+
+    #[test]
+    fn a_file_an_install_put_under_a_temp_name_is_kept() {
+        let (_d, fs) = tree();
+        let dir = mkdir(&fs, "srv", 0o755);
+        let installed = temp_name();
+        let left = temp_name();
+        for name in [&installed, &left] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let kept = format!("/srv/{installed}");
+        let mut asked = Vec::new();
+        let n = fs.sweep_install_temps("/srv/f", &mut |p| {
+            asked.push(p.to_owned());
+            p == kept
+        });
+        assert_eq!(n, 1);
+        assert!(dir.join(&installed).exists());
+        assert!(!dir.join(&left).exists());
+        asked.sort();
+        let mut want = [kept, format!("/srv/{left}")];
+        want.sort();
+        assert_eq!(asked, want);
+    }
+
+    #[test]
+    fn a_destination_named_as_a_temp_file_is_refused() {
+        let (_d, fs) = tree();
+        mkdir(&fs, "srv", 0o755);
+        let path = format!("/srv/{}", temp_name());
+        assert_eq!(install(&fs, &path, b"x"), Err(reason::DESTINATION_UNSAFE));
     }
 
     #[test]
