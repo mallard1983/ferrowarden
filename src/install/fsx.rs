@@ -606,8 +606,10 @@ impl Fs {
         let path = Path::new(path);
         let name = path.file_name().ok_or(reason::PARENT_UNSAFE)?;
         // A destination named as an install names its temporary file would be
-        // taken for a leftover and removed by a later install's sweep.
-        if is_install_temp(name) {
+        // taken for a leftover and removed by a later install's sweep. Every
+        // name with the prefix is refused, as Ferrowarden refuses it, not only
+        // the exact form the sweep looks for.
+        if name.as_bytes().starts_with(INSTALL_TEMP.as_bytes()) {
             return Err(reason::DESTINATION_UNSAFE);
         }
         let parent = self
@@ -1612,8 +1614,14 @@ mod tests {
     fn a_destination_named_as_a_temp_file_is_refused() {
         let (_d, fs) = tree();
         mkdir(&fs, "srv", 0o755);
-        let path = format!("/srv/{}", temp_name());
-        assert_eq!(install(&fs, &path, b"x"), Err(reason::DESTINATION_UNSAFE));
+        for name in [temp_name(), ".fwinst-x".to_owned(), ".fwinst-".to_owned()] {
+            let path = format!("/srv/{name}");
+            assert_eq!(install(&fs, &path, b"x"), Err(reason::DESTINATION_UNSAFE));
+        }
+        // The prefix elsewhere in the name, or in a directory, is fine.
+        mkdir(&fs, "srv/.fwinst-dir", 0o755);
+        assert_eq!(install(&fs, "/srv/.fwinst-dir/f", b"x"), Ok(()));
+        assert_eq!(install(&fs, "/srv/a.fwinst-x", b"x"), Ok(()));
     }
 
     #[test]
