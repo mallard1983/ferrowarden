@@ -519,7 +519,9 @@ The admin UI status page shows the same test as a button, with the enabled sende
 
 ## Upgrading
 
-[Back up](#backup-and-recovery) first. Then check out the release tag ([verify it](verifying-releases.md#1-the-tag-is-signed-by-the-maintainer) first), and rebuild and restart:
+1. **Read the Upgrading notes of the release, and of each release you skip, before you restart.** They are in [release-notes/](release-notes/), for example [0.6.0](release-notes/v0.6.0.md#upgrading-from-050). Some releases need a change to the configuration before the new version will start: 0.6.0, for one, refuses an unknown key. Make those changes first.
+2. [Back up](#backup-and-recovery).
+3. Check out the release tag ([verify it](verifying-releases.md#1-the-tag-is-signed-by-the-maintainer) first), and rebuild and restart:
 
 ```sh
 git fetch --tags
@@ -529,11 +531,10 @@ docker compose up -d --build
 
 (`git pull` instead of the checkout follows the branch rather than a release.)
 
-- **Read the Upgrading notes of the release, and of each release you skip.** They are in [release-notes/](release-notes/), for example [0.6.0](release-notes/v0.6.0.md#upgrading-from-050). Some releases need a change to the configuration before the new version will start.
 - **With SSH targets, [upgrade the host programs](ssh-guide.md#upgrade-the-host-programs) with Ferrowarden.**
 - **Afterwards, check [the status](#admin-status):** the vault is unlocked, and `ssh_targets_disabled` is empty ([why a target is disabled](#ssh-targets-this-version-refuses-to-use)).
 
-With the KV backend, run the commands from `examples/kv` ([deploy-kv.md](deploy-kv.md#upgrading)).
+With the KV backend, the steps are the same, run from `examples/kv` ([deploy-kv.md](deploy-kv.md#upgrading)).
 
 ---
 

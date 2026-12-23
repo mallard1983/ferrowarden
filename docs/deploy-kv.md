@@ -322,7 +322,8 @@ The role ID is not secret on its own, and it only changes if you delete and recr
 As for the Vaultwarden stack ([Operations: Upgrading](operations.md#upgrading)): get the new release, rebuild, restart. With SSH targets, [upgrade the host programs](ssh-guide.md#upgrade-the-host-programs) too. From `examples/kv`:
 
 ```sh
-git pull
+git fetch --tags
+git checkout vX.Y.Z   # verify the tag first: verifying-releases.md
 docker compose up -d --build
 ```
 

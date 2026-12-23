@@ -99,7 +99,7 @@ Each root helper on an SSH target also keeps three small things in its own state
 |---|---|---|
 | `helper-state-spent` | `spent/<32 hex>`, in a directory the call makes when it is missing | The id of a ticket that was used, with its expiry. Made when the ticket is used (exclusively: a second use finds it and is refused), removed by a later call an hour or more after the expiry. If it is lost, a ticket that is still within its 15 minutes could be used again |
 | `helper-state-clock` | `clock` | The latest time the helper has seen, so a clock that is set back doesn't make an old ticket good again. It is replaced by a rename, from a temporary file `.clock.tmp-<16 hex>` beside it (removed if the write fails). If it is lost, only the system's clock counts until the next call |
-| `helper-state-lock` | `lock` and `lock.wait` | Empty files that a lock is taken on, so two calls of the same helper never overlap. The compose and read helpers take it; the installer uses the host's lock (`install-protected-lock`) instead. Created when missing |
+| `helper-state-lock` | `lock` and `lock.wait` | Empty files that a lock is taken on, so two calls of the same helper never change its state at once (`ferrowarden-read` holds it only while it settles its state, not while the command runs, so reads can overlap). The compose and read helpers take it; the installer uses the host's lock (`install-protected-lock`) instead. Created when missing |
 
 ## Lifecycle: when each file is made, changed and removed, and what loss or a copy means
 

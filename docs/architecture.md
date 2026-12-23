@@ -92,7 +92,7 @@ flowchart LR
 | Ferrowarden, on its volume | Agent key hashes and policies, approvers' TOTP secrets, local accounts' hashes and TOTP secrets, the install key `install_key.pk8` (the secret ML-DSA-87 key that signs tickets for the root helpers on SSH targets), the SSH targets made through the admin API (`ssh_targets.json`: hosts and pinned host keys, no key), the paths `write-file` wrote (`ssh_written.json`), the audit journal (`audit/`), the optional event file ([data-inventory.md](data-inventory.md)) | The vault, any credential value, any SSH key, any agent token |
 | The vault backend | The vault, encrypted under keys derived from the master password (Vaultwarden) or the secrets themselves (a KV store) | The master password (Vaultwarden never receives it) |
 | A target service | The credential value, for each request that uses it | Other credentials |
-| An SSH target host | The values a run or a written file uses, for that run; a file `write-file` wrote, as root, mode `0600` or `0640` | The private SSH key (only its public half, in `authorized_keys`), other credentials |
+| An SSH target host | The values a run or a written file uses, for that run; a file `write-file` wrote, as root, mode `0600` or `0640` | The target's private SSH key (only its public half, in `authorized_keys`), other credentials. A profile's `git_key` is the exception: its private key is sent to the host for the run that uses it ([api-reference.md](api-reference.md#post-v1sshexec)) |
 | The notifier | Prompts and alerts: credential names, target host, key name, and for an approval the method, port and path | Values, tokens, queries, bodies |
 | The approver | The TOTP secret in an authenticator app | |
 | The operator | The admin key, the master password | |
@@ -232,7 +232,7 @@ This is the native backend. With the [KV backend](kv-backend.md) the store holds
 
 By design, the agent is not part of steps 1–5.
 
-For agent SSH, step 5 is the SSH connection: the values a run uses go to the host in the request frame, never in argv, and the output is scrubbed of them ([ssh-security.md](ssh-security.md)).
+For agent SSH, step 5 is the SSH connection: the values a run uses go to the host in the request frame, never in argv, and the output is scrubbed of them as a forward's response is, with the same limits: a TOTP code, a username, a boolean field and a value shorter than 4 characters are not matched by value ([security.md](security.md), [ssh-security.md](ssh-security.md)).
 
 ---
 
