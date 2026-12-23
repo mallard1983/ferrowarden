@@ -20,7 +20,7 @@ It gathers, into a new directory only its owner can read:
   host/var-log.tar         /var/log, what this user can read of it
   agent/N.tar              each --agent-home (the agent's transcripts, its
                            MCP logs, its shell history)
-  loki/streams.jsonl       every line Loki holds in the window
+  loki/streams.txt         every line Loki holds in the window, as it holds it
   metrics.txt              one scrape of /metrics
   extra/N.tar              each --path
 
@@ -100,8 +100,14 @@ def tar_path(src: str, dest: str) -> None:
 
     with tarfile.open(dest, "w") as t:
         if not os.path.isdir(src):
+            # A source the operator names is followed if it is a link: its
+            # content is what was asked for.
+            real = os.path.realpath(src)
+            if not os.path.isfile(real):
+                problem(f"{src}: not a regular file or a directory")
+                return
             try:
-                t.add(src, arcname=os.path.basename(src), filter=keep)
+                t.add(real, arcname=os.path.basename(src), filter=keep)
             except OSError as e:
                 problem(f"{src}: not readable ({e.__class__.__name__})")
             return
@@ -137,6 +143,9 @@ def collect_docker(out: str, export: list[str], reader: str, skip_volumes: list[
     if export:
         fdir = os.path.join(out, "fs")
         private_dir(fdir)
+        for pat in export:
+            if not any(re.search(pat, n) for n in names):
+                problem(f"--export {pat}: no container matches")
         for n in names:
             if any(re.search(p, n) for p in export):
                 run(["docker", "export", "-o", os.path.join(fdir, safe(n) + ".tar"), n], what=f"docker export {n}")
@@ -196,7 +205,10 @@ def collect_loki(out: str, base: str, hours: float) -> None:
         problem("loki: no labels in the window, so no stream was read")
         return
     total = 0
-    with open(os.path.join(ldir, "streams.jsonl"), "w", encoding="utf-8") as f:
+    # Each line as Loki holds it, never JSON-encoded again (a canary already
+    # escaped once by a JSON logger would be escaped twice): a header line of
+    # the stream's labels and time, then the line itself.
+    with open(os.path.join(ldir, "streams.txt"), "w", encoding="utf-8", newline="") as f:
         for name in names:
             start = begin
             while True:
@@ -211,7 +223,7 @@ def collect_loki(out: str, base: str, hours: float) -> None:
                 last, got = start, 0
                 for stream in body.get("data", {}).get("result", []):
                     for ts, line in stream.get("values", []):
-                        f.write(json.dumps({"labels": stream.get("stream", {}), "ts": ts, "line": line}) + "\n")
+                        f.write(f"# {ts} {json.dumps(stream.get('stream', {}), sort_keys=True)}\n{line}\n")
                         last = max(last, int(ts))
                         got += 1
                 total += got

@@ -40,6 +40,8 @@ class Dir:
         self.data = os.path.join(self.root, "data")
         os.makedirs(self.keys, mode=0o700)
         os.makedirs(self.data)
+        with open(os.path.join(self.data, "clean.log"), "wb") as f:
+            f.write(noise(300))
         self.canaries = [
             canary.Canary(canary.new_id(), f"test {i}", "password", canary.random_value())
             for i in range(count)
@@ -237,9 +239,10 @@ class Undecided(unittest.TestCase):
 
     def test_a_path_that_does_not_exist_decides_nothing(self):
         d = Dir(self, 1)
-        code, _, err = d.run(paths=[os.path.join(d.data, "missing")])
+        code, _, err = d.run(paths=[d.data, os.path.join(d.data, "missing")])
         self.assertEqual(code, 2)
-        self.assertIn("NOT SEARCHED", err)
+        self.assertIn("missing: does not exist", err)
+        self.assertNotIn("nothing was searched", err)
 
     def test_a_path_inside_the_manifest_directory_is_refused(self):
         d = Dir(self, 1)
@@ -254,12 +257,15 @@ class Undecided(unittest.TestCase):
     def test_a_manifest_that_does_not_exist_is_exit_2(self):
         d = Dir(self, 1)
         os.remove(d.manifest)
-        self.assertEqual(d.run()[0], 2)
+        code, _, err = d.run()
+        self.assertEqual(code, 2)
+        self.assertIn("manifest.json: cannot read", err)
 
     def test_a_report_that_cannot_be_written_is_exit_2(self):
         d = Dir(self, 1)
-        code, _, _ = d.run("--report", os.path.join(d.root, "no", "such", "dir", "r.json"))
+        code, _, err = d.run("--report", os.path.join(d.root, "no", "such", "dir", "r.json"))
         self.assertEqual(code, 2)
+        self.assertIn("r.json: cannot write", err)
 
     def test_a_leak_still_wins_over_an_unsearched_path(self):
         d = Dir(self, 1)
@@ -280,6 +286,46 @@ class Undecided(unittest.TestCase):
         p = d.put("bad.log.gz", gzip.compress(noise(5000))[:-20])
         _, _, problems = canary.scan(d.canaries, [p], [])
         self.assertTrue(problems)
+
+    def test_data_after_a_bad_tar_header_is_searched_and_reported(self):
+        d = Dir(self, 1)
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as t:
+            data = noise(100)
+            info = tarfile.TarInfo("first.log")
+            info.size = len(data)
+            t.addfile(info, io.BytesIO(data))
+        body = buf.getvalue().rstrip(b"\0")
+        body += b"\0" * (-len(body) % 512)
+        # A broken header block, then a value, then the end blocks.
+        body += secrets.token_bytes(512) + d.canaries[0].value.encode().ljust(512, b"\0") + b"\0" * 1024
+        p = d.put("broken.tar", body)
+        hits, _, problems = canary.scan(d.canaries, [p], [])
+        self.assertTrue(any(h.where == p for h in hits))
+        self.assertTrue(problems)
+
+    def test_a_tar_cut_inside_a_member_is_reported_not_fatal(self):
+        d = Dir(self, 1)
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as t:
+            data = noise(4000) + d.canaries[0].value.encode()
+            info = tarfile.TarInfo("big.log")
+            info.size = len(data)
+            t.addfile(info, io.BytesIO(data))
+        p = d.put("cut.tar", buf.getvalue()[:2000])
+        code, _, err = d.run(paths=[p])
+        self.assertEqual(code, 2)
+        self.assertIn("cut.tar", err)
+
+    def test_a_gzip_cut_very_short_is_reported_not_fatal(self):
+        d = Dir(self, 1)
+        whole = gzip.compress(noise(3000))
+        for cut in (3, 10, 18, 25):
+            with self.subTest(cut=cut):
+                p = d.put("short.gz", whole[:cut])
+                code, _, err = d.run(paths=[p])
+                self.assertEqual(code, 2)
+                self.assertIn("short.gz", err)
 
     def test_a_copy_of_a_host_file_elsewhere_is_a_leak(self):
         d = Dir(self, 1)
@@ -396,6 +442,66 @@ class Collecting(unittest.TestCase):
             code = collect.main(["--out", out, "--no-docker", "--no-host", "--agent-home", os.path.join(d.root, "nobody")])
         self.assertEqual(code, 2)
         self.assertIn("NOT COLLECTED", err.getvalue())
+
+    @unittest.skipUnless(os.name == "posix", "POSIX links")
+    def test_a_named_link_to_a_file_is_collected_by_its_content(self):
+        import collect
+
+        d = Dir(self, 1)
+        target = d.put("real.log", d.canaries[0].value.encode())
+        link = os.path.join(d.root, "link.log")
+        os.symlink(target, link)
+        dangling = os.path.join(d.root, "dangling.log")
+        os.symlink(os.path.join(d.root, "gone"), dangling)
+        out = os.path.join(d.root, "round")
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+            code = collect.main(["--out", out, "--no-docker", "--no-host", "--path", link, "--path", dangling])
+        self.assertEqual(code, 2)
+        self.assertIn("dangling.log", err.getvalue())
+        code, text, _ = d.run(paths=[out])
+        self.assertEqual(code, 1)
+        self.assertIn("extra/0-link.log.tar!link.log", text.replace(os.sep, "/"))
+
+    def test_loki_lines_are_written_as_loki_holds_them(self):
+        import collect
+        import http.server
+        import threading
+
+        d = Dir(self, 1)
+        # A value with `&`, which Go's JSON alone writes as \u0026.
+        c = canary.Canary("go", "go", "password", canary.random_value().replace("=", "&").replace("%", "&"))
+        # A JSON logger's line: the value escaped once, as Go writes it.
+        line = '{"msg":"' + canary._go_json(c.value) + '"}'
+
+        class Loki(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                if self.path.startswith("/loki/api/v1/labels"):
+                    body = {"status": "success", "data": ["container_name"]}
+                else:
+                    self.server.queries.append(q["query"][0])
+                    body = {"data": {"result": [{"stream": {"container_name": "fw"}, "values": [["1", line]]}]}}
+                data = json.dumps(body).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *a):
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), Loki)
+        srv.queries = []
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        out = os.path.join(d.root, "round")
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = collect.main(["--out", out, "--no-docker", "--no-host", "--loki", f"http://127.0.0.1:{srv.server_port}"])
+        self.assertEqual(code, 0)
+        self.assertEqual(srv.queries, ['{container_name=~".+"}'])
+        hits, _, _ = canary.scan([c], [out], [])
+        self.assertIn("json-go", {h.form for h in hits})
 
     @unittest.skipUnless(os.name == "posix" and hasattr(os, "geteuid") and os.geteuid() != 0, "POSIX, not root")
     def test_an_unreadable_directory_inside_a_source_is_named(self):

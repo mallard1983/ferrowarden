@@ -92,8 +92,11 @@ python3 -I testing/canary/collect.py --out /var/tmp/round-1 \
     --metrics http://127.0.0.1:9095/metrics --metrics-token-file secrets/metrics_token
 python3 -I testing/canary/canary.py scan --manifest ~/canaries/manifest.json \
     --bitwarden-export ~/canaries/export.json --issued http://127.0.0.1:7777 \
+    --allow '<id>-file=/var/tmp/round-1/fs/ssh-target.tar!srv/protected/canary-<id>.env' \
     --report ~/canaries/round-1.json /var/tmp/round-1
 ```
+
+Give one `--allow` for each host file, with its id and the place you put it on the host ([Making them](#making-them)).
 
 `collect.py` gathers, into a new private directory: every container's log and `docker inspect`, every Docker volume (through a read-only container with no network), the exported file system of the SSH target containers, the systemd journal and `/var/log`, the agent's home (its transcripts, MCP logs and shell history), every line Loki holds, and one scrape of `/metrics`. Add `--path` for anything else, such as Wazuh's archives or `/tmp` of a host. As root, the swap device can be searched directly: `canary.py scan ... /dev/<swap partition>`.
 
@@ -103,7 +106,7 @@ python3 -I testing/canary/canary.py scan --manifest ~/canaries/manifest.json \
 - `--bitwarden-export`: an unencrypted JSON export of the test **organisation**, made after the round from its Admin Console (Admin Console, then Export vault). The canary items are the organisation's, so an export of your own vault, or one from elsewhere, can leave them out. It holds what Ferrowarden made or changed during the round, a created credential's password, a rotated one and the earlier ones in the password history, which no manifest can know. Keep it in the manifest's directory, mode 0600;
 - `--issued`: the mock API's list of the tokens and passwords it issued or was given.
 
-The answer names each hit by id, label, form and place, never by value. The exit code is 0 for no leak, 1 for a leak, and 2 when nothing is decided: an error, or no leak found while something asked for could not be searched in full (a path that does not exist, a directory that could not be listed, a tar or gzip file that could not be read to the end, or nothing searched at all; each is named). A path inside the directory of the manifest or the export is refused: that directory is never searched, so the scan would say it was clean. `--report` writes the hits as JSON (mode 0600). A hit is no leak when the value is visible by design (a username) or found where it belongs (`--allow`, or the host files' own place).
+The answer names each hit by id, label, form and place, never by value. The exit code is 0 for no leak, 1 for a leak, and 2 when nothing is decided: an error, or no leak found while something asked for could not be searched in full (a path that does not exist, a directory that could not be listed, a tar or gzip file that could not be read to the end, or nothing searched at all; each is named). A path inside the directory of the manifest or the export is refused: that directory is never searched, so the scan would say it was clean. `--report` writes the hits as JSON (mode 0600). A hit is no leak when the value is visible by design (a username) or found where it belongs (`--allow`).
 
 `collect.py` also exits 2 when a source was not collected in full (a Docker command that failed, a directory it could not read, Loki or `/metrics` not answering), naming each: a clean scan of such a collection does not judge the round. Run it as a user that can read the agent's home and `/var/log`, or as root. It reads Loki by asking for every label name and then each label's streams, over the last week by default (`--loki-hours`), so a three-day soak is covered.
 

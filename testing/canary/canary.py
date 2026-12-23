@@ -357,7 +357,8 @@ def forms(value: str) -> list[tuple[str, bytes]]:
     out.append(("json-unicode", "".join(f"\\u{ord(c):04x}" for c in value).encode("ascii")))
     out.append(("html", html.escape(value, quote=True).encode("utf-8")))
     out.append(("html-min", html.escape(value, quote=False).encode("utf-8")))
-    out.append(("html-quot", html.escape(value, quote=True).replace("&#x27;", "&#39;").encode("utf-8")))
+    # Go's html.EscapeString and text/template: `&#34;` and `&#39;`.
+    out.append(("html-go", html.escape(value, quote=True).replace("&quot;", "&#34;").replace("&#x27;", "&#39;").encode("utf-8")))
     quoted = urllib.parse.quote(value, safe="")
     out.append(("url", quoted.encode("ascii")))
     out.append(("url-lower", re.sub(r"%[0-9A-F]{2}", lambda m: m.group(0).lower(), quoted).encode("ascii")))
@@ -460,8 +461,9 @@ class Targets:
     """The files to search, and what could not be searched.
 
     Directories are walked without following links. A tar file (compressed or
-    not) is searched member by member, named `tar!member`, streamed; a gzip
-    file or member is searched decompressed, and also as it is. A path given
+    not) is searched as it is and also member by member, named `tar!member`,
+    streamed; a gzip file or member is searched decompressed, and also as it
+    is. A path given
     on the command line is followed if it is a link (a device such as
     /dev/mapper/swap is one). `-` is stdin. Every directory in `skip` (the
     value files' own) is left out wherever it is met.
@@ -519,22 +521,11 @@ class Targets:
         regular = stat.S_ISREG(st.st_mode)
         if not (regular or stat.S_ISBLK(st.st_mode) or stat.S_ISCHR(st.st_mode)):
             return
-        is_tar = False
-        if regular:
-            try:
-                is_tar = tarfile.is_tarfile(p)
-            except OSError as e:
-                self.problem(p, f"not readable ({e.__class__.__name__})")
-                return
-        if is_tar:
-            members = 0
-            for item in self.tar_members(p):
-                members += 1
-                yield item
-            if members:
-                return
-            # A "tar" with no member (a file that starts with zero blocks, as
-            # swap or a sparse file can) is searched as it is.
+        # A file is always searched as it is (and, if it is gzip, decompressed),
+        # tar or not: what a tar reader stops before (a bad header, a second
+        # archive after the first, a "tar" that is only zero blocks, as swap
+        # can be) is still searched. A tar's members are searched besides, so
+        # a compressed member is searched decompressed.
         try:
             f = open(p, "rb")
         except OSError as e:
@@ -547,6 +538,14 @@ class Targets:
                 if f.read(2) == b"\x1f\x8b":
                     f.seek(0)
                     yield from self.gunzip(f, p)
+        if regular:
+            try:
+                is_tar = tarfile.is_tarfile(p)
+            except (OSError, EOFError, zlib.error, tarfile.TarError) as e:
+                self.problem(p, f"not read as a tar ({e.__class__.__name__})")
+                is_tar = False
+            if is_tar:
+                yield from self.tar_members(p)
 
     def gunzip(self, f: BinaryIO, where: str) -> Iterator[tuple[str, BinaryIO]]:
         g = gzip.GzipFile(fileobj=f, mode="rb")
@@ -555,7 +554,9 @@ class Targets:
     def tar_members(self, p: str) -> Iterator[tuple[str, BinaryIO]]:
         try:
             with tarfile.open(p, "r:*") as t:
+                members = 0
                 for m in t:
+                    members += 1
                     name = f"{p}!{m.name}"
                     if not m.isfile() or self.excluded(name):
                         continue
@@ -567,6 +568,22 @@ class Targets:
                     if f.read(2) == b"\x1f\x8b":
                         f.seek(0)
                         yield from self.gunzip(f, name)
+                # tarfile takes a bad header after the first for the end of
+                # the archive. The file was searched as it is, so nothing in
+                # it is unsearched, but a compressed member after that point
+                # was not decompressed: in a real tar (one with a member), only
+                # zero blocks may follow the last header. A "tar" of zero
+                # blocks and then data (a sparse file) is no tar.
+                if not members:
+                    return
+                t.fileobj.seek(t.offset)
+                while True:
+                    block = t.fileobj.read(1 << 16)
+                    if not block:
+                        break
+                    if block.strip(b"\0"):
+                        self.problem(p, "tar has data after the last member read (a bad header or a second archive)")
+                        break
         except (tarfile.TarError, OSError, EOFError, zlib.error) as e:
             self.problem(p, f"tar not fully read ({e.__class__.__name__})")
 
@@ -580,7 +597,7 @@ def scan(canaries: list[Canary], paths: list[str], exclude: list[str], skip: lis
         count += 1
         try:
             hits.extend(matcher.scan_stream(f, where))
-        except (OSError, EOFError, zlib.error) as e:
+        except (OSError, EOFError, zlib.error, tarfile.TarError) as e:
             targets.problem(where, f"read stopped ({e.__class__.__name__})")
     if count == 0:
         targets.problem("(all)", "nothing was searched")
