@@ -496,6 +496,7 @@ tls_key_file = "/run/certs/server.key"
 # [[ssh.targets.rules]]                       # without a rule, a target allows no command
 # allow = "ls -l /opt/stacks"
 # kind  = "read"
+# reads = ["/opt/stacks"]                     # a read rule needs reads (or a profile with a cwd)
 
 
 # ── Logging ──────────────────────────────────────────────────────────────────
