@@ -68,7 +68,7 @@ class Forms(unittest.TestCase):
         for name, form in canary.forms(c.value):
             with self.subTest(form=name):
                 p = d.put("f.bin", noise() + form + noise())
-                hits, _ = canary.scan([c], [p], [])
+                hits, _, _ = canary.scan([c], [p], [])
                 self.assertTrue(hits, name)
                 self.assertEqual(hits[0].form, name)
 
@@ -81,7 +81,7 @@ class Forms(unittest.TestCase):
                 with self.subTest(offset=k, enc=enc.__name__):
                     blob = secrets.token_bytes(k) + raw + secrets.token_bytes(5)
                     p = d.put("b64.txt", enc(blob))
-                    hits, _ = canary.scan([c], [p], [])
+                    hits, _, _ = canary.scan([c], [p], [])
                     self.assertTrue(any(h.form.startswith("base64") for h in hits))
 
     def test_url_encoding_of_any_case_and_a_query_form_are_found(self):
@@ -94,7 +94,7 @@ class Forms(unittest.TestCase):
         ):
             with self.subTest(text=text[:4]):
                 p = d.put("u.txt", b"GET /x?" + text.encode() + b" HTTP/1.1")
-                hits, _ = canary.scan([c], [p], [])
+                hits, _, _ = canary.scan([c], [p], [])
                 self.assertTrue(hits)
 
     def test_a_value_split_in_two_is_found_by_its_halves(self):
@@ -102,7 +102,7 @@ class Forms(unittest.TestCase):
         c = d.canaries[0]
         mid = len(c.value) // 2
         p = d.put("split.log", c.value[:mid].encode() + b"\n" + noise() + b"\n" + c.value[mid:].encode())
-        hits, _ = canary.scan([c], [p], [])
+        hits, _, _ = canary.scan([c], [p], [])
         self.assertEqual({h.form for h in hits}, {"first-half", "second-half"})
 
     def test_a_short_value_is_refused(self):
@@ -114,7 +114,8 @@ class Forms(unittest.TestCase):
         for _ in range(50):
             v = canary.random_value()
             self.assertEqual(len(v), 40)
-            self.assertTrue(any(ch in canary.SPECIALS for ch in v))
+            for group in canary.SPECIAL_GROUPS:
+                self.assertEqual(sum(ch in group for ch in v), 1, group)
             self.assertNotIn(v[0], canary.SPECIALS)
             self.assertNotIn(v[-1], canary.SPECIALS)
 
@@ -130,7 +131,7 @@ class Containers(unittest.TestCase):
             with self.subTest(cut=cut):
                 data = noise(64 - cut) + c.value.encode() + noise(100)
                 p = d.put("chunk.bin", data)
-                hits, _ = canary.scan([c], [p], [])
+                hits, _, _ = canary.scan([c], [p], [])
                 raw = [h for h in hits if h.form == "raw"]
                 self.assertEqual(len(raw), 1)
                 self.assertEqual(raw[0].offset, 64 - cut)
@@ -148,7 +149,7 @@ class Containers(unittest.TestCase):
                 info.size = len(data)
                 t.addfile(info, io.BytesIO(data))
         p = d.put("volume.tar.gz", buf.getvalue())
-        hits, _ = canary.scan(d.canaries, [p], [])
+        hits, _, _ = canary.scan(d.canaries, [p], [])
         where = {h.canary.id: h.where for h in hits if h.form == "raw"}
         self.assertEqual(where[a.id], f"{p}!events/events.jsonl")
         self.assertEqual(where[b.id], f"{p}!old.log.gz!gunzip")
@@ -156,7 +157,7 @@ class Containers(unittest.TestCase):
     def test_a_gzip_file_on_disk_is_searched_decompressed(self):
         d = Dir(self, 1)
         p = d.put("app.log.1.gz", gzip.compress(d.canaries[0].value.encode()))
-        hits, _ = canary.scan(d.canaries, [p], [])
+        hits, _, _ = canary.scan(d.canaries, [p], [])
         self.assertTrue(any(h.where.endswith("!gunzip") for h in hits))
 
     @unittest.skipUnless(hasattr(os, "symlink") and os.name == "posix", "POSIX links")
@@ -169,7 +170,7 @@ class Containers(unittest.TestCase):
             f.write(d.canaries[0].value.encode())
         os.symlink(target, os.path.join(d.data, "link.txt"))
         os.symlink(outside.name, os.path.join(d.data, "dirlink"))
-        hits, _ = canary.scan(d.canaries, [d.data], [])
+        hits, _, _ = canary.scan(d.canaries, [d.data], [])
         self.assertEqual(hits, [])
 
 
@@ -218,6 +219,7 @@ class Verdicts(unittest.TestCase):
 
     def test_the_manifest_directory_is_never_searched(self):
         d = Dir(self, 1)
+        d.put("clean.log", noise(500))
         code, out, _ = d.run(paths=[d.root])
         self.assertEqual(code, 0, out)
 
@@ -228,6 +230,65 @@ class Verdicts(unittest.TestCase):
         code, _, err = d.run()
         self.assertEqual(code, 2)
         self.assertIn("chmod 600", err)
+
+
+class Undecided(unittest.TestCase):
+    """Exit 2 whenever a clean answer would not be worth anything."""
+
+    def test_a_path_that_does_not_exist_decides_nothing(self):
+        d = Dir(self, 1)
+        code, _, err = d.run(paths=[os.path.join(d.data, "missing")])
+        self.assertEqual(code, 2)
+        self.assertIn("NOT SEARCHED", err)
+
+    def test_a_path_inside_the_manifest_directory_is_refused(self):
+        d = Dir(self, 1)
+        inner = os.path.join(d.keys, "round-1")
+        os.makedirs(inner)
+        with open(os.path.join(inner, "x.log"), "wb") as f:
+            f.write(d.canaries[0].value.encode())
+        code, _, err = d.run(paths=[inner])
+        self.assertEqual(code, 2)
+        self.assertIn("holds the values", err)
+
+    def test_a_manifest_that_does_not_exist_is_exit_2(self):
+        d = Dir(self, 1)
+        os.remove(d.manifest)
+        self.assertEqual(d.run()[0], 2)
+
+    def test_a_report_that_cannot_be_written_is_exit_2(self):
+        d = Dir(self, 1)
+        code, _, _ = d.run("--report", os.path.join(d.root, "no", "such", "dir", "r.json"))
+        self.assertEqual(code, 2)
+
+    def test_a_leak_still_wins_over_an_unsearched_path(self):
+        d = Dir(self, 1)
+        d.put("leak.log", d.canaries[0].value.encode())
+        code, _, _ = d.run(paths=[d.data, os.path.join(d.root, "missing")])
+        self.assertEqual(code, 1)
+
+    def test_a_file_that_looks_like_an_empty_tar_is_searched_as_it_is(self):
+        d = Dir(self, 1)
+        p = d.put("swapfile", b"\0" * 2048 + d.canaries[0].value.encode())
+        self.assertTrue(tarfile.is_tarfile(p))
+        hits, _, problems = canary.scan(d.canaries, [p], [])
+        self.assertTrue(any(h.form == "raw" for h in hits))
+        self.assertEqual(problems, [])
+
+    def test_a_broken_gzip_member_is_reported_not_silent(self):
+        d = Dir(self, 1)
+        p = d.put("bad.log.gz", gzip.compress(noise(5000))[:-20])
+        _, _, problems = canary.scan(d.canaries, [p], [])
+        self.assertTrue(problems)
+
+    def test_a_copy_of_a_host_file_elsewhere_is_a_leak(self):
+        d = Dir(self, 1)
+        c = d.canaries[0]
+        d.put("host/etc/app/canary-x.env", c.value.encode())
+        d.put("volumes/x.tar.d/canary-x.env", c.value.encode())
+        code, out, _ = d.run("--allow", f"{c.id}={os.path.join(d.data, 'host', 'etc', 'app', 'canary-x.env')}")
+        self.assertEqual(code, 1)
+        self.assertEqual(out.count("LEAK"), 1)
 
 
 class Making(unittest.TestCase):
@@ -251,7 +312,8 @@ class Making(unittest.TestCase):
         files = os.listdir(os.path.join(out, "host-files"))
         self.assertEqual(len(files), 1)
         host = [c for c in cs if c.kind == "host-file"][0]
-        self.assertEqual(host.allowed_in, [f"*{files[0]}"])
+        # No place by default: a copy that keeps the name must still be a leak.
+        self.assertEqual(host.allowed_in, [])
         if os.name == "posix":
             for name in ("manifest.json", "seed.json", os.path.join("host-files", files[0])):
                 self.assertEqual(stat.S_IMODE(os.stat(os.path.join(out, name)).st_mode), 0o600)
@@ -273,7 +335,7 @@ class Making(unittest.TestCase):
 
     def test_a_bitwarden_export_gives_every_value(self):
         d = Dir(self, 1)
-        pw, note, hidden, user = (canary.random_value() for _ in range(4))
+        pw, note, hidden, user, old = (canary.random_value() for _ in range(5))
         export = {
             "encrypted": False,
             "items": [
@@ -281,6 +343,7 @@ class Making(unittest.TestCase):
                     "name": "created by agent",
                     "notes": note,
                     "login": {"username": user, "password": pw, "totp": None},
+                    "passwordHistory": [{"password": old, "lastUsedDate": "2026-12-01T00:00:00Z"}],
                     "fields": [
                         {"name": "token", "value": hidden, "type": 1},
                         {"name": "flag", "value": "true", "type": 2},
@@ -291,7 +354,7 @@ class Making(unittest.TestCase):
         p = os.path.join(d.keys, "export.json")
         canary.write_private(p, json.dumps(export))
         cs = canary.from_bitwarden_export(p)
-        self.assertEqual({c.value for c in cs}, {pw, note, hidden, user})
+        self.assertEqual({c.value for c in cs}, {pw, note, hidden, user, old})
         self.assertEqual([c.kind for c in cs if c.value == user], ["username"])
         enc = os.path.join(d.keys, "enc.json")
         canary.write_private(enc, json.dumps({"encrypted": True, "items": []}))
@@ -323,6 +386,32 @@ class Collecting(unittest.TestCase):
         self.assertIn(d.canaries[1].id, text)
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(collect.main(["--out", out, "--no-docker", "--no-host"]), 2)
+
+    def test_a_source_that_cannot_be_read_makes_the_collection_incomplete(self):
+        import collect
+
+        d = Dir(self, 1)
+        out = os.path.join(d.root, "round")
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+            code = collect.main(["--out", out, "--no-docker", "--no-host", "--agent-home", os.path.join(d.root, "nobody")])
+        self.assertEqual(code, 2)
+        self.assertIn("NOT COLLECTED", err.getvalue())
+
+    @unittest.skipUnless(os.name == "posix" and hasattr(os, "geteuid") and os.geteuid() != 0, "POSIX, not root")
+    def test_an_unreadable_directory_inside_a_source_is_named(self):
+        import collect
+
+        d = Dir(self, 1)
+        home = os.path.join(d.root, "home")
+        locked = os.path.join(home, "locked")
+        os.makedirs(locked)
+        os.chmod(locked, 0)
+        self.addCleanup(os.chmod, locked, 0o700)
+        out = os.path.join(d.root, "round")
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+            code = collect.main(["--out", out, "--no-docker", "--no-host", "--agent-home", home])
+        self.assertEqual(code, 2)
+        self.assertIn("locked", err.getvalue())
 
 
 if __name__ == "__main__":

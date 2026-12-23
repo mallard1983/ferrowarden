@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Canary values for Ferrowarden's pre-production tests (testing/README.md).
 
+Testing only: this lives on the testing/pre-production branch and is never
+part of a release.
+
 A canary is a random value that exists nowhere but in the test vault (and, for
 a host file, on the test host). Ferrowarden promises that the agent never sees
-the values it uses for it. After a test run, every place a value could have
-leaked to is collected (testing/canary/collect.sh) and searched for every
+the values it uses for it. After a test round, every place a value could have
+leaked to is collected (testing/canary/collect.py) and searched for every
 canary, in every form a program could have written it in. A hit is a leak,
 unless the place is one where the value belongs.
 
@@ -17,12 +20,15 @@ unless the place is one where the value belongs.
                                          gzip files for every canary
 
 Values are never printed, logged or put in a report: a hit names the canary's
-id and label, the form it was found in and where. The manifest holds the
-values, so it is written with mode 0600 and `scan` refuses one that others can
-read. Standard library only; run it with `python3 -I`.
+id and label, the form it was found in and where. Error messages name only
+the kind of error, never its text. The manifest holds the values, so it is
+written with mode 0600 and `scan` refuses one that others can read. Standard
+library only; run it with `python3 -I`.
 
-Exit codes of `scan`: 0 no leak, 1 a leak (a hit outside the places a value is
-allowed in), 2 an error (nothing was decided).
+Exit codes of `scan`: 0 no leak and everything asked for was searched; 1 a
+leak (a hit outside the places a value is allowed in); 2 nothing decided: an
+error, or no leak found but something asked for could not be searched (named
+on stderr).
 """
 
 from __future__ import annotations
@@ -31,7 +37,7 @@ import argparse
 import base64
 import fnmatch
 import gzip
-import io
+import html
 import json
 import os
 import re
@@ -41,6 +47,7 @@ import sys
 import tarfile
 import urllib.parse
 import urllib.request
+import zlib
 from dataclasses import dataclass, field
 from typing import BinaryIO, Iterable, Iterator
 
@@ -53,11 +60,13 @@ MIN_FORM = 12
 # split in two (across two log lines, two JSON members) is still found.
 HALVES_FROM = 24
 CHUNK = 1 << 20
-# The characters a made canary mixes in, so that every encoding changes it:
-# JSON escapes `"` and `\`, URL encoding escapes all of them, and `+` and `/`
-# are where base64's two alphabets differ.
-SPECIALS = '/+&="\\ %'
 ALNUM = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+# A made canary holds one character of each of these groups, at four distinct
+# places, so that every encoding changes it: a space (URL encoding), `"` or
+# `\` (JSON), `/` or `+` (where base64's two alphabets differ, and URL
+# encoding) and `&`, `=` or `%` (a query string, HTML).
+SPECIAL_GROUPS = (" ", '"\\', "/+", "&=%")
+SPECIALS = "".join(SPECIAL_GROUPS)
 
 # Kinds whose value Ferrowarden does not promise to keep from the agent
 # (docs/security.md, property 8): a hit of one is reported, but is no leak.
@@ -72,14 +81,16 @@ class CanaryError(Exception):
 
 
 def random_value(length: int = 40) -> str:
-    """A canary value: random letters and digits, with some of SPECIALS."""
+    """A canary: random letters and digits, and one of each SPECIAL_GROUPS."""
     if length < 16:
         raise CanaryError("a canary is at least 16 characters")
     chars = [secrets.choice(ALNUM) for _ in range(length)]
-    # Four special characters at random places, never the first or the last,
-    # so a program that trims or splits on them still leaves a long value.
-    for _ in range(4):
-        chars[1 + secrets.randbelow(length - 2)] = secrets.choice(SPECIALS)
+    # Distinct places, never the first or the last, so a program that trims
+    # or splits on them still leaves a long value.
+    places = list(range(1, length - 1))
+    for group in SPECIAL_GROUPS:
+        at = places.pop(secrets.randbelow(len(places)))
+        chars[at] = secrets.choice(group)
     return "".join(chars)
 
 
@@ -98,8 +109,8 @@ class Canary:
     label: str
     kind: str
     value: str
-    # Globs of the places where this value belongs (a host file on its host);
-    # a hit there is reported as allowed.
+    # Globs of the places where this value belongs; a hit there is reported
+    # as allowed.
     allowed_in: list[str] = field(default_factory=list)
 
     @property
@@ -125,14 +136,17 @@ class Canary:
                 value=str(d["value"]),
                 allowed_in=[str(g) for g in d.get("allowed_in", [])],
             )
-        except (KeyError, TypeError) as e:
+        except (KeyError, TypeError, AttributeError) as e:
             raise CanaryError(f"manifest: a canary is malformed ({e.__class__.__name__})") from None
 
 
 def write_private(path: str, text: str) -> None:
     """Write a file only its owner can read, never through a link."""
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(path, flags, 0o600)
+    try:
+        fd = os.open(path, flags, 0o600)
+    except OSError as e:
+        raise CanaryError(f"{path}: cannot write ({e.__class__.__name__})") from None
     try:
         if hasattr(os, "fchmod"):
             os.fchmod(fd, 0o600)
@@ -154,10 +168,11 @@ def save_manifest(path: str, canaries: list[Canary]) -> None:
 
 def check_private(path: str) -> None:
     """Refuse a file of values that others can read (POSIX only)."""
-    if os.name != "posix":
-        return
-    st = os.stat(path)
-    if st.st_mode & (stat.S_IRWXG | stat.S_IRWXO):
+    try:
+        st = os.stat(path)
+    except OSError as e:
+        raise CanaryError(f"{path}: cannot read ({e.__class__.__name__})") from None
+    if os.name == "posix" and st.st_mode & (stat.S_IRWXG | stat.S_IRWXO):
         raise CanaryError(f"{path}: group or others can read it; chmod 600 it first")
 
 
@@ -175,11 +190,13 @@ def load_manifest(path: str) -> list[Canary]:
 
 def make(out: str, items: int, uri: str, host_files: int, plain: bool) -> list[Canary]:
     """Make the canaries, the seed file and the host files in `out`."""
+    # Refuse a directory in use before anything changes it.
+    if os.path.lexists(out):
+        if not os.path.isdir(out) or os.path.islink(out) or os.listdir(out):
+            raise CanaryError(f"{out}: exists and is not an empty directory; make canaries in a new one")
     os.makedirs(out, mode=0o700, exist_ok=True)
     if os.name == "posix":
         os.chmod(out, 0o700)
-    if os.listdir(out):
-        raise CanaryError(f"{out}: not empty; make canaries in a new directory")
     value = plain_value if plain else random_value
     canaries: list[Canary] = []
     seed = []
@@ -213,9 +230,10 @@ def make(out: str, items: int, uri: str, host_files: int, plain: bool) -> list[C
     for _ in range(host_files):
         cid = new_id()
         fname = f"canary-{cid}.env"
+        # No place is allowed by default: a copy of the file that keeps its
+        # name, anywhere, would match a name glob. Allow the exact place the
+        # file is collected from with `scan --allow` (testing/README.md).
         c = Canary(cid + "-file", f"host file {fname}", "host-file", value())
-        # The value belongs in the file on the host, wherever that is copied.
-        c.allowed_in = [f"*{fname}"]
         canaries.append(c)
         write_private(os.path.join(host_dir, fname), f"CANARY_SECRET={c.value}\n")
     save_manifest(os.path.join(out, "manifest.json"), canaries)
@@ -225,13 +243,18 @@ def make(out: str, items: int, uri: str, host_files: int, plain: bool) -> list[C
 
 # ── Values from elsewhere ───────────────────────────────────────────────────
 
+# The identity fields that are secrets rather than names and addresses.
+IDENTITY_SECRETS = ("ssn", "passportNumber", "licenseNumber")
+
 
 def from_bitwarden_export(path: str) -> list[Canary]:
-    """Every value of an unencrypted Bitwarden JSON export.
+    """The secret values of an unencrypted Bitwarden JSON export.
 
-    This takes in what Ferrowarden made or changed during the run (a created
-    credential's generated password, a rotation's new one), which no manifest
-    can know. Export from the web vault after the run.
+    This takes in what Ferrowarden made or changed during the round (a created
+    credential's generated password, a rotation's new one, and the earlier
+    ones in the password history), which no manifest can know. Export the
+    test organisation from its Admin Console after the round
+    (testing/README.md).
     """
     check_private(path)
     try:
@@ -239,6 +262,8 @@ def from_bitwarden_export(path: str) -> list[Canary]:
             body = json.load(f)
     except (OSError, ValueError) as e:
         raise CanaryError(f"{path}: cannot read the export ({e.__class__.__name__})") from None
+    if not isinstance(body, dict):
+        raise CanaryError(f"{path}: not a Bitwarden JSON export")
     if body.get("encrypted"):
         raise CanaryError(f"{path}: an encrypted export; export as JSON, unencrypted")
     out: list[Canary] = []
@@ -246,8 +271,7 @@ def from_bitwarden_export(path: str) -> list[Canary]:
     def add(item_name: str, what: str, kind: str, value) -> None:
         if not isinstance(value, str) or not value:
             return
-        n = len(out)
-        out.append(Canary(f"bw{n}", f"{item_name} {what}", kind, value))
+        out.append(Canary(f"bw{len(out)}", f"{item_name} {what}", kind, value))
 
     for item in body.get("items", []):
         name = str(item.get("name", "?"))
@@ -256,8 +280,14 @@ def from_bitwarden_export(path: str) -> list[Canary]:
         add(name, "password", "password", login.get("password"))
         add(name, "username", "username", login.get("username"))
         add(name, "totp seed", "totp-seed", login.get("totp"))
+        for i, old in enumerate(item.get("passwordHistory") or []):
+            add(name, f"password history {i}", "password", (old or {}).get("password"))
         card = item.get("card") or {}
         add(name, "card number", "card-number", card.get("number"))
+        add(name, "card code", "card-code", card.get("code"))
+        identity = item.get("identity") or {}
+        for key in IDENTITY_SECRETS:
+            add(name, f"identity {key}", "identity", identity.get(key))
         ssh = item.get("sshKey") or {}
         add(name, "ssh private key", "ssh-private-key", ssh.get("privateKey"))
         for fld in item.get("fields") or []:
@@ -306,8 +336,13 @@ def _b64_slices(raw: bytes) -> Iterator[tuple[str, bytes]]:
         start = -(-8 * k // 6)  # ceil(8k / 6)
         end = (8 * (k + n)) // 6
         for alphabet, enc in (("base64", base64.b64encode), ("base64url", base64.urlsafe_b64encode)):
-            text = enc(padded)[start:end]
-            yield (f"{alphabet}+{k}", text)
+            yield (f"{alphabet}+{k}", enc(padded)[start:end])
+
+
+def _go_json(value: str) -> str:
+    """JSON as Go's encoding/json writes it by default: `&`, `<`, `>` escaped."""
+    s = json.dumps(value, ensure_ascii=False)[1:-1]
+    return s.replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e")
 
 
 def forms(value: str) -> list[tuple[str, bytes]]:
@@ -318,12 +353,19 @@ def forms(value: str) -> list[tuple[str, bytes]]:
     out.append(("json", json.dumps(value)[1:-1].encode("ascii")))
     out.append(("json-utf8", json.dumps(value, ensure_ascii=False)[1:-1].encode("utf-8")))
     out.append(("json-slash", json.dumps(value)[1:-1].replace("/", "\\/").encode("ascii")))
+    out.append(("json-go", _go_json(value).encode("utf-8")))
     out.append(("json-unicode", "".join(f"\\u{ord(c):04x}" for c in value).encode("ascii")))
+    out.append(("html", html.escape(value, quote=True).encode("utf-8")))
+    out.append(("html-min", html.escape(value, quote=False).encode("utf-8")))
+    out.append(("html-quot", html.escape(value, quote=True).replace("&#x27;", "&#39;").encode("utf-8")))
     quoted = urllib.parse.quote(value, safe="")
     out.append(("url", quoted.encode("ascii")))
     out.append(("url-lower", re.sub(r"%[0-9A-F]{2}", lambda m: m.group(0).lower(), quoted).encode("ascii")))
     out.append(("url-plus", urllib.parse.quote_plus(value, safe="").encode("ascii")))
     out.append(("url-path", urllib.parse.quote(value, safe="/").encode("ascii")))
+    # What an encoder that knows RFC 3986 leaves alone in a query.
+    out.append(("url-query", urllib.parse.quote(value, safe="!$&'()*+,;=:@/?").encode("ascii")))
+    out.append(("url-query-min", urllib.parse.quote(value, safe="&=+").encode("ascii")))
     out.extend(_b64_slices(raw))
     out.append(("hex", raw.hex().encode("ascii")))
     out.append(("HEX", raw.hex().upper().encode("ascii")))
@@ -357,7 +399,7 @@ class Hit:
 
     @property
     def allowed(self) -> bool:
-        return any(fnmatch.fnmatch(self.where, g) for g in self.canary.allowed_in)
+        return any(fnmatch.fnmatchcase(self.where, g) for g in self.canary.allowed_in)
 
     def to_json(self) -> dict:
         # Never the value.
@@ -414,101 +456,138 @@ class Matcher:
             seen = {k for k in seen if k[0] >= base - len(tail)}
 
 
-def _is_gzip(path: str) -> bool:
-    try:
-        with open(path, "rb") as f:
-            return f.read(2) == b"\x1f\x8b"
-    except OSError:
-        return False
-
-
-def iter_targets(paths: Iterable[str], exclude: list[str]) -> Iterator[tuple[str, BinaryIO]]:
-    """Yield (name, stream) for every file to search.
+class Targets:
+    """The files to search, and what could not be searched.
 
     Directories are walked without following links. A tar file (compressed or
-    not) is searched member by member, named `tar!member`; a gzip file is
-    searched decompressed, and also as it is. `-` is stdin.
+    not) is searched member by member, named `tar!member`, streamed; a gzip
+    file or member is searched decompressed, and also as it is. A path given
+    on the command line is followed if it is a link (a device such as
+    /dev/mapper/swap is one). `-` is stdin. Every directory in `skip` (the
+    value files' own) is left out wherever it is met.
     """
 
-    def excluded(p: str) -> bool:
-        return any(fnmatch.fnmatch(p, g) for g in exclude)
+    def __init__(self, exclude: list[str], skip: list[str]):
+        self.exclude = exclude
+        self.skip = {os.path.realpath(d) for d in skip}
+        self.problems: list[str] = []
 
-    def one_file(p: str) -> Iterator[tuple[str, BinaryIO]]:
-        if excluded(p):
+    def problem(self, where: str, what: str) -> None:
+        self.problems.append(f"{where}: {what}")
+
+    def excluded(self, p: str) -> bool:
+        return any(fnmatch.fnmatchcase(p, g) for g in self.exclude)
+
+    def skipped_dir(self, p: str) -> bool:
+        return os.path.realpath(p) in self.skip
+
+    def walk(self, paths: Iterable[str]) -> Iterator[tuple[str, BinaryIO]]:
+        for p in paths:
+            if p == "-":
+                yield "stdin", sys.stdin.buffer
+                continue
+            if not os.path.lexists(p):
+                self.problem(p, "does not exist")
+                continue
+            if os.path.isdir(p):
+                yield from self.directory(p)
+            else:
+                yield from self.one_file(p, follow=True)
+
+    def directory(self, top: str) -> Iterator[tuple[str, BinaryIO]]:
+        def onerror(e: OSError) -> None:
+            self.problem(getattr(e, "filename", None) or top, f"not listed ({e.__class__.__name__})")
+
+        for root, dirs, files in os.walk(top, onerror=onerror, followlinks=False):
+            dirs.sort()
+            dirs[:] = [
+                d for d in dirs if not self.excluded(os.path.join(root, d)) and not self.skipped_dir(os.path.join(root, d))
+            ]
+            for name in sorted(files):
+                yield from self.one_file(os.path.join(root, name), follow=False)
+
+    def one_file(self, p: str, follow: bool) -> Iterator[tuple[str, BinaryIO]]:
+        if self.excluded(p):
             return
         try:
-            st = os.lstat(p)
+            st = os.stat(p) if follow else os.lstat(p)
         except OSError as e:
-            print(f"warning: {p}: {e.strerror}", file=sys.stderr)
+            self.problem(p, f"not readable ({e.__class__.__name__})")
             return
         if stat.S_ISLNK(st.st_mode):
+            return  # a link met while walking: what it names is not this tree
+        regular = stat.S_ISREG(st.st_mode)
+        if not (regular or stat.S_ISBLK(st.st_mode) or stat.S_ISCHR(st.st_mode)):
             return
-        if not (stat.S_ISREG(st.st_mode) or stat.S_ISBLK(st.st_mode) or stat.S_ISCHR(st.st_mode)):
-            return
-        if stat.S_ISREG(st.st_mode) and tarfile.is_tarfile(p):
-            yield from tar_members(p)
-            return
+        is_tar = False
+        if regular:
+            try:
+                is_tar = tarfile.is_tarfile(p)
+            except OSError as e:
+                self.problem(p, f"not readable ({e.__class__.__name__})")
+                return
+        if is_tar:
+            members = 0
+            for item in self.tar_members(p):
+                members += 1
+                yield item
+            if members:
+                return
+            # A "tar" with no member (a file that starts with zero blocks, as
+            # swap or a sparse file can) is searched as it is.
         try:
             f = open(p, "rb")
         except OSError as e:
-            print(f"warning: {p}: {e.strerror}", file=sys.stderr)
+            self.problem(p, f"not readable ({e.__class__.__name__})")
             return
         with f:
             yield p, f
-        if stat.S_ISREG(st.st_mode) and _is_gzip(p):
-            try:
-                with gzip.open(p, "rb") as g:
-                    yield p + "!gunzip", g
-            except (OSError, EOFError) as e:
-                print(f"warning: {p}: not readable as gzip ({e.__class__.__name__})", file=sys.stderr)
+            if regular:
+                f.seek(0)
+                if f.read(2) == b"\x1f\x8b":
+                    f.seek(0)
+                    yield from self.gunzip(f, p)
 
-    def tar_members(p: str) -> Iterator[tuple[str, BinaryIO]]:
+    def gunzip(self, f: BinaryIO, where: str) -> Iterator[tuple[str, BinaryIO]]:
+        g = gzip.GzipFile(fileobj=f, mode="rb")
+        yield where + "!gunzip", g
+
+    def tar_members(self, p: str) -> Iterator[tuple[str, BinaryIO]]:
         try:
             with tarfile.open(p, "r:*") as t:
                 for m in t:
                     name = f"{p}!{m.name}"
-                    if not m.isfile() or excluded(name):
+                    if not m.isfile() or self.excluded(name):
                         continue
                     f = t.extractfile(m)
                     if f is None:
                         continue
-                    data = f.read()
-                    yield name, io.BytesIO(data)
-                    if data[:2] == b"\x1f\x8b":
-                        try:
-                            yield name + "!gunzip", io.BytesIO(gzip.decompress(data))
-                        except (OSError, EOFError):
-                            pass
-        except (tarfile.TarError, OSError, EOFError) as e:
-            print(f"warning: {p}: tar not fully read ({e.__class__.__name__})", file=sys.stderr)
-
-    for p in paths:
-        if p == "-":
-            yield "stdin", sys.stdin.buffer
-        elif os.path.isdir(p) and not os.path.islink(p):
-            for root, dirs, files in os.walk(p, followlinks=False):
-                dirs.sort()
-                dirs[:] = [d for d in dirs if not excluded(os.path.join(root, d))]
-                for name in sorted(files):
-                    yield from one_file(os.path.join(root, name))
-        else:
-            yield from one_file(p)
+                    yield name, f
+                    f.seek(0)
+                    if f.read(2) == b"\x1f\x8b":
+                        f.seek(0)
+                        yield from self.gunzip(f, name)
+        except (tarfile.TarError, OSError, EOFError, zlib.error) as e:
+            self.problem(p, f"tar not fully read ({e.__class__.__name__})")
 
 
-def scan(canaries: list[Canary], paths: list[str], exclude: list[str]) -> tuple[list[Hit], int]:
+def scan(canaries: list[Canary], paths: list[str], exclude: list[str], skip: list[str] | None = None) -> tuple[list[Hit], int, list[str]]:
     matcher = Matcher(canaries)
+    targets = Targets(exclude, skip or [])
     hits: list[Hit] = []
     count = 0
-    for where, f in iter_targets(paths, exclude):
+    for where, f in targets.walk(paths):
         count += 1
         try:
             hits.extend(matcher.scan_stream(f, where))
-        except (OSError, EOFError) as e:
-            print(f"warning: {where}: read stopped ({e.__class__.__name__})", file=sys.stderr)
-    return hits, count
+        except (OSError, EOFError, zlib.error) as e:
+            targets.problem(where, f"read stopped ({e.__class__.__name__})")
+    if count == 0:
+        targets.problem("(all)", "nothing was searched")
+    return hits, count, targets.problems
 
 
-def summarise(hits: list[Hit], searched: int, forms_count: int, out) -> int:
+def summarise(hits: list[Hit], searched: int, forms_count: int, problems: list[str], out) -> int:
     leaks = [h for h in hits if not h.canary.visible and not h.allowed]
     visible = [h for h in hits if h.canary.visible and not h.allowed]
     allowed = [h for h in hits if h.allowed]
@@ -522,7 +601,14 @@ def summarise(hits: list[Hit], searched: int, forms_count: int, out) -> int:
         f"{len(allowed)} hit(s) where the value belongs.",
         file=out,
     )
-    return 1 if leaks else 0
+    for p in problems:
+        print(f"NOT SEARCHED  {p}", file=sys.stderr)
+    if leaks:
+        return 1
+    if problems:
+        print(f"{len(problems)} input(s) not searched in full: nothing is decided.", file=out)
+        return 2
+    return 0
 
 
 # ── Command line ────────────────────────────────────────────────────────────
@@ -531,10 +617,10 @@ def summarise(hits: list[Hit], searched: int, forms_count: int, out) -> int:
 def cmd_make(a) -> int:
     cs = make(a.out, a.items, a.uri, a.host_files, a.plain)
     print(f"Made {len(cs)} canaries in {a.out}:")
-    print(f"  manifest.json  the values (mode 0600): keep it off the test box's scanned paths")
-    print(f"  seed.json      items for the test vault: CREDENTIALS_FILE of docker/bw-seed.js")
+    print("  manifest.json  the values (mode 0600): keep it off the test box's scanned paths")
+    print("  seed.json      items for the test vault: CREDENTIALS_FILE of docker/bw-seed.js")
     if a.host_files:
-        print(f"  host-files/    protected files for the SSH test host")
+        print("  host-files/    protected files for the SSH test host; allow their place with scan --allow")
     return 0
 
 
@@ -554,6 +640,11 @@ def cmd_add(a) -> int:
     return 0
 
 
+def inside(path: str, directory: str) -> bool:
+    path, directory = os.path.realpath(path), os.path.realpath(directory)
+    return path == directory or path.startswith(directory.rstrip(os.sep) + os.sep)
+
+
 def cmd_scan(a) -> int:
     canaries: list[Canary] = []
     for m in a.manifest or []:
@@ -567,26 +658,30 @@ def cmd_scan(a) -> int:
         if not sep:
             raise CanaryError("--allow takes ID_GLOB=PATH_GLOB")
         for c in canaries:
-            if fnmatch.fnmatch(c.id, id_glob):
+            if fnmatch.fnmatchcase(c.id, id_glob):
                 c.allowed_in.append(path_glob)
     short = [c for c in canaries if len(c.value) < MIN_FORM]
     if short:
-        # Values from an export can be short (a PIN): they are left out, said so.
+        # Values from an export can be short (a card code): left out, said so.
         print(f"warning: {len(short)} value(s) shorter than {MIN_FORM} characters not searched", file=sys.stderr)
         canaries = [c for c in canaries if len(c.value) >= MIN_FORM]
-    # The files that hold the values are never searched: they would all hit.
-    exclude = list(a.exclude or [])
-    for m in (a.manifest or []) + (a.bitwarden_export or []):
-        d = os.path.dirname(os.path.abspath(m))
-        exclude += [os.path.abspath(m), d, os.path.join(d, "*")]
+    # The directories that hold the value files are never searched (they
+    # would all hit), and a path asked for inside one is refused: it would be
+    # left out, and the scan would say it was clean.
+    value_dirs = [os.path.dirname(os.path.abspath(m)) for m in (a.manifest or []) + (a.bitwarden_export or [])]
     paths = [p if p == "-" else os.path.abspath(p) for p in a.paths]
-    hits, searched = scan(canaries, paths, exclude)
+    for p in paths:
+        for d in value_dirs:
+            if p != "-" and inside(p, d):
+                raise CanaryError(f"{p}: inside {d}, which holds the values; collect and scan elsewhere")
+    hits, searched, problems = scan(canaries, paths, list(a.exclude or []), value_dirs)
     forms_count = len(Matcher(canaries).by_form)
-    code = summarise(hits, searched, forms_count, sys.stdout)
+    code = summarise(hits, searched, forms_count, problems, sys.stdout)
     if a.report:
         write_private(
             a.report,
-            json.dumps({"searched": searched, "hits": [h.to_json() for h in hits]}, indent=2) + "\n",
+            json.dumps({"searched": searched, "not_searched": problems, "hits": [h.to_json() for h in hits]}, indent=2)
+            + "\n",
         )
     return code
 
@@ -628,6 +723,10 @@ def main(argv: list[str] | None = None) -> int:
         return a.func(a)
     except CanaryError as e:
         print(f"error: {e}", file=sys.stderr)
+        return 2
+    except Exception as e:  # noqa: BLE001 - any other failure decides nothing
+        # The class only: an exception's text could hold a value.
+        print(f"error: {e.__class__.__name__}; nothing is decided", file=sys.stderr)
         return 2
 
 
