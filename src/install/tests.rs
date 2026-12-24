@@ -215,6 +215,131 @@ fn installs_a_file_and_answers_ok() {
     assert_eq!(h.spent_entries(), 1);
 }
 
+fn temp_name() -> String {
+    let mut random = [0u8; 16];
+    fsx::fill_random(&mut random).unwrap();
+    format!(".fwinst-{}", fsx::hex(&random))
+}
+
+#[test]
+fn an_install_removes_what_a_killed_install_left_and_keeps_a_written_file() {
+    let h = host();
+    let dir = h.root.join("srv/fw-write");
+    // What a helper killed before its rename leaves: a temp file with values.
+    let left = temp_name();
+    std::fs::write(dir.join(&left), temp_name()).unwrap();
+    set_mode(&dir.join(&left), 0o600);
+    // A file an older release installed under such a name: it has a record.
+    let kept = temp_name();
+    std::fs::write(dir.join(&kept), b"installed").unwrap();
+    set_mode(&dir.join(&kept), 0o600);
+    let fs = fsx::Fs::new(h.root.clone(), euid());
+    let written_dir = fs.open_private_dir(&h.cfg.written_dir, true).unwrap();
+    written::record(
+        &written_dir,
+        &format!("/srv/fw-write/{kept}"),
+        TARGET,
+        PORT,
+        &Sha384::digest(b"installed").into(),
+    )
+    .unwrap();
+
+    let content = b"setting = 1\n";
+    let t = h.ticket("/srv/fw-write/app.conf", content);
+    assert_eq!(h.call(&h.signed(&t), content), Ok(()));
+    assert!(!dir.join(&left).exists(), "the leftover is still there");
+    assert_eq!(std::fs::read(dir.join(&kept)).unwrap(), b"installed");
+    assert_eq!(h.read("srv/fw-write/app.conf"), content);
+}
+
+#[test]
+fn a_recorded_file_reached_by_another_path_is_kept() {
+    let h = host();
+    let dir = h.root.join("srv/fw-write");
+    // The record spells the directory another way: a link here, as a bind
+    // mount of it would.
+    std::os::unix::fs::symlink(&dir, h.root.join("srv/alias")).unwrap();
+    let kept = temp_name();
+    std::fs::write(dir.join(&kept), b"installed").unwrap();
+    set_mode(&dir.join(&kept), 0o600);
+    let fs = fsx::Fs::new(h.root.clone(), euid());
+    let written_dir = fs.open_private_dir(&h.cfg.written_dir, true).unwrap();
+    written::record(
+        &written_dir,
+        &format!("/srv/alias/{kept}"),
+        TARGET,
+        PORT,
+        &Sha384::digest(b"installed").into(),
+    )
+    .unwrap();
+
+    let content = b"setting = 1\n";
+    let t = h.ticket("/srv/fw-write/app.conf", content);
+    assert_eq!(h.call(&h.signed(&t), content), Ok(()));
+    assert_eq!(std::fs::read(dir.join(&kept)).unwrap(), b"installed");
+}
+
+#[test]
+fn a_recorded_file_moved_to_a_temp_name_is_kept() {
+    let h = host();
+    let dir = h.root.join("srv/fw-write");
+    // An installed file, moved to a temp file's name with a link left at
+    // its recorded path.
+    let moved = temp_name();
+    std::fs::write(dir.join(&moved), b"installed").unwrap();
+    set_mode(&dir.join(&moved), 0o600);
+    std::os::unix::fs::symlink(&moved, dir.join("old.conf")).unwrap();
+    let fs = fsx::Fs::new(h.root.clone(), euid());
+    let written_dir = fs.open_private_dir(&h.cfg.written_dir, true).unwrap();
+    written::record(
+        &written_dir,
+        "/srv/fw-write/old.conf",
+        TARGET,
+        PORT,
+        &Sha384::digest(b"installed").into(),
+    )
+    .unwrap();
+
+    let content = b"setting = 1\n";
+    let t = h.ticket("/srv/fw-write/app.conf", content);
+    assert_eq!(h.call(&h.signed(&t), content), Ok(()));
+    assert_eq!(std::fs::read(dir.join(&moved)).unwrap(), b"installed");
+}
+
+#[test]
+fn nothing_is_swept_when_the_records_cannot_all_be_read() {
+    let h = host();
+    let dir = h.root.join("srv/fw-write");
+    let left = temp_name();
+    std::fs::write(dir.join(&left), temp_name()).unwrap();
+    set_mode(&dir.join(&left), 0o600);
+    let fs = fsx::Fs::new(h.root.clone(), euid());
+    drop(fs.open_private_dir(&h.cfg.written_dir, true).unwrap());
+    // Not a record: the records are not known to be all there.
+    let stray = h
+        .root
+        .join(h.cfg.written_dir.strip_prefix("/").unwrap())
+        .join("stray");
+    std::fs::write(&stray, b"x").unwrap();
+    set_mode(&stray, 0o600);
+
+    let content = b"setting = 1\n";
+    let t = h.ticket("/srv/fw-write/app.conf", content);
+    assert_eq!(h.call(&h.signed(&t), content), Ok(()));
+    assert!(dir.join(&left).exists(), "swept with records unread");
+}
+
+#[test]
+fn a_destination_named_as_a_temp_file_is_refused() {
+    let h = host();
+    let path = format!("/srv/fw-write/{}", temp_name());
+    let t = h.ticket(&path, b"x");
+    assert_eq!(
+        refused(h.call(&h.signed(&t), b"x")),
+        reason::DESTINATION_UNSAFE
+    );
+}
+
 #[test]
 fn installs_with_a_group() {
     let h = host();

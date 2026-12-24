@@ -898,7 +898,7 @@ Write one file on an [SSH target](#ssh-targets), as root, through the host's `fe
 | Field | Description |
 |---|---|
 | `target` | The target's name |
-| `path` | An absolute path with no `.` or `..` component, no `*` and no control character, not `/`; at most 4096 bytes. It must be covered, by whole components, by one of the target's `write_paths` |
+| `path` | An absolute path with no `.` or `..` component, no `*` and no control character, not `/`, whose name does not start with `.fwinst-` (the name of the installer's temporary files, which a later install removes when it finds one left over); at most 4096 bytes. It must be covered, by whole components, by one of the target's `write_paths` |
 | `content` | The template: UTF-8, 1 byte to 1 MiB (the content with its values in is checked against the same limit). Only `{{vault:name}}` and `{{vault:name:field}}` are placeholders; `{{session:...}}` is refused |
 
 An unknown member, a missing one or a `null` is `400`. The file is made `root:root` `0600`, or `root:<group>` `0640` when the longest covering `write_paths` entry names a group; there is no `mode` or `owner` to ask for, and an existing file is replaced.

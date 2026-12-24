@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format is based on 
 
 ## [Unreleased]
 
+### Fixed
+
+- **A `write-file` cut short could leave its credential values on the host.** `ferrowarden-install` writes to a temporary `.fwinst-*` file beside the destination and renames it into place. A helper killed before the rename left that file, with the values the content used, and no later call removed it. Now each install first tries to remove the leftovers in its destination's directory, under the host's exclusive protected-file lock, so none can be another call's. It removes only regular files of root, with one name, named as an install names them, and none that the installer's record of written files names, by path or as the same file reached another way; when the records cannot all be read, it removes none. This is best effort and does not change the install's result: a leftover it cannot examine or remove stays ([data inventory](docs/data-inventory.md)). A `write-file` path whose name starts with `.fwinst-` is now refused, by Ferrowarden (`400`) and by the installer (`destination_unsafe`), so no installed file can be taken for a leftover. A leftover in a directory no install goes to again still stays until the operator removes it.
+
 ### Changed
 
 - **Documentation checked against the code of 0.6.0.** Every page was compared with the code, and what was wrong or missing is fixed: the architecture page, its figure, `SECURITY.md` and the README now cover agent SSH and the audit journal; the reason table in [events](docs/events.md#reason-codes) lists every reason; the data inventory lists the file `write-file` puts on a host and the files the root helpers read; [operations](docs/operations.md#upgrading) has an upgrade procedure; `ferrowarden.toml.example` has an `[ssh]` section. Three docs tests are new: the reason table must match the code's reasons, the cryptography page may give crate versions only in its versions table, and the data-inventory test now also finds writes made through raw `libc` calls, which the root helpers use (all of them are now tagged).

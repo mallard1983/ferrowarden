@@ -17,6 +17,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
 use super::reason;
@@ -605,6 +606,13 @@ impl Fs {
     ) -> Result<(), &'static str> {
         let path = Path::new(path);
         let name = path.file_name().ok_or(reason::PARENT_UNSAFE)?;
+        // A destination named as an install names its temporary file would be
+        // taken for a leftover and removed by a later install's sweep. Every
+        // name with the prefix is refused, as Ferrowarden refuses it, not only
+        // the exact form the sweep looks for.
+        if name.as_bytes().starts_with(INSTALL_TEMP.as_bytes()) {
+            return Err(reason::DESTINATION_UNSAFE);
+        }
         let parent = self
             .open_dir(path.parent().ok_or(reason::PARENT_UNSAFE)?)
             .map_err(|e| match e {
@@ -631,7 +639,7 @@ impl Fs {
         // name.
         let mut random = [0u8; 16];
         fill_random(&mut random).map_err(|_| reason::WRITE_FAILED)?;
-        let temp = OsString::from(format!(".fwinst-{}", hex(&random)));
+        let temp = OsString::from(format!("{INSTALL_TEMP}{}", hex(&random)));
 
         let fd = openat(
             pfd,
@@ -659,6 +667,99 @@ impl Fs {
             unlinkat(pfd, &temp);
         }
         result
+    }
+
+    /// Removes the temporary files an earlier install left in the directory
+    /// of the absolute `path` (it was killed before its rename, or its own
+    /// removal failed): they hold the credential values of that install's
+    /// content. The caller holds the protected-file lock exclusively, and
+    /// only an install makes such a name, so none found is another call's.
+    ///
+    /// A leftover is a name `.fwinst-` and 32 lowercase hex digits that is a
+    /// regular file of the trusted user with one name, and for which
+    /// `installed` (given the name's full path and the file's identity)
+    /// says no: a file an install put there under such a name (no release
+    /// refuses it before this one) has a record of what was written, and
+    /// stays. Anything else is left alone, whatever its name. Best effort: a
+    /// name that cannot be examined or removed stays, and the next install
+    /// there tries again; so do the names past the first [`SWEEP_MAX_NAMES`]
+    /// of this form. The removals are synced
+    /// with the directory when the install's own file is in place. Returns
+    /// how many were removed.
+    pub(crate) fn sweep_install_temps(
+        &self,
+        path: &str,
+        installed: &mut dyn FnMut(&str, FileId) -> bool,
+    ) -> usize {
+        let Some((parent, _)) = path.rsplit_once('/') else {
+            return 0;
+        };
+        let parent = if parent.is_empty() { "/" } else { parent };
+        let Ok(dir) = self.open_dir(Path::new(parent)) else {
+            return 0;
+        };
+        let Ok(dir) = Self::reopen_dir(&dir) else {
+            return 0;
+        };
+        self.sweep_temps(&dir, SWEEP_MAX_NAMES, &mut |name, id| {
+            let full = format!(
+                "{}/{}",
+                parent.trim_end_matches('/'),
+                name.to_string_lossy()
+            );
+            // A name that is not UTF-8 is no install's temp name anyway.
+            installed(&full, id)
+        })
+    }
+
+    /// The identity of the file at the absolute `path` (under the root),
+    /// links followed, or `None` when there is nothing there. `Err` when that
+    /// cannot be told.
+    pub(crate) fn identity(&self, path: &str) -> Result<Option<FileId>, ()> {
+        let full = self.under_root(Path::new(path)).map_err(|_| ())?;
+        match std::fs::metadata(full) {
+            Ok(m) => Ok(Some((m.dev(), m.ino()))),
+            Err(e) if is_nowhere(&e, Path::new(path)) => Ok(None),
+            Err(_) => Err(()),
+        }
+    }
+
+    /// The sweep of `sweep_install_temps` in `dir`, a descriptor that can be
+    /// read, through at most `max` names of the form.
+    fn sweep_temps(
+        &self,
+        dir: &OwnedFd,
+        max: usize,
+        installed: &mut dyn FnMut(&OsStr, FileId) -> bool,
+    ) -> usize {
+        // Listed through a descriptor of its own: a listing moves the
+        // position of the descriptor it reads.
+        let Ok(own) = Self::reopen_dir(dir) else {
+            return 0;
+        };
+        // Only names of the form count: other files, however many, hide no
+        // leftover.
+        let Ok(listing) = super::spent::list_matching(&own, max, &is_install_temp) else {
+            return 0;
+        };
+        let mut removed = 0;
+        for name in &listing.names {
+            let Ok(st) = fstatat_nofollow(dir.as_raw_fd(), name) else {
+                continue;
+            };
+            if st.st_mode & libc::S_IFMT == libc::S_IFREG
+                && st.st_uid == self.trusted_uid
+                && st.st_nlink == 1
+                && !installed(name, (st.st_dev, st.st_ino))
+            {
+                // data-inventory: install-file
+                unlinkat(dir.as_raw_fd(), name);
+                if matches!(fstatat_nofollow(dir.as_raw_fd(), name), Err(libc::ENOENT)) {
+                    removed += 1;
+                }
+            }
+        }
+        removed
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -729,6 +830,22 @@ impl Fs {
         file.write_all(content)?;
         file.sync_all()
     }
+}
+
+/// The prefix of an install's temporary file; 32 lowercase hex digits follow.
+const INSTALL_TEMP: &str = ".fwinst-";
+
+/// The most leftover-shaped names of one directory an install looks at.
+const SWEEP_MAX_NAMES: usize = 100_000;
+
+/// A file's device and inode: the same file, by whatever path it is reached.
+pub(crate) type FileId = (u64, u64);
+
+/// Whether `name` is one an install gives its temporary file.
+pub(crate) fn is_install_temp(name: &OsStr) -> bool {
+    name.as_bytes()
+        .strip_prefix(INSTALL_TEMP.as_bytes())
+        .is_some_and(|h| h.len() == 32 && h.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
 }
 
 /// Replaces `name` in `dir` with `content`, so that a crash leaves the old
@@ -1416,6 +1533,158 @@ mod tests {
                 & 0o7777,
             0o640
         );
+    }
+
+    fn temp_name() -> String {
+        let mut random = [0u8; 16];
+        fill_random(&mut random).unwrap();
+        format!(".fwinst-{}", hex(&random))
+    }
+
+    #[test]
+    fn an_install_removes_what_a_killed_install_left_in_its_directory() {
+        let (_d, fs) = tree();
+        let dir = mkdir(&fs, "srv", 0o755);
+        // Two leftovers, as a helper killed before its rename leaves them.
+        let left = [temp_name(), temp_name()];
+        for name in &left {
+            // Random content: what a leftover holds is a credential's value.
+            std::fs::write(dir.join(name), temp_name()).unwrap();
+            std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+        }
+        assert_eq!(fs.sweep_install_temps("/srv/f", &mut |_, _| false), 2);
+        assert_eq!(install(&fs, "/srv/f", b"new"), Ok(()));
+        let mut names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, [OsString::from("f")]);
+    }
+
+    #[test]
+    fn only_an_install_s_own_temporary_files_are_swept() {
+        let (_d, fs) = tree();
+        let dir = mkdir(&fs, "srv", 0o755);
+        let hex32 = temp_name()[".fwinst-".len()..].to_owned();
+        // Names that are not an install's temp name, whatever they hold.
+        let lookalikes = [
+            ".fwinst-".to_owned() + &hex32[..31],
+            ".fwinst-".to_owned() + &hex32 + "0",
+            ".fwinst-".to_owned()
+                + &hex32
+                    .to_uppercase()
+                    .replace(|c: char| c.is_ascii_digit(), "A"),
+            "fwinst-".to_owned() + &hex32,
+            ".fwinst-".to_owned() + &hex32[..31] + "g",
+        ];
+        for name in &lookalikes {
+            std::fs::write(dir.join(name), b"keep").unwrap();
+        }
+        // The right name, but not a plain file of one name.
+        let as_dir = temp_name();
+        std::fs::create_dir(dir.join(&as_dir)).unwrap();
+        let as_link = temp_name();
+        symlink(dir.join(&lookalikes[0]), dir.join(&as_link)).unwrap();
+        let linked = temp_name();
+        std::fs::write(dir.join(&linked), b"keep").unwrap();
+        std::fs::hard_link(dir.join(&linked), dir.join("second-name")).unwrap();
+        let ours = temp_name();
+        std::fs::write(dir.join(&ours), b"x").unwrap();
+
+        let rd = Fs::reopen_dir(&fs.open_dir(Path::new("/srv")).unwrap()).unwrap();
+        // Another trusted user: none of these is its file.
+        let other = Fs::new(fs.root.clone(), uid().wrapping_add(1));
+        assert_eq!(
+            other.sweep_temps(&rd, SWEEP_MAX_NAMES, &mut |_, _| false),
+            0
+        );
+        assert!(dir.join(&ours).exists());
+        // The trusted user's own: only the one plain file goes.
+        assert_eq!(fs.sweep_temps(&rd, SWEEP_MAX_NAMES, &mut |_, _| false), 1);
+        assert!(!dir.join(&ours).exists());
+        for name in lookalikes.iter().chain([&as_dir, &as_link, &linked]) {
+            assert!(
+                std::fs::symlink_metadata(dir.join(name)).is_ok(),
+                "a name that is not a leftover was removed"
+            );
+        }
+    }
+
+    #[test]
+    fn a_file_an_install_put_under_a_temp_name_is_kept() {
+        let (_d, fs) = tree();
+        let dir = mkdir(&fs, "srv", 0o755);
+        let installed = temp_name();
+        let left = temp_name();
+        for name in [&installed, &left] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let kept = format!("/srv/{installed}");
+        let mut asked = Vec::new();
+        let n = fs.sweep_install_temps("/srv/f", &mut |p, _| {
+            asked.push(p.to_owned());
+            p == kept
+        });
+        assert_eq!(n, 1);
+        assert!(dir.join(&installed).exists());
+        assert!(!dir.join(&left).exists());
+        asked.sort();
+        let mut want = [kept, format!("/srv/{left}")];
+        want.sort();
+        assert_eq!(asked, want);
+    }
+
+    #[test]
+    fn a_leftover_is_found_past_any_number_of_other_names() {
+        let (_d, fs) = tree();
+        let dir = mkdir(&fs, "srv", 0o755);
+        for i in 0..5 {
+            std::fs::write(dir.join(format!("f{i}")), b"keep").unwrap();
+        }
+        let left = temp_name();
+        std::fs::write(dir.join(&left), b"x").unwrap();
+        let rd = Fs::reopen_dir(&fs.open_dir(Path::new("/srv")).unwrap()).unwrap();
+        // Room for one name: the other files take none of it.
+        assert_eq!(fs.sweep_temps(&rd, 1, &mut |_, _| false), 1);
+        assert!(!dir.join(&left).exists());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 5);
+    }
+
+    #[test]
+    fn a_file_s_identity_is_the_same_by_any_path() {
+        let (_d, fs) = tree();
+        let dir = mkdir(&fs, "srv", 0o755);
+        std::fs::write(dir.join("f"), b"x").unwrap();
+        symlink(&dir, fs.root.join("alias")).unwrap();
+        let id = fs.identity("/srv/f").unwrap();
+        assert!(id.is_some());
+        assert_eq!(fs.identity("/alias/f").unwrap(), id);
+        assert_eq!(fs.identity("/srv/none").unwrap(), None);
+        assert_eq!(fs.identity("/srv/f/below").unwrap(), None);
+    }
+
+    #[test]
+    fn a_destination_named_as_a_temp_file_is_refused() {
+        let (_d, fs) = tree();
+        mkdir(&fs, "srv", 0o755);
+        for name in [temp_name(), ".fwinst-x".to_owned(), ".fwinst-".to_owned()] {
+            let path = format!("/srv/{name}");
+            assert_eq!(install(&fs, &path, b"x"), Err(reason::DESTINATION_UNSAFE));
+        }
+        // The prefix elsewhere in the name, or in a directory, is fine.
+        mkdir(&fs, "srv/.fwinst-dir", 0o755);
+        assert_eq!(install(&fs, "/srv/.fwinst-dir/f", b"x"), Ok(()));
+        assert_eq!(install(&fs, "/srv/a.fwinst-x", b"x"), Ok(()));
+    }
+
+    #[test]
+    fn a_name_is_an_install_temp_only_as_an_install_makes_it() {
+        assert!(is_install_temp(OsStr::new(&temp_name())));
+        for name in [".fwinst-", ".fwinst-0", "f.fwinst-", ".f.fwinst-test", ""] {
+            assert!(!is_install_temp(OsStr::new(name)), "{name:?}");
+        }
     }
 
     #[test]
