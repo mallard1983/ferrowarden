@@ -160,8 +160,8 @@ fn parse(bytes: &[u8], name: &OsStr) -> Result<Written, ()> {
 /// The record of `path`, or `None` when there is none. A record that is
 /// garbled, or whose `path` is not the one asked for, is `Err`: the reader
 /// must not treat it as "absent" and so as "not written". The helpers read
-/// every record at once ([`all`]); the installer looks one up, to keep a
-/// file it wrote from its sweep of leftover temporary files.
+/// every record at once ([`all`]); the tests look one up.
+#[cfg(test)]
 pub(crate) fn lookup(dir: &OwnedFd, path: &str) -> Result<Option<Written>, ()> {
     if !valid_path(path) {
         return Err(());

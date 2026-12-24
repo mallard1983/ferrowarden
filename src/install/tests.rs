@@ -253,6 +253,56 @@ fn an_install_removes_what_a_killed_install_left_and_keeps_a_written_file() {
 }
 
 #[test]
+fn a_recorded_file_reached_by_another_path_is_kept() {
+    let h = host();
+    let dir = h.root.join("srv/fw-write");
+    // The record spells the directory another way: a link here, as a bind
+    // mount of it would.
+    std::os::unix::fs::symlink(&dir, h.root.join("srv/alias")).unwrap();
+    let kept = temp_name();
+    std::fs::write(dir.join(&kept), b"installed").unwrap();
+    set_mode(&dir.join(&kept), 0o600);
+    let fs = fsx::Fs::new(h.root.clone(), euid());
+    let written_dir = fs.open_private_dir(&h.cfg.written_dir, true).unwrap();
+    written::record(
+        &written_dir,
+        &format!("/srv/alias/{kept}"),
+        TARGET,
+        PORT,
+        &Sha384::digest(b"installed").into(),
+    )
+    .unwrap();
+
+    let content = b"setting = 1\n";
+    let t = h.ticket("/srv/fw-write/app.conf", content);
+    assert_eq!(h.call(&h.signed(&t), content), Ok(()));
+    assert_eq!(std::fs::read(dir.join(&kept)).unwrap(), b"installed");
+}
+
+#[test]
+fn nothing_is_swept_when_the_records_cannot_all_be_read() {
+    let h = host();
+    let dir = h.root.join("srv/fw-write");
+    let left = temp_name();
+    std::fs::write(dir.join(&left), temp_name()).unwrap();
+    set_mode(&dir.join(&left), 0o600);
+    let fs = fsx::Fs::new(h.root.clone(), euid());
+    drop(fs.open_private_dir(&h.cfg.written_dir, true).unwrap());
+    // Not a record: the records are not known to be all there.
+    let stray = h
+        .root
+        .join(h.cfg.written_dir.strip_prefix("/").unwrap())
+        .join("stray");
+    std::fs::write(&stray, b"x").unwrap();
+    set_mode(&stray, 0o600);
+
+    let content = b"setting = 1\n";
+    let t = h.ticket("/srv/fw-write/app.conf", content);
+    assert_eq!(h.call(&h.signed(&t), content), Ok(()));
+    assert!(dir.join(&left).exists(), "swept with records unread");
+}
+
+#[test]
 fn a_destination_named_as_a_temp_file_is_refused() {
     let h = host();
     let path = format!("/srv/fw-write/{}", temp_name());

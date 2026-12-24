@@ -616,15 +616,45 @@ pub fn run(cfg: &Config, extra_args: usize, input: RawFd) -> Result<(), Refusal>
 
     // 12. The write. First the temporary files an earlier install left in
     // the directory (a helper killed before its rename) go: they hold that
-    // install's credential values. A name with a record of what was written
-    // is a file an install put there, not a leftover, and stays; a record
-    // that cannot be read keeps the name too.
-    fs.sweep_install_temps(&ticket.path, &mut |p| {
-        !matches!(written::lookup(&written_dir, p), Ok(None))
-    });
+    // install's credential values. A file an install put there under such a
+    // name has a record of what was written, and stays, whether the record
+    // spells the path as the ticket does or reaches the same file another
+    // way (a bind mount). When the records cannot all be read, or a recorded
+    // file cannot be looked at, nothing is swept.
+    if let Some(kept) = recorded_temp_names(&fs, &written_dir) {
+        fs.sweep_install_temps(&ticket.path, &mut |p, id| {
+            kept.paths.contains(p) || kept.ids.contains(&id)
+        });
+    }
     // data-inventory: install-file
     fs.install(&ticket.path, &input.content, gid, mode, &mut |_| Ok(()))
         .map_err(Refusal)
+}
+
+/// The files the records of what was written name under a temporary file's
+/// name, by path and by identity.
+#[derive(Default)]
+struct RecordedTemps {
+    paths: std::collections::HashSet<String>,
+    ids: std::collections::HashSet<fsx::FileId>,
+}
+
+/// [`RecordedTemps`] from every record in `dir`, or `None` when the records
+/// cannot all be read or a recorded file cannot be looked at: then nothing
+/// is known not to be an install's file.
+fn recorded_temp_names(fs: &fsx::Fs, dir: &std::os::fd::OwnedFd) -> Option<RecordedTemps> {
+    let mut kept = RecordedTemps::default();
+    for record in written::all(dir).ok()? {
+        let name = record.path.rsplit('/').next().unwrap_or_default();
+        if !fsx::is_install_temp(std::ffi::OsStr::new(name)) {
+            continue;
+        }
+        if let Some(id) = fs.identity(&record.path).ok()? {
+            kept.ids.insert(id);
+        }
+        kept.paths.insert(record.path);
+    }
+    Some(kept)
 }
 
 /// The one line the binary prints for a result.

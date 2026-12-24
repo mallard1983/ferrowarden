@@ -53,6 +53,17 @@ pub(crate) fn list_whole(dir: &OwnedFd, max: usize) -> io::Result<Vec<OsString>>
 
 /// The names in a directory (not `.` or `..`), at most `max` of them.
 pub(crate) fn list(dir: &OwnedFd, max: usize) -> io::Result<Listing> {
+    list_matching(dir, max, &|_| true)
+}
+
+/// The names in a directory for which `keep` says yes, at most `max` of
+/// them. The whole directory is read: names `keep` turns down take none of
+/// the `max`.
+pub(crate) fn list_matching(
+    dir: &OwnedFd,
+    max: usize,
+    keep: &dyn Fn(&OsStr) -> bool,
+) -> io::Result<Listing> {
     // SAFETY: `dup` takes a descriptor and returns a new one or -1.
     let copy = unsafe { libc::dup(dir.as_raw_fd()) };
     if copy < 0 {
@@ -89,7 +100,7 @@ pub(crate) fn list(dir: &OwnedFd, max: usize) -> io::Result<Listing> {
         }
         // SAFETY: `d_name` is a NUL-terminated name in the entry.
         let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
-        if name == b"." || name == b".." {
+        if name == b"." || name == b".." || !keep(OsStr::from_bytes(name)) {
             continue;
         }
         // One name more than `max`: the listing is cut.

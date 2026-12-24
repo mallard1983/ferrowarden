@@ -17,6 +17,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
 use super::reason;
@@ -676,17 +677,19 @@ impl Fs {
     ///
     /// A leftover is a name `.fwinst-` and 32 lowercase hex digits that is a
     /// regular file of the trusted user with one name, and for which
-    /// `installed` (given the name's full path) says no: a file an install
-    /// put there under such a name (no release refuses it before this one)
-    /// has a record of what was written, and stays. Anything else is left
-    /// alone, whatever its name. Best effort: a name that cannot be removed
-    /// stays, and the next install there tries again. The removals are synced
+    /// `installed` (given the name's full path and the file's identity)
+    /// says no: a file an install put there under such a name (no release
+    /// refuses it before this one) has a record of what was written, and
+    /// stays. Anything else is left alone, whatever its name. Best effort: a
+    /// name that cannot be examined or removed stays, and the next install
+    /// there tries again; so do the names past the first [`SWEEP_MAX_NAMES`]
+    /// of this form. The removals are synced
     /// with the directory when the install's own file is in place. Returns
     /// how many were removed.
     pub(crate) fn sweep_install_temps(
         &self,
         path: &str,
-        installed: &mut dyn FnMut(&str) -> bool,
+        installed: &mut dyn FnMut(&str, FileId) -> bool,
     ) -> usize {
         let Some((parent, _)) = path.rsplit_once('/') else {
             return 0;
@@ -698,39 +701,56 @@ impl Fs {
         let Ok(dir) = Self::reopen_dir(&dir) else {
             return 0;
         };
-        self.sweep_temps(&dir, &mut |name| {
+        self.sweep_temps(&dir, SWEEP_MAX_NAMES, &mut |name, id| {
             let full = format!(
                 "{}/{}",
                 parent.trim_end_matches('/'),
                 name.to_string_lossy()
             );
             // A name that is not UTF-8 is no install's temp name anyway.
-            installed(&full)
+            installed(&full, id)
         })
     }
 
+    /// The identity of the file at the absolute `path` (under the root),
+    /// links followed, or `None` when there is nothing there. `Err` when that
+    /// cannot be told.
+    pub(crate) fn identity(&self, path: &str) -> Result<Option<FileId>, ()> {
+        let full = self.under_root(Path::new(path)).map_err(|_| ())?;
+        match std::fs::metadata(full) {
+            Ok(m) => Ok(Some((m.dev(), m.ino()))),
+            Err(e) if is_nowhere(&e, Path::new(path)) => Ok(None),
+            Err(_) => Err(()),
+        }
+    }
+
     /// The sweep of `sweep_install_temps` in `dir`, a descriptor that can be
-    /// read.
-    fn sweep_temps(&self, dir: &OwnedFd, installed: &mut dyn FnMut(&OsStr) -> bool) -> usize {
+    /// read, through at most `max` names of the form.
+    fn sweep_temps(
+        &self,
+        dir: &OwnedFd,
+        max: usize,
+        installed: &mut dyn FnMut(&OsStr, FileId) -> bool,
+    ) -> usize {
         // Listed through a descriptor of its own: a listing moves the
         // position of the descriptor it reads.
         let Ok(own) = Self::reopen_dir(dir) else {
             return 0;
         };
-        // A directory longer than this has its first names swept, and the
-        // rest on a later install there.
-        let Ok(listing) = super::spent::list(&own, SWEEP_MAX_NAMES) else {
+        // Only names of the form count: other files, however many, hide no
+        // leftover.
+        let Ok(listing) = super::spent::list_matching(&own, max, &is_install_temp) else {
             return 0;
         };
         let mut removed = 0;
-        for name in listing.names.iter().filter(|n| is_install_temp(n)) {
+        for name in &listing.names {
             let Ok(st) = fstatat_nofollow(dir.as_raw_fd(), name) else {
                 continue;
             };
             if st.st_mode & libc::S_IFMT == libc::S_IFREG
                 && st.st_uid == self.trusted_uid
                 && st.st_nlink == 1
-                && !installed(name)
+                && !installed(name, (st.st_dev, st.st_ino))
             {
                 // data-inventory: install-file
                 unlinkat(dir.as_raw_fd(), name);
@@ -815,11 +835,14 @@ impl Fs {
 /// The prefix of an install's temporary file; 32 lowercase hex digits follow.
 const INSTALL_TEMP: &str = ".fwinst-";
 
-/// The most names of one directory an install looks through for leftovers.
+/// The most leftover-shaped names of one directory an install looks at.
 const SWEEP_MAX_NAMES: usize = 100_000;
 
+/// A file's device and inode: the same file, by whatever path it is reached.
+pub(crate) type FileId = (u64, u64);
+
 /// Whether `name` is one an install gives its temporary file.
-fn is_install_temp(name: &OsStr) -> bool {
+pub(crate) fn is_install_temp(name: &OsStr) -> bool {
     name.as_bytes()
         .strip_prefix(INSTALL_TEMP.as_bytes())
         .is_some_and(|h| h.len() == 32 && h.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
@@ -1530,7 +1553,7 @@ mod tests {
             std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o600))
                 .unwrap();
         }
-        assert_eq!(fs.sweep_install_temps("/srv/f", &mut |_| false), 2);
+        assert_eq!(fs.sweep_install_temps("/srv/f", &mut |_, _| false), 2);
         assert_eq!(install(&fs, "/srv/f", b"new"), Ok(()));
         let mut names: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
@@ -1573,10 +1596,13 @@ mod tests {
         let rd = Fs::reopen_dir(&fs.open_dir(Path::new("/srv")).unwrap()).unwrap();
         // Another trusted user: none of these is its file.
         let other = Fs::new(fs.root.clone(), uid().wrapping_add(1));
-        assert_eq!(other.sweep_temps(&rd, &mut |_| false), 0);
+        assert_eq!(
+            other.sweep_temps(&rd, SWEEP_MAX_NAMES, &mut |_, _| false),
+            0
+        );
         assert!(dir.join(&ours).exists());
         // The trusted user's own: only the one plain file goes.
-        assert_eq!(fs.sweep_temps(&rd, &mut |_| false), 1);
+        assert_eq!(fs.sweep_temps(&rd, SWEEP_MAX_NAMES, &mut |_, _| false), 1);
         assert!(!dir.join(&ours).exists());
         for name in lookalikes.iter().chain([&as_dir, &as_link, &linked]) {
             assert!(
@@ -1597,7 +1623,7 @@ mod tests {
         }
         let kept = format!("/srv/{installed}");
         let mut asked = Vec::new();
-        let n = fs.sweep_install_temps("/srv/f", &mut |p| {
+        let n = fs.sweep_install_temps("/srv/f", &mut |p, _| {
             asked.push(p.to_owned());
             p == kept
         });
@@ -1608,6 +1634,35 @@ mod tests {
         let mut want = [kept, format!("/srv/{left}")];
         want.sort();
         assert_eq!(asked, want);
+    }
+
+    #[test]
+    fn a_leftover_is_found_past_any_number_of_other_names() {
+        let (_d, fs) = tree();
+        let dir = mkdir(&fs, "srv", 0o755);
+        for i in 0..5 {
+            std::fs::write(dir.join(format!("f{i}")), b"keep").unwrap();
+        }
+        let left = temp_name();
+        std::fs::write(dir.join(&left), b"x").unwrap();
+        let rd = Fs::reopen_dir(&fs.open_dir(Path::new("/srv")).unwrap()).unwrap();
+        // Room for one name: the other files take none of it.
+        assert_eq!(fs.sweep_temps(&rd, 1, &mut |_, _| false), 1);
+        assert!(!dir.join(&left).exists());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 5);
+    }
+
+    #[test]
+    fn a_file_s_identity_is_the_same_by_any_path() {
+        let (_d, fs) = tree();
+        let dir = mkdir(&fs, "srv", 0o755);
+        std::fs::write(dir.join("f"), b"x").unwrap();
+        symlink(&dir, fs.root.join("alias")).unwrap();
+        let id = fs.identity("/srv/f").unwrap();
+        assert!(id.is_some());
+        assert_eq!(fs.identity("/alias/f").unwrap(), id);
+        assert_eq!(fs.identity("/srv/none").unwrap(), None);
+        assert_eq!(fs.identity("/srv/f/below").unwrap(), None);
     }
 
     #[test]
