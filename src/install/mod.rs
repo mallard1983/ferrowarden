@@ -631,8 +631,9 @@ pub fn run(cfg: &Config, extra_args: usize, input: RawFd) -> Result<(), Refusal>
         .map_err(Refusal)
 }
 
-/// The files the records of what was written name under a temporary file's
-/// name, by path and by identity.
+/// The files the records of what was written name: the paths of those with
+/// a temporary file's name, and the identity of every one (a recorded file
+/// may have been moved to such a name, with a link left at its path).
 #[derive(Default)]
 struct RecordedTemps {
     paths: std::collections::HashSet<String>,
@@ -645,14 +646,13 @@ struct RecordedTemps {
 fn recorded_temp_names(fs: &fsx::Fs, dir: &std::os::fd::OwnedFd) -> Option<RecordedTemps> {
     let mut kept = RecordedTemps::default();
     for record in written::all(dir).ok()? {
-        let name = record.path.rsplit('/').next().unwrap_or_default();
-        if !fsx::is_install_temp(std::ffi::OsStr::new(name)) {
-            continue;
-        }
         if let Some(id) = fs.identity(&record.path).ok()? {
             kept.ids.insert(id);
         }
-        kept.paths.insert(record.path);
+        let name = record.path.rsplit('/').next().unwrap_or_default();
+        if fsx::is_install_temp(std::ffi::OsStr::new(name)) {
+            kept.paths.insert(record.path);
+        }
     }
     Some(kept)
 }

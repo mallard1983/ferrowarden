@@ -280,6 +280,33 @@ fn a_recorded_file_reached_by_another_path_is_kept() {
 }
 
 #[test]
+fn a_recorded_file_moved_to_a_temp_name_is_kept() {
+    let h = host();
+    let dir = h.root.join("srv/fw-write");
+    // An installed file, moved to a temp file's name with a link left at
+    // its recorded path.
+    let moved = temp_name();
+    std::fs::write(dir.join(&moved), b"installed").unwrap();
+    set_mode(&dir.join(&moved), 0o600);
+    std::os::unix::fs::symlink(&moved, dir.join("old.conf")).unwrap();
+    let fs = fsx::Fs::new(h.root.clone(), euid());
+    let written_dir = fs.open_private_dir(&h.cfg.written_dir, true).unwrap();
+    written::record(
+        &written_dir,
+        "/srv/fw-write/old.conf",
+        TARGET,
+        PORT,
+        &Sha384::digest(b"installed").into(),
+    )
+    .unwrap();
+
+    let content = b"setting = 1\n";
+    let t = h.ticket("/srv/fw-write/app.conf", content);
+    assert_eq!(h.call(&h.signed(&t), content), Ok(()));
+    assert_eq!(std::fs::read(dir.join(&moved)).unwrap(), b"installed");
+}
+
+#[test]
 fn nothing_is_swept_when_the_records_cannot_all_be_read() {
     let h = host();
     let dir = h.root.join("srv/fw-write");
