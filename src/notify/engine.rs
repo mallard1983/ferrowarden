@@ -401,7 +401,7 @@ impl Engine {
                     .as_ref()
                     .and_then(|d| d.get("approval_id"))
                     .and_then(|v| v.as_str())
-                    .map_or_else(|| key_subject, |id| format!("approval:{id}")),
+                    .map_or(key_subject, |id| format!("approval:{id}")),
                 Kind::ApprovalRequest,
                 1,
                 false,

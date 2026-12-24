@@ -2485,7 +2485,7 @@ impl Config {
                 .map(|&j| (j, "would be inside"));
             for (j, relation) in same.chain(outer).chain(inner) {
                 let (store_a, name_a, a) = &files[j];
-                if only.is_none() || store_a.is_some_and(&checks) || store_b.is_some_and(&checks) {
+                if only.is_none() || store_a.is_some_and(checks) || store_b.is_some_and(checks) {
                     return Err(FerroError::Config(format!(
                         "{name_a} ({}) {relation} {name_b} ({}): give each file its own path",
                         a.display(),
