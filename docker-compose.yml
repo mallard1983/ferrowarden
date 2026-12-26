@@ -105,7 +105,7 @@ services:
   traefik:
     # Pinned: the version the deploy check and the tests run. Upgrade
     # deliberately and re-run them.
-    image: traefik:v3.8.1
+    image: traefik:v3.8.3
     restart: unless-stopped
     # Root, to read the internal certificate's key (root-owned, mode 0600, in
     # vaultwarden-tls). Root with no capabilities: it only reads files it owns, and
