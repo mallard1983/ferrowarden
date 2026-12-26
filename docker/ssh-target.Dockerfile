@@ -19,7 +19,7 @@
 # src/bin/ferrowarden-compose.rs those, src/ssh/compose_ticket.rs and
 # src/compose/, and src/bin/ferrowarden-read.rs those, src/ssh/read_ticket.rs
 # and src/read/.
-FROM rust:1.100-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS builder
+FROM rust:1.100-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS builder
 
 WORKDIR /build
 
