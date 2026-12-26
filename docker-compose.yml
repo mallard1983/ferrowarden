@@ -179,7 +179,7 @@ services:
   vaultwarden:
     # Pinned: the version Ferrowarden is tested against (CI also runs 1.36.0).
     # Upgrade deliberately and re-run the tests.
-    image: vaultwarden/server:1.37.5
+    image: vaultwarden/server:1.38.0
     labels:
       ferrowarden.protected: "true"
     restart: unless-stopped
