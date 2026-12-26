@@ -975,7 +975,7 @@ services:
   # enabled when the bucket is made), as `admin`. Idempotent: a bucket that
   # exists is left alone. The AWS CLI image is pinned like the others.
   archive-setup:
-    image: amazon/aws-cli:2.44.1@sha256:376715c9991e3370ee6580edaf4eaf488a4d9a04274b35bd9db76771f9e0d959
+    image: amazon/aws-cli:2.44.7@sha256:fb403a66a6ff9d8b166a20c18e6904b04aa25fcf8f27ce748752dcffece394f7
     user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
     entrypoint: ["/bin/sh", "/archive/aws.sh", "admin", "setup"]
     cap_drop:
@@ -1001,7 +1001,7 @@ services:
   # the internal CA.
   archive-aws:
     profiles: ["setup"]
-    image: amazon/aws-cli:2.44.1@sha256:376715c9991e3370ee6580edaf4eaf488a4d9a04274b35bd9db76771f9e0d959
+    image: amazon/aws-cli:2.44.7@sha256:fb403a66a6ff9d8b166a20c18e6904b04aa25fcf8f27ce748752dcffece394f7
     user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
     entrypoint: ["/bin/sh", "/archive/aws.sh"]
     cap_drop:
