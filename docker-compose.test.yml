@@ -561,7 +561,7 @@ services:
   # binary the image has (`bao` or `vault`).
   #   port 8200 (the tests' root-token calls)
   kv-server:
-    image: ${KV_SERVER_IMAGE:-openbao/openbao:2.7.3}
+    image: ${KV_SERVER_IMAGE:-openbao/openbao:2.7.4}
     labels:
       ferrowarden.protected: "true"
     restart: unless-stopped
@@ -668,7 +668,7 @@ services:
 
   kv-setup:
     profiles: ["setup"]
-    image: ${KV_SERVER_IMAGE:-openbao/openbao:2.7.3}
+    image: ${KV_SERVER_IMAGE:-openbao/openbao:2.7.4}
     user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
     entrypoint: ["/bin/sh", "/kv/setup.sh"]
     cap_drop:
