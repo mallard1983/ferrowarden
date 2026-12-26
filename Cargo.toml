@@ -214,7 +214,7 @@ ml-kem = "0.3.4"
 shake = "0.1"
 # Calendar arithmetic for certificate validity (already in the tree through rcgen).
 time = { version = "0.3", default-features = false }
-russh = { version = "0.66.1", default-features = false, features = ["aws-lc-rs", "cipher-aes-gcm", "kex-ecdh", "kex-mlkem", "kex-mlkem-nistp", "kex-sntrup", "key-ecdsa", "key-mldsa", "key-rsa"] }
+russh = { version = "0.67.1", default-features = false, features = ["aws-lc-rs", "cipher-aes-gcm", "kex-ecdh", "kex-mlkem", "kex-mlkem-nistp", "kex-sntrup", "key-ecdsa", "key-mldsa", "key-rsa"] }
 # XML parser for the audit archive's S3 ListObjectsV2 answers (a real parser, not
 # string searching: keys come back entity-escaped). MIT; no features needed.
 quick-xml = { version = "0.42", default-features = false }
