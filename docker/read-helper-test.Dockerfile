@@ -2,7 +2,7 @@
 # (scripts/read-helper-test.sh): Debian with the Rust toolchain, sudo, ACLs,
 # the programs that the powers are for, and a Docker daemon of its own.
 # Never shipped.
-FROM docker:29.10.2-dind@sha256:13e787938caa6db4659ffe840640dddf1c406e2cff139d315df75c3407345ca5 AS docker
+FROM docker:29.10.2-dind@sha256:2e5afaf0dca61bfd7da2939d4d446772b9fdcd2f9da0d18a4613d4a454dfb30c AS docker
 
 FROM rust:1-bookworm
 RUN apt-get update -qq \
