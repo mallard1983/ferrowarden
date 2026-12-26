@@ -16,7 +16,7 @@
 # the cryptography is pure-Rust RustCrypto, so the only native code is AWS-LC's
 # C and assembly, compiled with the Alpine toolchain below. aws-lc-sys ships
 # bindings for both musl targets, so neither CMake nor bindgen is needed.
-FROM rust:1.100-alpine@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915 AS builder
+FROM rust:1.100-alpine@sha256:1906bb6dd3d6de828a5b0707f06fb35c1f1de4e79c3bceb0193df54e7caa6d32 AS builder
 
 # A C compiler and the musl headers: aws-lc-sys compiles C and assembly.
 RUN apk add --no-cache gcc musl-dev
